@@ -1,0 +1,10 @@
+//! Fusabit Disks core: the disk model and safety rules.
+//!
+//! This crate is pure logic. It never calls the operating system, so all of
+//! it can be unit-tested anywhere. `core` decides, `disk-io` executes.
+
+pub mod model;
+pub mod safety;
+
+pub use model::*;
+pub use safety::{assess, Protection, ProtectionReason};

@@ -1,0 +1,218 @@
+//! Platform-independent description of disks, partitions and volumes.
+//!
+//! Platform crates build these values from OS tools; the UI only displays
+//! them. All sizes are in bytes.
+
+use serde::Serialize;
+
+use crate::safety::Protection;
+
+/// Everything discovered in one scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Inventory {
+    /// Physical (or disk-image) whole disks, in the order the OS reports them.
+    pub disks: Vec<Disk>,
+    /// APFS containers whose physical store was not found on any listed disk.
+    /// Kept so that nothing the OS reports is silently hidden.
+    pub unattached_containers: Vec<ApfsContainer>,
+}
+
+/// Where a disk is connected, as reported by the OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Location {
+    Internal,
+    External,
+    /// The OS did not say. Treated as protected (fail safe).
+    Unknown,
+}
+
+/// Partition table type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "raw")]
+pub enum PartitionScheme {
+    Gpt,
+    Mbr,
+    ApplePartitionMap,
+    /// No partition table: a file system spans the whole disk, or the disk
+    /// is blank.
+    None,
+    /// Something we do not recognise; the raw OS string is kept.
+    Other(String),
+}
+
+/// A whole disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Disk {
+    /// OS identifier, e.g. `disk4`.
+    pub id: String,
+    /// Device path, e.g. `/dev/disk4`.
+    pub device_node: String,
+    pub size: u64,
+    /// Model name reported by the device, if any.
+    pub media_name: Option<String>,
+    pub scheme: PartitionScheme,
+    /// Bus, e.g. `USB`, `Apple Fabric`, `Disk Image`.
+    pub bus: Option<String>,
+    pub location: Location,
+    /// True for disk images and other virtual devices.
+    pub is_virtual: bool,
+    pub removable: bool,
+    pub ejectable: bool,
+    pub block_size: Option<u64>,
+    /// Partitions in table order. When `scheme` is `None` and the disk holds
+    /// a file system, this contains one entry describing the whole disk.
+    pub partitions: Vec<Partition>,
+    /// Whether this disk must be refused for changes, and why.
+    pub protection: Protection,
+}
+
+/// One entry of a partition table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Partition {
+    /// OS identifier, e.g. `disk4s2`.
+    pub id: String,
+    pub size: u64,
+    /// Partition type as reported by the OS, e.g. `EFI`, `Apple_APFS`,
+    /// `Microsoft Basic Data`, `Linux Filesystem`.
+    pub type_name: Option<String>,
+    /// Human-readable file system name, e.g. `ExFAT`, `APFS`.
+    pub filesystem: Option<String>,
+    pub volume_name: Option<String>,
+    pub mount_point: Option<String>,
+    /// Set when this partition is the physical store of an APFS container.
+    pub apfs_container: Option<ApfsContainer>,
+}
+
+/// An APFS container and the volumes inside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApfsContainer {
+    /// Synthesised disk identifier, e.g. `disk3`.
+    pub id: String,
+    pub size: u64,
+    /// Partitions backing this container, e.g. `["disk0s2"]`.
+    pub physical_stores: Vec<String>,
+    pub volumes: Vec<ApfsVolume>,
+}
+
+/// A volume inside an APFS container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApfsVolume {
+    pub id: String,
+    pub name: Option<String>,
+    /// Where the volume (or its mounted snapshot) is mounted.
+    pub mount_point: Option<String>,
+    pub capacity_in_use: Option<u64>,
+    /// macOS-internal helper volume (Preboot, Recovery, ...).
+    pub os_internal: bool,
+}
+
+impl Disk {
+    /// All mount points on this disk, including volumes inside APFS
+    /// containers stored on its partitions.
+    pub fn mount_points(&self) -> impl Iterator<Item = &str> {
+        self.partitions.iter().flat_map(|p| {
+            p.mount_point.as_deref().into_iter().chain(
+                p.apfs_container
+                    .iter()
+                    .flat_map(|c| c.volumes.iter())
+                    .filter_map(|v| v.mount_point.as_deref()),
+            )
+        })
+    }
+
+    /// Bytes not covered by any listed partition (unallocated space, GPT
+    /// headers, alignment gaps). Approximate: partition offsets are not
+    /// known at this stage.
+    pub fn unpartitioned_bytes(&self) -> u64 {
+        let used: u64 = self.partitions.iter().map(|p| p.size).sum();
+        self.size.saturating_sub(used)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part(id: &str, size: u64, mount: Option<&str>) -> Partition {
+        Partition {
+            id: id.into(),
+            size,
+            type_name: None,
+            filesystem: None,
+            volume_name: None,
+            mount_point: mount.map(Into::into),
+            apfs_container: None,
+        }
+    }
+
+    fn disk(partitions: Vec<Partition>) -> Disk {
+        Disk {
+            id: "disk9".into(),
+            device_node: "/dev/disk9".into(),
+            size: 1000,
+            media_name: None,
+            scheme: PartitionScheme::Gpt,
+            bus: None,
+            location: Location::External,
+            is_virtual: false,
+            removable: false,
+            ejectable: true,
+            block_size: Some(512),
+            partitions,
+            protection: Protection::default(),
+        }
+    }
+
+    #[test]
+    fn mount_points_include_apfs_volumes() {
+        let mut p2 = part("disk9s2", 600, None);
+        p2.apfs_container = Some(ApfsContainer {
+            id: "disk10".into(),
+            size: 600,
+            physical_stores: vec!["disk9s2".into()],
+            volumes: vec![
+                ApfsVolume {
+                    id: "disk10s1".into(),
+                    name: Some("Data".into()),
+                    mount_point: Some("/Volumes/Data".into()),
+                    capacity_in_use: Some(10),
+                    os_internal: false,
+                },
+                ApfsVolume {
+                    id: "disk10s2".into(),
+                    name: Some("Unmounted".into()),
+                    mount_point: None,
+                    capacity_in_use: None,
+                    os_internal: false,
+                },
+            ],
+        });
+        let d = disk(vec![part("disk9s1", 200, Some("/Volumes/EFI")), p2]);
+        let mounts: Vec<_> = d.mount_points().collect();
+        assert_eq!(mounts, vec!["/Volumes/EFI", "/Volumes/Data"]);
+    }
+
+    #[test]
+    fn unpartitioned_bytes_never_underflows() {
+        let d = disk(vec![part("disk9s1", 700, None), part("disk9s2", 200, None)]);
+        assert_eq!(d.unpartitioned_bytes(), 100);
+        let over = disk(vec![part("disk9s1", 5000, None)]);
+        assert_eq!(over.unpartitioned_bytes(), 0);
+    }
+
+    #[test]
+    fn serializes_to_camel_case_json() {
+        let d = disk(vec![]);
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(json["deviceNode"], "/dev/disk9");
+        assert_eq!(json["location"], "external");
+        assert_eq!(json["scheme"]["kind"], "gpt");
+        assert_eq!(json["protection"]["isProtected"], false);
+    }
+}

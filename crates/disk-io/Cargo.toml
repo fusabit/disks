@@ -1,0 +1,10 @@
+[package]
+name = "fusabit-disk-io"
+description = "The only code in Fusabit Disks allowed to open block devices."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
