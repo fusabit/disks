@@ -153,7 +153,6 @@ export interface Plan {
   steps: Step[];
   previews: DiskPreview[];
   error: { step: number; message: string } | null;
-  confirmations: { disk: string; name: string }[];
 }
 
 export type CheckStatus = "ok" | "problems" | "notChecked";

@@ -265,29 +265,16 @@ struct ApplyReport {
 async fn apply_operations(
     app: AppHandle,
     ops: Vec<Operation>,
-    typed_names: HashMap<String, String>,
 ) -> Result<ApplyReport, String> {
-    blocking(move || apply(&app, &ops, &typed_names)).await
+    blocking(move || apply(&app, &ops)).await
 }
 
-fn apply(
-    app: &AppHandle,
-    ops: &[Operation],
-    typed: &HashMap<String, String>,
-) -> Result<ApplyReport, String> {
+fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
     let policy = policy();
     let inv = discover()?;
     let plan = ops::plan(&inv, ops, policy);
     if let Some(e) = &plan.error {
         return Err(format!("Step {}: {}", e.step + 1, e.message));
-    }
-    for c in &plan.confirmations {
-        if typed.get(&c.disk).map(|t| t.trim()) != Some(c.name.as_str()) {
-            return Err(format!(
-                "Type the name of {} (\"{}\") to confirm.",
-                c.disk, c.name
-            ));
-        }
     }
 
     let mut report = ApplyReport {

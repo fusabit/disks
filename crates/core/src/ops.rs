@@ -395,14 +395,6 @@ pub struct PlanError {
     pub message: String,
 }
 
-/// A physical disk the user must name to confirm Apply.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TypedConfirmation {
-    pub disk: String,
-    pub name: String,
-}
-
 /// The whole queue, simulated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -413,7 +405,6 @@ pub struct Plan {
     /// as they are now).
     pub previews: Vec<DiskPreview>,
     pub error: Option<PlanError>,
-    pub confirmations: Vec<TypedConfirmation>,
 }
 
 /// Gaps smaller than this are alignment, not usable free space.
@@ -1044,23 +1035,10 @@ pub fn plan(inv: &Inventory, ops: &[Operation], policy: Policy) -> Plan {
         }
     }
 
-    let mut confirmations: Vec<TypedConfirmation> = Vec::new();
-    for s in &steps {
-        if let Some(d) = inv.disks.iter().find(|d| d.id == s.disk) {
-            if !d.is_virtual && !confirmations.iter().any(|c| c.disk == d.id) {
-                confirmations.push(TypedConfirmation {
-                    disk: d.id.clone(),
-                    name: d.media_name.clone().unwrap_or_else(|| d.id.clone()),
-                });
-            }
-        }
-    }
-
     Plan {
         steps,
         previews,
         error,
-        confirmations,
     }
 }
 

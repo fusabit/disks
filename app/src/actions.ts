@@ -742,7 +742,6 @@ export function applyChanges(opts: {
 }): void {
   const { inventory, plan } = opts;
   const queue = [...opts.queue];
-  const typed: Record<string, string> = {};
   let keepQueue = true;
   let ran = false;
 
@@ -764,28 +763,17 @@ export function applyChanges(opts: {
     h("summary", {}, "Show the exact commands"),
     h("pre", { class: "pre" }, plan.steps.flatMap((s, i) => [`# ${i + 1}. ${s.summary}`, ...s.commands]).join("\n")),
   );
-  const confirmFields = plan.confirmations.map((c) => {
-    const input = h("input", { type: "text", class: "input", spellcheck: "false", autocomplete: "off", "aria-label": `Name of ${c.disk}` }) as HTMLInputElement;
-    input.addEventListener("input", () => {
-      typed[c.disk] = input.value;
-      dialog.setDisabled("Apply", !allTyped());
-    });
-    return field(`${c.disk} is a physical disk. Type its name, “${c.name}”, to confirm:`, input);
-  });
-  const allTyped = () => plan.confirmations.every((c) => (typed[c.disk] ?? "").trim() === c.name);
-
   const dialog = openDialog({
     title: plan.steps.length === 1 ? "Apply 1 change" : `Apply ${plan.steps.length} changes`,
     wide: true,
     body: [
       ...groups,
       commands,
-      ...confirmFields,
       h("p", { class: "question" }, "Are you sure you want to apply these changes? This operation cannot be undone."),
     ],
     buttons: [
       { label: "Cancel", autofocus: true },
-      { label: "Apply", kind: "danger", disabled: !allTyped(), action: () => run() },
+      { label: "Apply", kind: "danger", action: () => run() },
     ],
     onClose: () => {
       if (ran) opts.finished(keepQueue);
@@ -805,7 +793,7 @@ export function applyChanges(opts: {
       steps[p.step]?.set(p.state as StepState);
     });
     api
-      .apply(queue, typed)
+      .apply(queue)
       .then((r) => {
         if (r.dryRun) {
           dialog.setBody(

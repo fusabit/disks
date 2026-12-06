@@ -719,23 +719,9 @@ fn images_only_mode_never_changes_physical_disks() {
         err(&plan(&i, &[delete("disk5s2")], DEV)),
         "Only disk images can be changed while FUSABIT_IMAGES_ONLY=1 is set."
     );
-    // Normally physical disks may be changed, but only with the disk's name
-    // typed in.
+    // Normally physical disks may be changed.
     let release = plan(&i, &[delete("disk5s2")], RELEASE);
     assert_eq!(release.error, None);
-    assert_eq!(
-        release.confirmations,
-        vec![TypedConfirmation {
-            disk: "disk5".into(),
-            name: "DataTraveler 2.0".into()
-        }]
-    );
-}
-
-#[test]
-fn disk_images_need_no_typed_name() {
-    let plan = plan(&inv(vec![test_image()]), &[delete("disk5s2")], DEV);
-    assert!(plan.confirmations.is_empty());
 }
 
 #[test]
