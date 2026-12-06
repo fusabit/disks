@@ -5,7 +5,7 @@
 import { api, onProgress, type Progress } from "./api";
 import { h } from "./dom";
 import { diskTitle, formatBytes } from "./format";
-import type { Disk, Inventory, NewFs, Operation, Plan, TableScheme } from "./types";
+import type { Disk, FsKey, Inventory, NewFs, Operation, Partition, Plan, ResizeInfo, TableScheme } from "./types";
 import { openDialog, type Dialog } from "./ui";
 
 const MIB = 1024 * 1024;
@@ -96,12 +96,18 @@ const FS_OPTIONS: { value: NewFs; label: string; help: string }[] = [
   { value: "apfs", label: "APFS", help: "Macs only. Needs a GPT partition table." },
   { value: "exfat", label: "exFAT", help: "Mac, Windows and Linux; files of any size." },
   { value: "fat32", label: "FAT32", help: "Works almost everywhere; files under 4 GB. Name: up to 11 capital letters." },
+  { value: "hfsPlus", label: "HFS+", help: "Older Macs (Mac OS Extended, journaled). Name: up to 255 characters." },
 ];
+
+/** Colour class key of a new file system. */
+function fsKey(fs: NewFs): FsKey {
+  return fs === "hfsPlus" ? "hfsplus" : fs;
+}
 
 const MB = 1e6;
 
 /** 1, 2 or 5 × 10ⁿ MB (decimal, like the sizes shown), about 1/200 of the range. */
-function snapStep(max: number): number {
+export function snapStep(max: number): number {
   const target = Math.max(1, max / MB / 200);
   const p = 10 ** Math.floor(Math.log10(target));
   const n = [1, 2, 5, 10].find((m) => m * p >= target) ?? 10;
@@ -117,7 +123,7 @@ export function newPartitionDialog(opts: {
   const { disk: d, free } = opts;
   let fs: NewFs = "exfat";
   const maxFor = (f: NewFs) => Math.max(0, Math.min(Math.floor((free.size - MIB) / MIB) * MIB, f === "fat32" ? 2 * 1024 ** 4 : Infinity));
-  const minFor = (f: NewFs) => (f === "apfs" ? 64 : f === "fat32" ? 40 : 8) * MIB;
+  const minFor = (f: NewFs) => ({ apfs: 64, fat32: 40, exfat: 8, hfsPlus: 16 })[f] * MIB;
   let size = maxFor(fs);
   let name = "Untitled";
   let valid = false;
@@ -142,7 +148,7 @@ export function newPartitionDialog(opts: {
   function drawBar(): void {
     const max = maxFor(fs);
     const pct = max > 0 ? Math.min(100, (size / max) * 100) : 0;
-    fill.className = `size-fill fs-${fs} new`;
+    fill.className = `size-fill fs-${fsKey(fs)} new`;
     fill.style.width = `${pct}%`;
     rest.style.width = `${100 - pct}%`;
     handle.style.left = `${pct}%`;
@@ -281,6 +287,224 @@ export function newPartitionDialog(opts: {
   setFs(fs);
   nameInput.focus();
   nameInput.select();
+}
+
+// ---------------------------------------------------------------- format
+
+/** Live validation through core: `tryOp` plans the queue plus a candidate. */
+function liveCheck(summary: HTMLElement, button: string, getDialog: () => Dialog | undefined, plan: () => Promise<Plan>) {
+  let seq = 0;
+  let timer: number | undefined;
+  let valid = false;
+  return {
+    get valid() {
+      return valid;
+    },
+    run(): void {
+      valid = false;
+      getDialog()?.setDisabled(button, true);
+      window.clearTimeout(timer);
+      timer = window.setTimeout(async () => {
+        const mine = ++seq;
+        const p = await plan();
+        if (mine !== seq) return;
+        valid = !p.error;
+        summary.className = p.error ? "summary-line form-error" : "summary-line";
+        summary.textContent = p.error ? p.error.message : (p.steps[p.steps.length - 1]?.summary ?? "");
+        getDialog()?.setDisabled(button, !valid);
+      }, 120);
+    },
+  };
+}
+
+export function formatDialog(opts: {
+  disk: Disk;
+  part: Partition;
+  size: number;
+  tryOp: (op: Operation) => Promise<Plan>;
+  submit: Submit<Operation>;
+}): void {
+  const { disk: d, part } = opts;
+  const current: Partial<Record<FsKey, NewFs>> = { apfs: "apfs", exfat: "exfat", fat32: "fat32", hfsplus: "hfsPlus" };
+  let fs: NewFs = current[part.fs.key] ?? "exfat";
+  if (fs === "apfs" && d.scheme.kind === "mbr") fs = "exfat";
+  let name = part.volumeName ?? "Untitled";
+  if (fs === "fat32") name = name.toUpperCase();
+
+  const fsHelp = h("span", {});
+  const nameInput = h("input", { type: "text", class: "input", value: name, maxlength: "255", spellcheck: "false", "aria-label": "Name" }) as HTMLInputElement;
+  const summary = h("p", { class: "summary-line", "aria-live": "polite" });
+  const op = (): Operation => ({ kind: "formatPartition", disk: d.id, partition: part.id, offset: part.offset, fs, name });
+  let dialog: Dialog | undefined;
+  const check = liveCheck(summary, "Add to Queue", () => dialog, () => opts.tryOp(op()));
+
+  const setFs = (v: NewFs) => {
+    fs = v;
+    fsHelp.textContent = FS_OPTIONS.find((o) => o.value === v)!.help;
+    check.run();
+  };
+  nameInput.addEventListener("input", () => {
+    name = nameInput.value;
+    check.run();
+  });
+
+  dialog = openDialog({
+    title: "Format Partition",
+    wide: true,
+    body: [
+      h("p", { class: "muted small" }, `${part.displayName} · ${part.fs.label} · ${formatBytes(opts.size)} on ${diskTitle(d)}.`),
+      field("New file system", segmented("File system", FS_OPTIONS, fs, setFs), fsHelp),
+      field("Name", nameInput),
+      h("div", { class: "notice warn-box", role: "note" }, h("strong", {}, "All data on this partition will be erased."), h("p", {}, "The partition keeps its place and size; everything stored on it is lost when you press Apply.")),
+      summary,
+      h("p", { class: "muted small" }, "The change is only queued. Nothing is written until you press Apply and confirm."),
+    ],
+    buttons: [
+      { label: "Cancel" },
+      {
+        label: "Add to Queue",
+        kind: "danger",
+        disabled: true,
+        action: async () => {
+          if (!check.valid) return false;
+          const err = await opts.submit(op());
+          if (err) {
+            summary.className = "summary-line form-error";
+            summary.textContent = err;
+            return false;
+          }
+          return undefined;
+        },
+      },
+    ],
+  });
+  nameInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && check.valid) dialog?.el.querySelector<HTMLButtonElement>('button[data-label="Add to Queue"]')?.click();
+  });
+  setFs(fs);
+  nameInput.focus();
+  nameInput.select();
+}
+
+// ---------------------------------------------------------------- resize
+
+export function resizeDialog(opts: {
+  disk: Disk;
+  part: Partition;
+  info: ResizeInfo;
+  tryResize: (size: number) => Promise<Plan>;
+  submit: Submit<number>;
+}): void {
+  const { disk: d, part, info } = opts;
+  const { min, max } = info;
+  let size = info.current;
+  const step = snapStep(max);
+
+  const sizeInput = h("input", { type: "text", class: "input size-input", inputmode: "decimal", "aria-label": "New size" }) as HTMLInputElement;
+  const unitSelect = h("select", { class: "input unit", "aria-label": "Unit" }, h("option", { value: "MB" }, "MB"), h("option", { value: "GB" }, "GB")) as HTMLSelectElement;
+  const fill = h("div", { class: `size-fill fs-${part.fs.key}` });
+  const rest = h("div", { class: "size-rest" });
+  const minMark = h("div", { class: "size-min", title: "Smallest safe size" });
+  const handle = h("div", { class: "size-handle", role: "slider", tabindex: "0", "aria-label": "New partition size" });
+  const bar = h("div", { class: "size-bar" }, fill, rest, minMark, handle);
+  const summary = h("p", { class: "summary-line", "aria-live": "polite" });
+  let dialog: Dialog | undefined;
+  const check = liveCheck(summary, "Add to Queue", () => dialog, () => opts.tryResize(size));
+
+  function showSize(): void {
+    const unit = size >= 1e9 ? "GB" : "MB";
+    unitSelect.value = unit;
+    const v = size / (unit === "GB" ? 1e9 : 1e6);
+    sizeInput.value = unit === "GB" ? String(Math.round(v * 100) / 100) : String(Math.round(v));
+  }
+  function drawBar(): void {
+    const pct = Math.min(100, (size / max) * 100);
+    fill.style.width = `${pct}%`;
+    rest.style.width = `${100 - pct}%`;
+    handle.style.left = `${pct}%`;
+    minMark.style.left = `${(min / max) * 100}%`;
+    handle.setAttribute("aria-valuemin", String(min));
+    handle.setAttribute("aria-valuemax", String(max));
+    handle.setAttribute("aria-valuenow", String(size));
+    handle.setAttribute("aria-valuetext", formatBytes(size));
+    fill.textContent = pct > 18 ? formatBytes(size) : "";
+    rest.textContent = 100 - pct > 18 ? `${formatBytes(max - size)} free after it` : "";
+  }
+  function setSize(bytes: number, fromTyping = false): void {
+    size = bytes >= max ? max : bytes <= min ? min : Math.round(bytes / MB) * MB;
+    if (!fromTyping) showSize();
+    drawBar();
+    check.run();
+  }
+  const snapped = (bytes: number) => (max - bytes < step / 2 ? max : bytes - min < step / 2 ? min : Math.round(bytes / step) * step);
+  const fromPointer = (e: PointerEvent) => {
+    const r = bar.getBoundingClientRect();
+    setSize(snapped(Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * max));
+  };
+  bar.addEventListener("pointerdown", (e) => {
+    bar.setPointerCapture(e.pointerId);
+    handle.focus();
+    fromPointer(e);
+  });
+  bar.addEventListener("pointermove", (e) => {
+    if (bar.hasPointerCapture(e.pointerId)) fromPointer(e);
+  });
+  handle.addEventListener("keydown", (e) => {
+    const k = step * (e.shiftKey ? 10 : 1);
+    const moves: Record<string, number> = { ArrowRight: k, ArrowUp: k, ArrowLeft: -k, ArrowDown: -k };
+    if (e.key in moves) setSize(snapped(size + moves[e.key]));
+    else if (e.key === "Home") setSize(min);
+    else if (e.key === "End") setSize(max);
+    else return;
+    e.preventDefault();
+  });
+  const typed = () => {
+    const v = parseFloat(sizeInput.value.replace(",", "."));
+    if (!Number.isFinite(v)) return;
+    // Typed sizes are checked as typed, so too small or too large is said.
+    size = Math.round(v * (unitSelect.value === "GB" ? 1e9 : 1e6));
+    drawBar();
+    check.run();
+  };
+  sizeInput.addEventListener("input", typed);
+  sizeInput.addEventListener("blur", () => setSize(size));
+  unitSelect.addEventListener("change", typed);
+
+  dialog = openDialog({
+    title: "Resize Partition",
+    wide: true,
+    body: [
+      h("p", { class: "muted small" }, `${part.displayName} · ${part.fs.label} · now ${formatBytes(info.current)} on ${diskTitle(d)}. The start stays where it is; the end moves.`),
+      field("New size", h("div", { class: "size-row" }, sizeInput, unitSelect), "Type a size, or drag the edge in the bar below."),
+      bar,
+      h("p", { class: "muted small" }, `Smallest: ${formatBytes(min)} (the space in use plus a safety margin) · Largest: ${formatBytes(max)}`),
+      summary,
+      h("p", { class: "muted small" }, "The change is only queued. Nothing is written until you press Apply and confirm. Back up important data first."),
+    ],
+    buttons: [
+      { label: "Cancel" },
+      {
+        label: "Add to Queue",
+        kind: "primary",
+        disabled: true,
+        action: async () => {
+          if (!check.valid) return false;
+          const err = await opts.submit(size);
+          if (err) {
+            summary.className = "summary-line form-error";
+            summary.textContent = err;
+            return false;
+          }
+          return undefined;
+        },
+      },
+    ],
+  });
+  showSize();
+  drawBar();
+  summary.textContent = "Drag the edge or type the new size.";
+  sizeInput.focus();
+  sizeInput.select();
 }
 
 // ---------------------------------------------------------------- check

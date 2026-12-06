@@ -63,6 +63,8 @@ export interface Partition {
   /** Free bytes when mounted and known; null = unknown. */
   freeSpace: number | null;
   apfsContainer: ApfsContainer | null;
+  /** OS resize limits (APFS, HFS+ on changeable disks). */
+  resizeLimits: { min: number; max: number } | null;
 }
 
 export interface Disk {
@@ -93,13 +95,16 @@ export interface Inventory {
 // ---- operation queue (mirrors fusabit-core::ops) ----
 
 export type TableScheme = "gpt" | "mbr";
-export type NewFs = "apfs" | "exfat" | "fat32";
+export type NewFs = "apfs" | "exfat" | "fat32" | "hfsPlus";
 
+/** `offset` = where the target partition starts (Apply finds it by that). */
 export type Operation =
   | { kind: "newPartitionTable"; disk: string; scheme: TableScheme }
   | { kind: "createPartition"; disk: string; offset: number; size: number; fs: NewFs; name: string }
-  | { kind: "deletePartition"; disk: string; partition: string }
-  | { kind: "repair"; disk: string; partition: string | null };
+  | { kind: "deletePartition"; disk: string; partition: string; offset?: number | null }
+  | { kind: "repair"; disk: string; partition: string | null; offset?: number | null }
+  | { kind: "formatPartition"; disk: string; partition: string; offset?: number | null; fs: NewFs; name: string }
+  | { kind: "resizePartition"; disk: string; partition: string; offset?: number | null; size: number };
 
 export type RegionContent =
   | { kind: "existing"; partition: string }
@@ -121,7 +126,21 @@ export interface DiskPreview {
   regions: Region[];
   deleted: string[];
   repairs: string[];
+  formats: { partition: string; fs: FsKind; name: string }[];
+  resized: string[];
+  resize: ResizeInfo[];
+  /** Why no partition can be added, e.g. a full MBR. */
+  newPartitionBlocked: string | null;
   offsetsKnown: boolean;
+}
+
+export interface ResizeInfo {
+  partition: string;
+  current: number;
+  min: number;
+  max: number;
+  /** Set when the partition can't be resized. */
+  reason: string | null;
 }
 
 export interface Step {

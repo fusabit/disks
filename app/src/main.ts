@@ -11,10 +11,10 @@ import { h } from "./dom";
 import { bestUsedFor, diskTitle, formatBytes, locationLabel, protectionSummary, schemeLabel, UNALLOCATED } from "./format";
 import { icon } from "./icons";
 import { runIntro } from "./logo";
-import { applyChanges, checkForErrors, confirmDiscard, newPartitionDialog, newTableDialog } from "./actions";
+import { applyChanges, checkForErrors, confirmDiscard, formatDialog, newPartitionDialog, newTableDialog, resizeDialog, snapStep } from "./actions";
 import { initTheme, themeSwitch } from "./theme";
 import { attachTooltip } from "./tooltip";
-import type { ApfsContainer, ApfsVolume, AppInfo, Disk, DiskPreview, FsKind, Inventory, Operation, Partition, Plan } from "./types";
+import type { ApfsContainer, ApfsVolume, AppInfo, Disk, DiskPreview, FsKind, Inventory, Operation, Partition, Plan, ResizeInfo } from "./types";
 import { dialogOpen, openContextMenu, alertDialog, type MenuEntry } from "./ui";
 import { loadViewPrefs, viewMenu } from "./view";
 
@@ -238,6 +238,9 @@ interface Row {
   /** Free space that a queued change frees up. */
   pending?: boolean;
   repair?: boolean;
+  /** Queued format (fs and name show the new ones). */
+  formatted?: boolean;
+  resized?: boolean;
 }
 
 /** Without a plan (demo, quick scan): the disk as it is, in order. */
@@ -249,7 +252,19 @@ function localLayout(d: Disk): DiskPreview {
     return { offset, size: p.size, content: { kind: "existing", partition: p.id } };
   });
   if (d.size - cursor >= MIB) regions.push({ offset: cursor, size: d.size - cursor, content: { kind: "free" } });
-  return { disk: d.id, scheme: "gpt", newTable: null, regions, deleted: [], repairs: [], offsetsKnown: false };
+  return {
+    disk: d.id,
+    scheme: "gpt",
+    newTable: null,
+    regions,
+    deleted: [],
+    repairs: [],
+    formats: [],
+    resized: [],
+    resize: [],
+    newPartitionBlocked: null,
+    offsetsKnown: false,
+  };
 }
 
 function previewOf(d: Disk): DiskPreview {
@@ -270,7 +285,19 @@ function rowsOf(d: Disk): Row[] {
     if (c.kind === "existing") {
       const part = d.partitions.find((p) => p.id === c.partition);
       if (!part) continue;
-      rows.push({ key: part.id, kind: "existing", offset: r.offset, size: r.size, fs: part.fs, name: part.displayName, part, repair: pv.repairs.includes(part.id) });
+      const fmt = pv.formats.find((f) => f.partition === part.id);
+      rows.push({
+        key: part.id,
+        kind: "existing",
+        offset: r.offset,
+        size: r.size,
+        fs: fmt?.fs ?? part.fs,
+        name: fmt?.name ?? part.displayName,
+        part,
+        repair: pv.repairs.includes(part.id),
+        formatted: !!fmt,
+        resized: pv.resized.includes(part.id),
+      });
     } else if (c.kind === "new") {
       rows.push({ key: `new:${c.step}`, kind: "new", offset: r.offset, size: r.size, fs: c.fs, name: c.name, step: c.step });
     } else if (visibleFree(d, r.size)) {
@@ -315,6 +342,10 @@ function selectedDisk(): Disk | null {
 function selectedRowOf(d: Disk): Row | null {
   const key = currentKey(d);
   return tableRowsOf(d).find((r) => r.key === key) ?? null;
+}
+
+function resizeInfoOf(d: Disk, partition: string): ResizeInfo | null {
+  return previewOf(d).resize.find((r) => r.partition === partition) ?? null;
 }
 
 function pendingCount(diskId: string): number {
@@ -367,14 +398,18 @@ function syncControls(): void {
   const row = d ? selectedRowOf(d) : null;
   const canChange = !!d && !lockReason(d);
   const canCheck = !!d && !checkLockReason(d);
+  const live = row?.kind === "existing";
+  const info = live && d ? resizeInfoOf(d, row.key) : null;
   void api
     .setMenu({
       undo: !busy && queue.length > 0,
       refresh: !busy,
       "disk.new-table": canChange,
       "disk.check": canCheck,
-      "partition.new": canChange && row?.kind === "free",
-      "partition.delete": canChange && row?.kind === "existing",
+      "partition.new": canChange && row?.kind === "free" && !previewOf(d!).newPartitionBlocked,
+      "partition.delete": canChange && live,
+      "partition.format": canChange && live,
+      "partition.resize": canChange && live && !!info && !info.reason && info.min < info.max,
       "partition.check": canCheck && row?.kind === "existing" && !isDeleted(d!, row.key),
     })
     .catch(() => {});
@@ -458,21 +493,30 @@ function rowMenu(d: Disk, row: Row): MenuEntry[] {
   const last = queue.length > 0 && queue[queue.length - 1].disk === d.id;
   const entries: MenuEntry[] = [];
   switch (row.kind) {
-    case "free":
+    case "free": {
+      const blocked = previewOf(d).newPartitionBlocked;
       entries.push(
         { header: `Free space · ${formatBytes(row.size)}` },
         ...lockedEntries(lock),
-        { label: "New Partition…", disabled: !!lock, onSelect: () => newPartition(d, row) },
+        { label: "New Partition…", disabled: !!lock || !!blocked, onSelect: () => newPartition(d, row) },
+        ...(blocked && !lock ? [{ note: blocked }] : []),
       );
       break;
-    case "existing":
+    }
+    case "existing": {
+      const info = resizeInfoOf(d, row.key);
+      const noResize = info?.reason ?? (info && info.min >= info.max ? "There is no room to grow and nothing to shrink." : null);
       entries.push(
         { header: row.name },
         ...lockedEntries(lock ?? checkLock),
+        { label: "Format…", disabled: !!lock, onSelect: () => formatPartition(d, row) },
+        { label: "Resize…", disabled: !!lock || !info || !!noResize, onSelect: () => resizePartition(d, row) },
+        ...(noResize && !lock ? [{ note: noResize }] : []),
         { label: "Delete Partition", danger: true, disabled: !!lock, onSelect: () => deletePartition(d, row.key) },
         { label: "Check Partition for Errors", disabled: !!checkLock, onSelect: () => check(d, row.key) },
       );
       break;
+    }
     case "new":
       entries.push(
         { header: `${row.name} (new)` },
@@ -523,10 +567,69 @@ function newPartition(d: Disk, row: Row): void {
   });
 }
 
+function formatPartition(d: Disk, row: Row): void {
+  if (lockReason(d) || !row.part) return;
+  const part = row.part;
+  formatDialog({
+    disk: d,
+    part,
+    size: row.size,
+    tryOp: tryOperation,
+    submit: (op) => enqueue(op, () => part.id),
+  });
+}
+
+/** Queue a resize. A resize of the same partition that was the last queued
+ *  change is replaced, so dragging back and forth leaves one item. */
+function resizeOp(d: Disk, part: Partition, size: number): { base: Operation[]; op: Operation; replace: boolean } {
+  const last = queue[queue.length - 1];
+  const replace = last?.kind === "resizePartition" && last.disk === d.id && last.partition === part.id;
+  const base = replace ? queue.slice(0, -1) : queue;
+  return { base, op: { kind: "resizePartition", disk: d.id, partition: part.id, offset: part.offset, size }, replace };
+}
+
+async function queueResize(d: Disk, part: Partition, size: number): Promise<string | null> {
+  const { base, op, replace } = resizeOp(d, part, size);
+  const next = await api.plan([...base, op]);
+  if (next.error) {
+    // Dragged back to where it was before the queued resize: drop that item.
+    if (replace && next.error.message === "The partition already has this size.") {
+      queue = base;
+      await replan();
+      render();
+      return null;
+    }
+    return next.error.message;
+  }
+  queue = [...base, op];
+  plan = next;
+  selectedRow.set(d.id, part.id);
+  selectedDiskId = d.id;
+  render();
+  return null;
+}
+
+function resizePartition(d: Disk, row: Row): void {
+  if (lockReason(d) || !row.part) return;
+  const part = row.part;
+  const info = resizeInfoOf(d, part.id);
+  if (!info || info.reason || info.min >= info.max) return;
+  resizeDialog({
+    disk: d,
+    part,
+    info,
+    tryResize: (size) => {
+      const { base, op } = resizeOp(d, part, size);
+      return api.plan([...base, op]);
+    },
+    submit: (size) => queueResize(d, part, size),
+  });
+}
+
 function deletePartition(d: Disk, id: string): void {
   if (lockReason(d)) return;
   const part = d.partitions.find((p) => p.id === id);
-  void enqueue({ kind: "deletePartition", disk: d.id, partition: id }, (p) => {
+  void enqueue({ kind: "deletePartition", disk: d.id, partition: id, offset: part?.offset }, (p) => {
     const pv = p.previews.find((x) => x.disk === d.id);
     const at = part?.offset ?? -1;
     const free = pv?.regions.find((r) => r.content.kind === "free" && r.offset <= at && at < r.offset + r.size);
@@ -551,7 +654,7 @@ function check(d: Disk, partition: string | null): void {
     disk: d,
     partition,
     canRepair: !lockReason(d),
-    repair: () => enqueue({ kind: "repair", disk: d.id, partition }),
+    repair: () => enqueue({ kind: "repair", disk: d.id, partition, offset: part?.offset }),
   });
 }
 
@@ -586,6 +689,12 @@ function onMenuItem(id: string): void {
       break;
     case "partition.delete":
       if (row?.kind === "existing") deletePartition(d, row.key);
+      break;
+    case "partition.format":
+      if (row?.kind === "existing") formatPartition(d, row);
+      break;
+    case "partition.resize":
+      if (row?.kind === "existing") resizePartition(d, row);
       break;
     case "partition.check":
       if (row?.kind === "existing") check(d, row.key);
@@ -740,8 +849,118 @@ function renderMap(d: Disk, key: string | null): HTMLElement {
       if (next >= 0 && next < keys.length) select(d, keys[next], true);
     },
   });
-  map.append(...rows.map((r) => segment(d, r, key)));
+  const segs = rows.map((r) => segment(d, r, key));
+  map.append(...segs);
+  // Dividers between a resizable partition and the free space after it.
+  if (!lockReason(d)) {
+    for (let i = rows.length - 2; i >= 0; i--) {
+      const [left, right] = [rows[i], rows[i + 1]];
+      if (left.kind !== "existing" || right.kind !== "free" || !left.part) continue;
+      const info = resizeInfoOf(d, left.key);
+      if (!info || info.reason || info.min >= info.max) continue;
+      segs[i].after(divider(d, map, left, right, info, segs[i], segs[i + 1]));
+    }
+  }
   return map;
+}
+
+/** Drag (or arrow keys) to resize; sizes update live, snapping to round MB.
+ *  Releasing only queues the resize. */
+function divider(d: Disk, map: HTMLElement, left: Row, right: Row, info: ResizeInfo, leftEl: HTMLElement, rightEl: HTMLElement): HTMLElement {
+  const part = left.part!;
+  const total = left.size + right.size;
+  const step = snapStep(d.size);
+  const clamp = (n: number) => Math.min(info.max, Math.max(info.min, n));
+  const snap = (n: number) => {
+    if (info.max - n < step / 2) return info.max;
+    if (n - info.min < step / 2) return info.min;
+    return clamp(Math.round(n / step) * step);
+  };
+  const el = h("div", {
+    class: "map-divider",
+    role: "separator",
+    tabindex: "0",
+    "aria-orientation": "vertical",
+    "aria-label": `Resize ${left.name}`,
+    "aria-valuemin": String(info.min),
+    "aria-valuemax": String(info.max),
+    "aria-valuenow": String(left.size),
+    "aria-valuetext": formatBytes(left.size),
+    "data-for": left.key,
+    title: `Drag to resize ${left.name} (${formatBytes(info.min)} to ${formatBytes(info.max)})`,
+  });
+  let size = left.size;
+  let tip: HTMLElement | null = null;
+  const show = (n: number, x: number, y: number) => {
+    size = n;
+    leftEl.style.flexGrow = String(n);
+    rightEl.style.flexGrow = String(Math.max(0, total - n));
+    const sz = leftEl.querySelector(".seg-size");
+    if (sz) sz.textContent = `${formatBytes(n)} · ${left.name}`;
+    const fz = rightEl.querySelector(".seg-size");
+    if (fz) fz.textContent = formatBytes(Math.max(0, total - n));
+    el.setAttribute("aria-valuenow", String(n));
+    el.setAttribute("aria-valuetext", formatBytes(n));
+    tip ??= document.body.appendChild(h("div", { class: "map-tip", role: "status" }));
+    tip.textContent = `${left.name}: ${formatBytes(n)}`;
+    tip.style.left = `${x}px`;
+    tip.style.top = `${y}px`;
+  };
+  const commit = () => {
+    tip?.remove();
+    tip = null;
+    el.classList.remove("dragging");
+    if (size === left.size) return;
+    void queueResize(d, part, size).then((err) => {
+      if (err) {
+        alertDialog("Can't resize this partition", err);
+        render();
+      } else {
+        detailEl.querySelector<HTMLElement>(`.map-divider[data-for="${CSS.escape(left.key)}"]`)?.focus();
+      }
+    });
+  };
+  let startX = 0;
+  el.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    el.setPointerCapture(e.pointerId);
+    el.classList.add("dragging");
+    el.focus();
+    startX = e.clientX;
+  });
+  el.addEventListener("pointermove", (e) => {
+    if (!el.hasPointerCapture(e.pointerId)) return;
+    const width = map.getBoundingClientRect().width;
+    const n = snap(left.size + ((e.clientX - startX) / Math.max(width, 1)) * d.size);
+    const r = el.getBoundingClientRect();
+    show(n, e.clientX, r.top);
+  });
+  el.addEventListener("pointerup", (e) => {
+    if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    commit();
+  });
+  el.addEventListener("keydown", (e) => {
+    const k = step * (e.shiftKey ? 10 : 1);
+    let n: number | null = null;
+    if (e.key === "ArrowRight") n = snap(size + k);
+    else if (e.key === "ArrowLeft") n = snap(size - k);
+    else if (e.key === "Home") n = info.min;
+    else if (e.key === "End") n = info.max;
+    if (n == null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const r = el.getBoundingClientRect();
+    show(n, r.left + r.width / 2, r.top);
+  });
+  el.addEventListener("keyup", (e) => {
+    if (["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) commit();
+  });
+  el.addEventListener("blur", () => {
+    tip?.remove();
+    tip = null;
+  });
+  return el;
 }
 
 function segment(d: Disk, row: Row, key: string | null): HTMLElement {
@@ -754,6 +973,8 @@ function segment(d: Disk, row: Row, key: string | null): HTMLElement {
   if (selected) classes.push("selected");
   if (row.kind === "new") classes.push("new");
   if (row.pending) classes.push("pending");
+  if (row.formatted) classes.push("formatted");
+  if (row.resized) classes.push("resized");
   return h(
     "div",
     {
@@ -774,6 +995,8 @@ function segment(d: Disk, row: Row, key: string | null): HTMLElement {
       row.fs.label,
       row.kind === "new" ? h("span", { class: "badge" }, "New") : null,
       row.repair ? h("span", { class: "badge" }, "Repair") : null,
+      row.formatted ? h("span", { class: "badge" }, "Format") : null,
+      row.resized ? h("span", { class: "badge" }, "Resize") : null,
     ),
     h("span", { class: "seg-size" }, [formatBytes(row.size), row.kind === "free" ? "" : row.name].filter(Boolean).join(" · ")),
   );
@@ -783,7 +1006,7 @@ function segment(d: Disk, row: Row, key: string | null): HTMLElement {
 function renderLegend(d: Disk): HTMLElement | null {
   const kinds = new Map<string, FsKind>();
   for (const r of rowsOf(d)) kinds.set(r.fs.key, r.fs);
-  const marks = rowsOf(d).some((r) => r.kind === "new" || r.pending);
+  const marks = rowsOf(d).some((r) => r.kind === "new" || r.pending || r.formatted || r.resized);
   if (kinds.size === 0) return null;
   return h(
     "ul",
@@ -833,10 +1056,16 @@ function renderDetails(d: Disk, key: string | null): HTMLElement {
   }
   const rows: [string, string | HTMLElement][] = [];
   if (row.kind === "deleted") rows.push(["Status", pendingTag("Pending: deleted when you press Apply")]);
+  else if (row.formatted) rows.push(["Status", pendingTag(`Pending: erased and formatted as ${row.fs.label} “${row.name}” when you press Apply`)]);
   else if (row.repair) rows.push(["Status", pendingTag("Pending: repaired when you press Apply")]);
+  if (row.resized) rows.push(["Resize", pendingTag(`Pending: ${row.size > p.size ? "grown" : "shrunk"} to ${formatBytes(row.size)} when you press Apply`)]);
+  const info = row.kind === "existing" ? resizeInfoOf(d, p.id) : null;
   rows.push(
-    ["File system", p.fs.label],
+    ["File system", row.formatted ? `${p.fs.label} → ${row.fs.label}` : p.fs.label],
     ["Size", `${formatBytes(p.size)} (${p.size.toLocaleString("en-US")} bytes)`],
+    ...(info && !info.reason && !lockReason(d)
+      ? [["Resize range", `${formatBytes(info.min)} to ${formatBytes(info.max)}`] as [string, string]]
+      : []),
     ["Used / free", used != null ? usageBar(used, p.size, usageNote) : p.mountPoint ? "Unknown" : "Unknown (not mounted)"],
     ["Mount point", p.mountPoint ?? (c ? mountSummary(c) : "Not mounted")],
   );
@@ -913,6 +1142,8 @@ function statusTags(row: Row): (HTMLElement | null)[] {
     row.kind === "new" ? h("span", { class: "tag pending" }, "New") : null,
     row.kind === "deleted" ? h("span", { class: "tag pending" }, "Delete") : null,
     row.repair ? h("span", { class: "tag pending" }, "Repair") : null,
+    row.formatted ? h("span", { class: "tag pending" }, "Format") : null,
+    row.resized ? h("span", { class: "tag pending" }, "Resize") : null,
   ];
 }
 
