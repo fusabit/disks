@@ -596,6 +596,65 @@ export function confirmDiscard(count: number, discard: () => void): void {
 
 // ---------------------------------------------------------------- apply
 
+type StepState = "pending" | "running" | "done" | "failed" | "skipped";
+
+const SVG = "http://www.w3.org/2000/svg";
+
+/** Done: green disc with a white check. Failed: red disc with a white X.
+ *  Running: spinner. Waiting (and skipped): grey ring. */
+function statusIcon(state: StepState): SVGSVGElement {
+  const svg = document.createElementNS(SVG, "svg");
+  svg.setAttribute("viewBox", "0 0 20 20");
+  svg.setAttribute("aria-hidden", "true");
+  const add = (tag: string, attrs: Record<string, string>) => {
+    const el = document.createElementNS(SVG, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    svg.append(el);
+    return el;
+  };
+  const mark = { fill: "none", stroke: "var(--status-mark)", "stroke-width": "2.4", "stroke-linecap": "round", "stroke-linejoin": "round" };
+  switch (state) {
+    case "done":
+      add("circle", { cx: "10", cy: "10", r: "10", fill: "var(--status-ok)" });
+      add("path", { d: "M5.6 10.4l3 3 5.8-6.4", ...mark });
+      break;
+    case "failed":
+      add("circle", { cx: "10", cy: "10", r: "10", fill: "var(--status-fail)" });
+      add("path", { d: "M6.6 6.6l6.8 6.8M13.4 6.6l-6.8 6.8", ...mark });
+      break;
+    case "running":
+      add("circle", { cx: "10", cy: "10", r: "8", fill: "none", stroke: "var(--status-wait)", "stroke-width": "2.4", opacity: "0.35" });
+      add("path", { d: "M10 2a8 8 0 0 1 8 8", fill: "none", stroke: "var(--accent)", "stroke-width": "2.4", "stroke-linecap": "round", class: "spin" });
+      break;
+    default:
+      add("circle", { cx: "10", cy: "10", r: "8.6", fill: "none", stroke: "var(--status-wait)", "stroke-width": "1.8" });
+  }
+  return svg;
+}
+
+const STATE_LABEL: Record<StepState, string> = {
+  pending: "Waiting",
+  running: "Running",
+  done: "Done",
+  failed: "Failed",
+  skipped: "Not run",
+};
+
+function stepItem(summary: string): { li: HTMLElement; set: (s: StepState, error?: string) => void } {
+  const icon = h("span", { class: "step-icon" });
+  const label = h("span", { class: "sr-only" });
+  const li = h("li", { class: "step pending" }, icon, h("span", { class: "step-text" }, label, summary));
+  const set = (state: StepState, error?: string) => {
+    li.className = `step ${state}`;
+    icon.replaceChildren(statusIcon(state));
+    label.textContent = `${STATE_LABEL[state]}: `;
+    li.querySelector(".step-error")?.remove();
+    if (error) li.append(h("div", { class: "step-error", role: "alert" }, error));
+  };
+  set("pending");
+  return { li, set };
+}
+
 const ADMIN_HELP =
   "This change needs administrator rights. Fusabit Disks never uses sudo; a separate privileged helper will handle such changes in a later version. Nothing after this step was run.";
 
@@ -663,13 +722,13 @@ export function applyChanges(opts: {
     ran = true;
     dialog.dismissable = false;
     opts.setApplying(true);
-    const items = plan.steps.map((s) => h("li", { class: "step pending" }, h("span", { class: "step-icon", "aria-hidden": "true" }), s.summary));
+    const steps = plan.steps.map((s) => stepItem(s.summary));
+    const items = steps.map((s) => s.li);
     const status = h("p", { class: "busy" }, h("span", { class: "spinner", "aria-hidden": "true" }), "Applying… Don't disconnect the disk.");
     dialog.setBody(h("ol", { class: "steps" }, ...items), status);
     dialog.setButtons([]);
     const stop = onProgress((p: Progress) => {
-      const li = items[p.step];
-      if (li) li.className = `step ${p.state}`;
+      steps[p.step]?.set(p.state as StepState);
     });
     api
       .apply(queue, typed)
@@ -684,17 +743,16 @@ export function applyChanges(opts: {
         }
         // Something may have been written: the queue no longer matches the disks.
         keepQueue = false;
-        items.forEach((li, i) => {
-          if (i < r.completed) li.className = "step done";
-          else if (i === r.completed && r.error) li.className = "step failed";
-          else if (i > r.completed) li.className = "step skipped";
+        steps.forEach((s, i) => {
+          if (i < r.completed) s.set("done");
+          else if (i === r.completed && r.error) s.set("failed", r.error);
+          else if (i > r.completed) s.set("skipped");
         });
         if (r.error) {
           const notRun = queue.length - r.completed - 1;
           dialog.setBody(
             h("ol", { class: "steps" }, ...items),
             h("p", { class: "result bad" }, r.completed === 0 ? "The change failed. Nothing was changed." : `Stopped after ${r.completed} of ${queue.length} changes.`),
-            h("p", { class: "error-text" }, r.error),
             r.needsAdmin ? h("p", {}, ADMIN_HELP) : null,
             notRun > 0 ? h("p", { class: "muted" }, `The ${notRun === 1 ? "next change was" : `${notRun} later changes were`} not run and ${notRun === 1 ? "has" : "have"} been removed from the queue.`) : null,
             h("p", { class: "muted" }, "The disks are scanned again so you see their real state."),

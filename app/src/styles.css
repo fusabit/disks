@@ -98,6 +98,12 @@
   --fs-xfs: #4a7a3a;
   --fs-swap: #a84a72;
   --on-fs: #ffffff;
+  /* Apply status icons, identical in both themes. White on ok is 5.0:1,
+     on fail 5.6:1; the grey ring is 3:1 or more on both backgrounds. */
+  --status-ok: #1a7f45;
+  --status-fail: #c4313a;
+  --status-wait: #858d9b;
+  --status-mark: #ffffff;
 
   --font-text: "Inter", system-ui, sans-serif;
   --font-display: "Space Grotesk", "Inter", sans-serif;
@@ -898,20 +904,23 @@ select.input { padding-right: 6px; }
   border-top-color: var(--accent);
   animation: spin 0.8s linear infinite;
 }
-.steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.step { display: flex; align-items: center; gap: 10px; }
-.step-icon {
-  width: 16px;
-  height: 16px;
-  flex-shrink: 0;
-  border-radius: 50%;
-  border: 2px solid var(--line);
-}
-.step.running .step-icon { border-top-color: var(--accent); animation: spin 0.8s linear infinite; }
-.step.done .step-icon { border-color: var(--ok-text); background: var(--ok-text); }
-.step.failed .step-icon { border-color: var(--danger-text); background: var(--danger-text); }
+.steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.step { display: grid; grid-template-columns: 20px 1fr; column-gap: 10px; align-items: center; }
+/* Status icons: the same in both themes (fixed status tokens). */
+.step-icon { width: 20px; height: 20px; display: block; }
+.step-icon svg { width: 20px; height: 20px; display: block; }
+.step-icon .spin { animation: spin 0.8s linear infinite; transform-origin: 50% 50%; }
 .step.skipped, .step.pending { color: var(--muted); }
-.step.skipped { text-decoration: line-through; }
+.step.skipped .step-text { text-decoration: line-through; }
+.step-error {
+  grid-column: 2;
+  margin-top: 4px;
+  color: var(--danger-text);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  -webkit-user-select: text;
+  user-select: text;
+}
 
 /* ------------------------------------------------------------ context menu */
 
@@ -1066,4 +1075,12 @@ select.input { padding-right: 6px; }
 /* A queued format or resize: hatched like other pending changes. */
 .seg.formatted, .seg.resized {
   background-image: repeating-linear-gradient(135deg, transparent 0 7px, color-mix(in srgb, var(--on-fs) 16%, transparent) 7px 14px);
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
 }
