@@ -95,7 +95,7 @@ done
 
 echo "Making ext4 on $EXT and NTFS on $NTFS…"
 diskutil unmountDisk quiet "$DEV" >/dev/null 2>&1 || true
-"$TOOLS/mke2fs" -F -q -t ext4 -L "$EXT_NAME" "/dev/r${EXT#/dev/}"
+"$TOOLS/mke2fs" -F -q -t ext4 -L "$EXT_NAME" "$EXT"
 start=$(plutil -extract PartitionMapPartitionOffset raw - <<<"$(diskutil info -plist "$NTFS")")
 "$TOOLS/mkntfs" -Q -F -s 512 -p $((start / 512)) -H 255 -S 63 -L "$NTFS_NAME" "$NTFS" >/dev/null
 diskutil mountDisk "$DEV" >/dev/null 2>&1 || true

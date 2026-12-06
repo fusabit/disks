@@ -141,11 +141,13 @@ pub const PLACEHOLDER_PREFIX: &str = "<";
 
 const OFFSET_PLACEHOLDER: &str = "<partition at byte ";
 
-/// e2fsprogs get the raw partition device, e.g. `/dev/rdisk5s2`. The
-/// ntfs-3g tools that write (and `ntfsresize -i`) get the block device
-/// (`/dev/disk5s2`), because they use pieces smaller than a sector, which
-/// a raw device refuses; read-only checks use the raw device, which macOS
-/// does not keep busy while the volume is mounted.
+/// Tools that write get the block device (`/dev/disk5s2`): they write
+/// pieces smaller than a sector (e2fsck's superblock update, mkntfs),
+/// which a raw device refuses with EINVAL; the disk is unmounted first, so
+/// the block device is free. Read-only checks get the raw device
+/// (`/dev/rdisk5s2`), which macOS does not keep busy while a volume is
+/// mounted (it mounts NTFS read-only). `ntfsresize -i` is the exception:
+/// it needs the block device.
 pub const DEVICE_PREFIX: &str = "/dev/r";
 
 fn device(id: &str) -> String {
@@ -318,7 +320,7 @@ fn make_fs(id: &str, fs: NewFs, name: &str, target: &str, start: u64, block: u64
             id,
             FsTool::Mke2fs,
             true,
-            &["-F", "-q", "-t", "ext4", "-L", name, &device(target)],
+            &["-F", "-q", "-t", "ext4", "-L", name, &block_device(target)],
         ),
     }
 }
@@ -658,11 +660,7 @@ pub fn for_operation(
             };
             if size > p.size {
                 // Grow: the entry first, then the file system fills it.
-                let dev = if ext {
-                    device(&offset_placeholder(start))
-                } else {
-                    block_device(&offset_placeholder(start))
-                };
+                let dev = block_device(&offset_placeholder(start));
                 let mut cmds = vec![unmount, table];
                 if ext {
                     cmds.push(fsck(&dev));
@@ -674,11 +672,7 @@ pub fn for_operation(
                 Ok(cmds)
             } else {
                 // Shrink: the file system first, then the entry.
-                let dev = if ext {
-                    device(partition)
-                } else {
-                    block_device(partition)
-                };
+                let dev = block_device(partition);
                 let mut cmds = vec![unmount];
                 if ext {
                     let kib = format!("{}K", size / 1024);
@@ -711,7 +705,7 @@ pub fn for_operation(
             partition: Some(p), ..
         } if is_ext(fs_of(d, p)) => Ok(vec![ToolCommand {
             ok_exit: &[0, 1],
-            ..ToolCommand::bundled(id, FsTool::E2fsck, true, &["-f", "-y", &device(p)])
+            ..ToolCommand::bundled(id, FsTool::E2fsck, true, &["-f", "-y", &block_device(p)])
         }]),
         Operation::Repair {
             partition: Some(p), ..

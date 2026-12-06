@@ -219,7 +219,7 @@ fn create_ext4_and_ntfs_writes_the_entry_then_makes_the_file_system() {
                 "fusabit-write-table add disk5 GPT {start} {} linux LINUX",
                 300 * MIB
             ),
-            format!("mke2fs -F -q -t ext4 -L LINUX /dev/r<partition at byte {start}>"),
+            format!("mke2fs -F -q -t ext4 -L LINUX /dev/<partition at byte {start}>"),
             "diskutil mountDisk disk5".to_string(),
         ]
     );
@@ -273,7 +273,7 @@ fn format_as_ext4_sets_the_linux_type_first() {
         vec![
             "diskutil unmountDisk disk5",
             "fusabit-write-table edit disk5 GPT 600020480 - linux",
-            "mke2fs -F -q -t ext4 -L DATA /dev/r<partition at byte 600020480>",
+            "mke2fs -F -q -t ext4 -L DATA /dev/<partition at byte 600020480>",
             "diskutil mountDisk disk5",
         ]
     );
@@ -314,8 +314,8 @@ fn growing_ext4_moves_the_entry_then_fills_it() {
                 "fusabit-write-table edit disk5 GPT 600020480 {} -",
                 600 * MIB
             ),
-            "e2fsck -f -y /dev/r<partition at byte 600020480>".to_string(),
-            "resize2fs /dev/r<partition at byte 600020480>".to_string(),
+            "e2fsck -f -y /dev/<partition at byte 600020480>".to_string(),
+            "resize2fs /dev/<partition at byte 600020480>".to_string(),
             "diskutil mountDisk disk5".to_string(),
         ]
     );
@@ -327,8 +327,8 @@ fn shrinking_ext4_shrinks_the_file_system_first() {
         resize_cmds(FsKind::Ext4, 300 * MIB),
         vec![
             "diskutil unmountDisk disk5".to_string(),
-            "e2fsck -f -y /dev/rdisk5s2".to_string(),
-            "resize2fs /dev/rdisk5s2 307200K".to_string(),
+            "e2fsck -f -y /dev/disk5s2".to_string(),
+            "resize2fs /dev/disk5s2 307200K".to_string(),
             format!(
                 "fusabit-write-table edit disk5 GPT 600020480 {} -",
                 300 * MIB
@@ -365,7 +365,7 @@ fn e2fsck_counts_corrected_errors_as_success() {
         offset: None,
     };
     let cmds = for_operation(&repair, &d, &current_layout(&d)).unwrap();
-    assert_eq!(cmds[0].display(), "e2fsck -f -y /dev/rdisk5s2");
+    assert_eq!(cmds[0].display(), "e2fsck -f -y /dev/disk5s2");
     assert_eq!(cmds[0].ok_exit, &[0, 1]);
 }
 
