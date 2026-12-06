@@ -8,6 +8,8 @@
 //! `fusabit-helper` program (see `helper_client.rs`); the app itself never
 //! writes to a disk.
 
+#[cfg(target_os = "macos")]
+mod authorize;
 mod helper_client;
 mod menu;
 

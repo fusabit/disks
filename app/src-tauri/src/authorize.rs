@@ -1,0 +1,281 @@
+//! Starting a program as root through macOS Authorization Services.
+//!
+//! This is the standard authorization prompt of macOS: the same system
+//! dialog the "unlock" padlocks in System Settings use. It names the app
+//! ("Fusabit Disks wants to make changes"), shows our explanation, and on a
+//! Mac with Touch ID it offers Touch ID as well as the password; macOS, not
+//! this code, decides that, and it needs no code signing (a signed app only
+//! looks more trustworthy in the dialog). The right asked for is
+//! `system.privilege.admin`.
+//!
+//! The tool is started by `AuthorizationExecuteWithPrivileges`. Apple
+//! deprecated it (10.7) in favour of launchd daemons, which need a signed app and
+//! a developer account (a signed SMAppService daemon), but it is
+//! still there. It is looked up at run time, so if a future macOS removes
+//! it, [`Started::Unavailable`] is returned and the caller falls back to
+//! the `osascript` prompt. Arguments are passed as an argv array, never
+//! through a shell.
+
+use std::ffi::{c_char, c_int, c_void, CString};
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::FromRawFd;
+use std::path::Path;
+use std::sync::mpsc::{channel, Receiver};
+
+type AuthorizationRef = *mut c_void;
+type OSStatus = i32;
+
+#[repr(C)]
+struct AuthorizationItem {
+    name: *const c_char,
+    value_length: usize,
+    value: *mut c_void,
+    flags: u32,
+}
+
+#[repr(C)]
+struct AuthorizationItemSet {
+    count: u32,
+    items: *mut AuthorizationItem,
+}
+
+const ERR_AUTHORIZATION_DENIED: OSStatus = -60005;
+const ERR_AUTHORIZATION_CANCELED: OSStatus = -60006;
+const ERR_INTERACTION_NOT_ALLOWED: OSStatus = -60007;
+
+const FLAG_INTERACTION_ALLOWED: u32 = 1 << 0;
+const FLAG_EXTEND_RIGHTS: u32 = 1 << 1;
+const FLAG_PRE_AUTHORIZE: u32 = 1 << 4;
+
+#[link(name = "Security", kind = "framework")]
+extern "C" {
+    fn AuthorizationCreate(
+        rights: *const AuthorizationItemSet,
+        environment: *const AuthorizationItemSet,
+        flags: u32,
+        authorization: *mut AuthorizationRef,
+    ) -> OSStatus;
+    fn AuthorizationCopyRights(
+        authorization: AuthorizationRef,
+        rights: *const AuthorizationItemSet,
+        environment: *const AuthorizationItemSet,
+        flags: u32,
+        authorized_rights: *mut *mut AuthorizationItemSet,
+    ) -> OSStatus;
+    fn AuthorizationFreeItemSet(set: *mut AuthorizationItemSet) -> OSStatus;
+    fn AuthorizationFree(authorization: AuthorizationRef, flags: u32) -> OSStatus;
+}
+
+#[link(name = "System")]
+extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn fileno(stream: *mut c_void) -> c_int;
+}
+
+/// `RTLD_DEFAULT`: search every loaded image.
+const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+
+type ExecuteWithPrivileges = unsafe extern "C" fn(
+    AuthorizationRef,
+    *const c_char,
+    u32,
+    *const *mut c_char,
+    *mut *mut c_void,
+) -> OSStatus;
+
+/// What happened when asking for administrator rights.
+pub enum Started {
+    /// The tool is running as root; the receiver gets a message when it
+    /// has exited.
+    Running(Receiver<()>),
+    /// The user cancelled the prompt. Nothing ran.
+    Cancelled,
+    /// macOS did not authorize it (wrong password, not an administrator,
+    /// no interaction possible). Nothing ran.
+    Denied(String),
+    /// Authorization Services can't start the tool on this macOS; use
+    /// another way.
+    Unavailable(String),
+}
+
+/// What [`ask`] got from the prompt.
+enum Asked {
+    Granted(AuthorizationRef),
+    Cancelled,
+    Denied(OSStatus),
+}
+
+struct Item {
+    name: CString,
+    value: Vec<u8>,
+}
+
+fn raw_items(items: &[Item]) -> Vec<AuthorizationItem> {
+    items
+        .iter()
+        .map(|i| AuthorizationItem {
+            name: i.name.as_ptr(),
+            value_length: i.value.len(),
+            value: if i.value.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                i.value.as_ptr() as *mut c_void
+            },
+            flags: 0,
+        })
+        .collect()
+}
+
+/// Asks for the right to run a tool as an administrator. With
+/// `interaction` false nothing is shown: macOS answers
+/// `errAuthorizationInteractionNotAllowed` unless it already holds the right.
+fn ask(tool: &Path, prompt: &str, interaction: bool) -> Result<Asked, OSStatus> {
+    let tool_path = tool.to_string_lossy().into_owned().into_bytes();
+    let right = [Item {
+        name: CString::new("system.privilege.admin").unwrap(),
+        value: tool_path,
+    }];
+    let env = [Item {
+        name: CString::new("prompt").unwrap(),
+        value: prompt.as_bytes().to_vec(),
+    }];
+    let mut right_items = raw_items(&right);
+    let mut env_items = raw_items(&env);
+    let rights = AuthorizationItemSet {
+        count: right_items.len() as u32,
+        items: right_items.as_mut_ptr(),
+    };
+    let environment = AuthorizationItemSet {
+        count: env_items.len() as u32,
+        items: env_items.as_mut_ptr(),
+    };
+    let mut auth: AuthorizationRef = std::ptr::null_mut();
+    // SAFETY: the item sets point into vectors that live until the end of
+    // this function; `auth` receives a reference we free below.
+    unsafe {
+        let status = AuthorizationCreate(std::ptr::null(), std::ptr::null(), 0, &mut auth);
+        if status != 0 {
+            return Err(status);
+        }
+        let mut flags = FLAG_EXTEND_RIGHTS | FLAG_PRE_AUTHORIZE;
+        if interaction {
+            flags |= FLAG_INTERACTION_ALLOWED;
+        }
+        let mut granted: *mut AuthorizationItemSet = std::ptr::null_mut();
+        let status = AuthorizationCopyRights(auth, &rights, &environment, flags, &mut granted);
+        if !granted.is_null() {
+            AuthorizationFreeItemSet(granted);
+        }
+        match status {
+            0 => Ok(Asked::Granted(auth)),
+            ERR_AUTHORIZATION_CANCELED => {
+                AuthorizationFree(auth, 0);
+                Ok(Asked::Cancelled)
+            }
+            ERR_AUTHORIZATION_DENIED | ERR_INTERACTION_NOT_ALLOWED => {
+                AuthorizationFree(auth, 0);
+                Ok(Asked::Denied(status))
+            }
+            other => {
+                AuthorizationFree(auth, 0);
+                Err(other)
+            }
+        }
+    }
+}
+
+/// Shows the authorization prompt (Touch ID or password) and, if the user
+/// authorizes, starts `tool` with `args` as root.
+pub fn run_as_admin(tool: &Path, args: &[&Path], prompt: &str) -> Started {
+    // SAFETY: plain symbol lookup.
+    let aewp = unsafe { dlsym(RTLD_DEFAULT, c"AuthorizationExecuteWithPrivileges".as_ptr()) };
+    if aewp.is_null() {
+        return Started::Unavailable("AuthorizationExecuteWithPrivileges is missing".into());
+    }
+    // SAFETY: the symbol has this signature (Authorization.h).
+    let aewp: ExecuteWithPrivileges = unsafe { std::mem::transmute(aewp) };
+
+    let auth = match ask(tool, prompt, true) {
+        Ok(Asked::Granted(a)) => a,
+        Ok(Asked::Cancelled) => return Started::Cancelled,
+        Ok(Asked::Denied(s)) => return Started::Denied(format!("macOS did not authorize the change (status {s})")),
+        Err(s) => return Started::Unavailable(format!("Authorization Services failed (status {s})")),
+    };
+
+    let Ok(tool_c) = CString::new(tool.to_string_lossy().into_owned()) else {
+        // SAFETY: `auth` was created above.
+        unsafe { AuthorizationFree(auth, 0) };
+        return Started::Unavailable("the tool path has a NUL byte".into());
+    };
+    let args_c: Vec<CString> = args
+        .iter()
+        .filter_map(|a| CString::new(a.to_string_lossy().into_owned()).ok())
+        .collect();
+    if args_c.len() != args.len() {
+        // SAFETY: `auth` was created above.
+        unsafe { AuthorizationFree(auth, 0) };
+        return Started::Unavailable("an argument has a NUL byte".into());
+    }
+    let mut argv: Vec<*mut c_char> = args_c.iter().map(|a| a.as_ptr() as *mut c_char).collect();
+    argv.push(std::ptr::null_mut());
+
+    let mut pipe: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `argv` is NULL-terminated and outlives the call; the tool's
+    // stdin/stdout come back as a FILE* in `pipe`.
+    let status = unsafe { aewp(auth, tool_c.as_ptr(), 0, argv.as_ptr(), &mut pipe) };
+    // SAFETY: created above; the tool no longer needs the reference.
+    unsafe { AuthorizationFree(auth, 0) };
+    if status != 0 {
+        return Started::Unavailable(format!("AuthorizationExecuteWithPrivileges failed (status {status})"));
+    }
+    // The tool's stdout is this pipe; it closes when the tool exits.
+    let (tx, rx) = channel();
+    // SAFETY: `pipe` is a valid FILE* when the call succeeded. The duplicate
+    // keeps the descriptor open for the thread below.
+    let fd = if pipe.is_null() { -1 } else { unsafe { fileno(pipe) } };
+    if fd < 0 {
+        // No pipe to wait on: the caller sees the end in the events file.
+        std::mem::forget(tx);
+        return Started::Running(rx);
+    }
+    std::thread::spawn(move || {
+        // SAFETY: the FILE* is never closed or used elsewhere; its
+        // descriptor is read until the tool exits, and never closed here
+        // (ManuallyDrop).
+        let mut f = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+        let mut sink = [0u8; 256];
+        while matches!(f.read(&mut sink), Ok(n) if n > 0) {}
+        let _ = tx.send(());
+    });
+    Started::Running(rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without interaction macOS must answer "not allowed" (nothing is
+    /// shown), which proves the structures are laid out the way the
+    /// framework reads them. Never shows a prompt.
+    #[test]
+    fn rights_request_is_understood_by_authorization_services() {
+        match ask(Path::new("/usr/bin/true"), "test", false) {
+            Ok(Asked::Denied(s)) => assert_eq!(s, ERR_INTERACTION_NOT_ALLOWED),
+            Ok(Asked::Granted(a)) => unsafe {
+                // Only if this session already holds the right.
+                AuthorizationFree(a, 0);
+            },
+            Ok(Asked::Cancelled) => panic!("nothing was shown, so nothing can be cancelled"),
+            Err(s) => panic!("Authorization Services rejected the request: {s}"),
+        }
+    }
+
+    #[test]
+    fn structures_have_the_sizes_of_the_c_headers() {
+        // sizeof(AuthorizationItem) == 32 and sizeof(AuthorizationItemSet)
+        // == 16 on arm64 and x86_64 (checked with the SDK's headers).
+        assert_eq!(std::mem::size_of::<AuthorizationItem>(), 32);
+        assert_eq!(std::mem::size_of::<AuthorizationItemSet>(), 16);
+    }
+}

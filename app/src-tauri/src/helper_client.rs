@@ -160,6 +160,76 @@ impl EventReader {
     }
 }
 
+/// A helper that has been started.
+enum Running {
+    Process(std::process::Child, Option<std::thread::JoinHandle<String>>),
+    /// Started as root by Authorization Services; the receiver says when
+    /// it has exited.
+    #[cfg(target_os = "macos")]
+    Authorized(std::sync::mpsc::Receiver<()>),
+}
+
+impl Running {
+    fn exited(&mut self) -> bool {
+        match self {
+            Running::Process(child, _) => !matches!(child.try_wait(), Ok(None)),
+            #[cfg(target_os = "macos")]
+            Running::Authorized(rx) => !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        }
+    }
+
+    /// How it ended, and what it printed to stderr (when we can see it).
+    fn finish(self) -> (String, String) {
+        match self {
+            Running::Process(mut child, stderr) => {
+                let status = child.wait().map_or("unknown status".into(), |s| s.to_string());
+                (status, stderr.and_then(|t| t.join().ok()).unwrap_or_default())
+            }
+            #[cfg(target_os = "macos")]
+            Running::Authorized(_) => ("started with administrator rights".into(), String::new()),
+        }
+    }
+}
+
+fn spawn(launch: Launch, helper: &Path, request: &Path, events: &Path, prompt: &str) -> Result<Running, Outcome> {
+    let mut child = command(launch, helper, request, events, prompt)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Outcome::Failed(format!("could not start the helper: {e}")))?;
+    // Small output; read on a thread so a full pipe never blocks the helper.
+    let mut pipe = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(p) = pipe.as_mut() {
+            let _ = p.read_to_string(&mut s);
+        }
+        s
+    });
+    Ok(Running::Process(child, Some(reader)))
+}
+
+/// Starts the helper: directly, or as an administrator. The first choice
+/// for administrator rights is the system authorization prompt of the app
+/// itself (Touch ID or password); only if macOS can't do that here, the
+/// `osascript` prompt. `Err` is the final outcome when nothing was started.
+fn start(launch: Launch, helper: &Path, request: &Path, events: &Path, prompt: &str) -> Result<Running, Outcome> {
+    if launch == Launch::Direct {
+        return spawn(launch, helper, request, events, prompt);
+    }
+    #[cfg(target_os = "macos")]
+    match crate::authorize::run_as_admin(helper, &[request, events], prompt) {
+        crate::authorize::Started::Running(rx) => return Ok(Running::Authorized(rx)),
+        crate::authorize::Started::Cancelled => return Err(Outcome::Cancelled),
+        crate::authorize::Started::Denied(why) => return Err(Outcome::Failed(why)),
+        crate::authorize::Started::Unavailable(why) => {
+            eprintln!("fusabit: {why}; using the osascript prompt instead");
+        }
+    }
+    spawn(launch, helper, request, events, prompt)
+}
+
 /// Runs `req` through the helper, calling `on_event` for every event as it
 /// arrives. Blocks until the helper has exited.
 pub fn run(
@@ -186,50 +256,41 @@ pub fn run(
         return Outcome::Failed(format!("could not write the request: {e}"));
     }
 
-    let mut child = match command(launch, &helper, &request, &events, prompt)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return Outcome::Failed(format!("could not start the helper: {e}")),
+    let mut running = match start(launch, &helper, &request, &events, prompt) {
+        Ok(r) => r,
+        Err(done) => return done,
     };
-    // Small output; read on a thread so a full pipe never blocks the helper.
-    let mut stderr_pipe = child.stderr.take();
-    let stderr_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(p) = stderr_pipe.as_mut() {
-            let _ = p.read_to_string(&mut s);
-        }
-        s
-    });
 
     let mut reader = EventReader {
         path: events,
         file: None,
         pending: Vec::new(),
     };
-    let mut last: Option<Event> = None;
-    let mut started = false;
+    let last = std::cell::RefCell::new(None::<Event>);
+    let started = std::cell::Cell::new(false);
     let mut handle = |ev: Event| {
-        started |= matches!(ev, Event::Started { .. });
+        started.set(started.get() || matches!(ev, Event::Started { .. }));
         on_event(&ev);
         if matches!(ev, Event::Finished { .. } | Event::Refused { .. }) {
-            last = Some(ev);
+            *last.borrow_mut() = Some(ev);
         }
     };
-    let status = loop {
+    let began = std::time::Instant::now();
+    loop {
         reader.poll(&mut handle);
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(_) => break None,
+        if running.exited() {
+            break;
         }
-    };
+        // Started as root but never reported anything: it could not run.
+        if matches!(running, Running::Authorized(_)) && !started.get() && began.elapsed() > Duration::from_secs(120) {
+            return Outcome::Failed("The helper did not start. Nothing was changed.".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     reader.poll(&mut handle);
-    let stderr = stderr_reader.join().unwrap_or_default();
+    let (status, stderr) = running.finish();
 
+    let (started, last) = (started.get(), last.into_inner());
     match last {
         Some(Event::Finished {
             completed,
@@ -245,8 +306,7 @@ pub fn run(
             Outcome::Cancelled
         }
         _ => Outcome::Failed(format!(
-            "The helper ended without a report ({}). {}",
-            status.map_or("unknown status".into(), |s| s.to_string()),
+            "The helper ended without a report ({status}). {}",
             stderr.trim()
         )),
     }
