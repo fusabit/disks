@@ -7,7 +7,8 @@ mod run;
 
 pub use assemble::{build_inventory, ids_needing_info};
 pub use plist_types::{
-    parse_hdiutil_info, parse_info, parse_list, parse_resize_limits, DiskutilInfo, DiskutilList, HdiutilInfo,
+    parse_hdiutil_info, parse_info, parse_list, parse_resize_limits, DiskutilInfo, DiskutilList,
+    HdiutilInfo,
 };
 #[cfg(target_os = "macos")]
 pub use run::{discover, discover_quick, is_valid_device_id};

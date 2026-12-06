@@ -273,7 +273,10 @@ fn free_space_before_the_first_partition_is_written_directly() {
         DEV,
     );
     assert_eq!(plan.error, None);
-    assert_eq!(plan.steps[1].summary, "disk5: create exFAT partition X, 100 MB");
+    assert_eq!(
+        plan.steps[1].summary,
+        "disk5: create exFAT partition X, 100 MB"
+    );
     assert_eq!(
         plan.steps[1].commands,
         vec![
@@ -381,11 +384,19 @@ fn mbr_disks_hold_at_most_four_partitions() {
     let i = inv(vec![test_image()]);
     let mut ops = vec![new_table(TableScheme::Mbr)];
     for n in 0..4u64 {
-        ops.push(create(512 + n * 200_000_000, 100_000_000, NewFs::Exfat, "P"));
+        ops.push(create(
+            512 + n * 200_000_000,
+            100_000_000,
+            NewFs::Exfat,
+            "P",
+        ));
     }
     let four = plan(&i, &ops, DEV);
     assert_eq!(four.error, None);
-    assert_eq!(four.previews[0].new_partition_blocked.as_deref(), Some(MBR_FULL));
+    assert_eq!(
+        four.previews[0].new_partition_blocked.as_deref(),
+        Some(MBR_FULL)
+    );
     ops.push(create(900_000_000, 100_000_000, NewFs::Exfat, "P"));
     assert_eq!(err(&plan(&i, &ops, DEV)), MBR_FULL);
     assert_eq!(plan(&i, &[], DEV).previews[0].new_partition_blocked, None);
@@ -530,7 +541,10 @@ fn shrink_and_grow_apfs() {
     // Grow back into the space just freed.
     let grow = plan(
         &i,
-        &[resize("disk5s1", 300_000_000), resize("disk5s1", 500_000_000)],
+        &[
+            resize("disk5s1", 300_000_000),
+            resize("disk5s1", 500_000_000),
+        ],
         DEV,
     );
     assert_eq!(grow.error, None);
@@ -561,7 +575,10 @@ fn resize_limits_are_enforced() {
         "exFAT partitions can't be resized yet: macOS's diskutil does not support it."
     );
     assert_eq!(
-        e(&[format("disk5s1", NewFs::Apfs, "A"), resize("disk5s1", 300_000_000)]),
+        e(&[
+            format("disk5s1", NewFs::Apfs, "A"),
+            resize("disk5s1", 300_000_000)
+        ]),
         "This partition is queued for formatting. Apply that first, then resize it."
     );
     // Without limits from macOS nothing is resized.
@@ -590,7 +607,13 @@ fn rebind_finds_partitions_by_where_they_start() {
     let mut d = test_image();
     let mut op = delete("disk5s2");
     op.pin_offset(&d);
-    assert!(matches!(op, Operation::DeletePartition { offset: Some(600_834_048), .. }));
+    assert!(matches!(
+        op,
+        Operation::DeletePartition {
+            offset: Some(600_834_048),
+            ..
+        }
+    ));
 
     // macOS renumbered the partitions; the start is still the same.
     d.partitions[1].id = "disk5s7".into();

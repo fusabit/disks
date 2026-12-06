@@ -153,7 +153,11 @@ fn whole_free_region_on_empty_table_uses_rest_of_disk() {
 #[test]
 fn offset_placeholders_round_trip() {
     let d = disk();
-    let cmd = ToolCommand::new("disk5", true, &["eraseVolume", "ExFAT", "X", &offset_placeholder(1_048_576)]);
+    let cmd = ToolCommand::new(
+        "disk5",
+        true,
+        &["eraseVolume", "ExFAT", "X", &offset_placeholder(1_048_576)],
+    );
     assert_eq!(cmd.offset_placeholder(), Some((3, 1_048_576)));
     assert!(cmd.has_placeholder());
     assert_eq!(verify(&d, None).offset_placeholder(), None);

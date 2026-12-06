@@ -115,10 +115,7 @@ impl NewFs {
 )]
 pub enum Operation {
     /// Replace the partition table of a whole disk. Erases every partition.
-    NewPartitionTable {
-        disk: String,
-        scheme: TableScheme,
-    },
+    NewPartitionTable { disk: String, scheme: TableScheme },
     /// New partition at the start of the free region containing `offset`.
     CreatePartition {
         disk: String,
@@ -201,7 +198,11 @@ impl Operation {
     pub fn pin_offset(&mut self, d: &Disk) {
         if let Some((id, offset)) = self.target_mut() {
             if offset.is_none() {
-                *offset = d.partitions.iter().find(|p| p.id == *id).and_then(|p| p.offset);
+                *offset = d
+                    .partitions
+                    .iter()
+                    .find(|p| p.id == *id)
+                    .and_then(|p| p.offset);
             }
         }
     }
@@ -570,7 +571,9 @@ fn resize_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(u64, u64, u64)
         return Err("Only partitions in a GPT or MBR table can be resized.".into());
     }
     if sim.formats.iter().any(|f| f.partition == id) {
-        return Err("This partition is queued for formatting. Apply that first, then resize it.".into());
+        return Err(
+            "This partition is queued for formatting. Apply that first, then resize it.".into(),
+        );
     }
     if let Some(reason) = resize_unsupported(p.fs) {
         return Err(reason);
@@ -579,7 +582,9 @@ fn resize_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(u64, u64, u64)
         match &p.apfs_container {
             None => return Err("This partition can't be resized.".into()),
             Some(c) if c.physical_stores.len() > 1 => {
-                return Err("APFS containers spread over several partitions can't be resized here.".into())
+                return Err(
+                    "APFS containers spread over several partitions can't be resized here.".into(),
+                )
             }
             _ => {}
         }
@@ -664,9 +669,7 @@ fn check_disk(d: &Disk, inv: &Inventory, policy: Policy) -> Result<(), String> {
         return Err(protection_text(&d.protection.reasons));
     }
     if !d.is_virtual && !policy.allow_physical_writes {
-        return Err(
-            "Only disk images can be changed while FUSABIT_IMAGES_ONLY=1 is set.".into(),
-        );
+        return Err("Only disk images can be changed while FUSABIT_IMAGES_ONLY=1 is set.".into());
     }
     Ok(())
 }
@@ -810,7 +813,10 @@ fn simulate(
         }
 
         Operation::FormatPartition {
-            partition, fs, name, ..
+            partition,
+            fs,
+            name,
+            ..
         } => {
             if !matches!(sim.scheme, SimScheme::Gpt | SimScheme::Mbr) {
                 return Err("Only partitions in a GPT or MBR table can be formatted.".into());
@@ -824,7 +830,10 @@ fn simulate(
             })?;
             let p = d.partitions.iter().find(|p| p.id == *partition);
             if let Some(kind @ (FsKind::EfiSystem | FsKind::Recovery)) = p.map(|p| p.fs) {
-                return Err(format!("{} partitions can't be formatted here.", kind.label()));
+                return Err(format!(
+                    "{} partitions can't be formatted here.",
+                    kind.label()
+                ));
             }
             let name = fs.normalise_name(name)?;
             if *fs == NewFs::Apfs && sim.scheme != SimScheme::Gpt {
@@ -877,7 +886,9 @@ fn simulate(
             }
             if *size > max {
                 if max == current {
-                    return Err("There is no free space right after this partition to grow into.".into());
+                    return Err(
+                        "There is no free space right after this partition to grow into.".into(),
+                    );
                 }
                 return Err(format!("At most {} fits here.", format_bytes(max)));
             }

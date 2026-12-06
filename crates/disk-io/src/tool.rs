@@ -182,7 +182,9 @@ pub fn run(cmd: &ToolCommand, disk: &Disk, policy: Policy) -> Result<ToolOutput,
         #[cfg(unix)]
         return crate::raw::write_table(cmd, disk);
         #[cfg(not(unix))]
-        return Err(ToolError::Refused("table writes are not supported here yet".into()));
+        return Err(ToolError::Refused(
+            "table writes are not supported here yet".into(),
+        ));
     };
     let mut child = Command::new(path)
         .args(&cmd.args)
@@ -424,13 +426,28 @@ mod tests {
     #[test]
     fn allows_resizing_and_mounting_but_not_other_apfs_commands() {
         let d = image();
-        check(&cmd(true, &["apfs", "resizeContainer", "disk5s1", "300000000B"]), &d, DEV).unwrap();
-        check(&cmd(true, &["resizeVolume", "disk5s1", "300000000B"]), &d, DEV).unwrap();
+        check(
+            &cmd(true, &["apfs", "resizeContainer", "disk5s1", "300000000B"]),
+            &d,
+            DEV,
+        )
+        .unwrap();
+        check(
+            &cmd(true, &["resizeVolume", "disk5s1", "300000000B"]),
+            &d,
+            DEV,
+        )
+        .unwrap();
         check(&cmd(true, &["unmountDisk", "disk5"]), &d, DEV).unwrap();
         check(&cmd(true, &["mountDisk", "disk5"]), &d, DEV).unwrap();
         assert!(check(&cmd(false, &["unmountDisk", "disk5"]), &d, DEV).is_err());
         assert!(check(&cmd(true, &["resizeVolume", "disk5s1", "limits"]), &d, DEV).is_err());
-        assert!(check(&cmd(true, &["apfs", "addVolume", "disk6", "APFS", "x"]), &d, DEV).is_err());
+        assert!(check(
+            &cmd(true, &["apfs", "addVolume", "disk6", "APFS", "x"]),
+            &d,
+            DEV
+        )
+        .is_err());
         assert!(check(&cmd(true, &["unmountDisk", "disk4"]), &d, DEV).is_err());
     }
 
@@ -448,7 +465,11 @@ mod tests {
         check(&add, &d, DEV).unwrap();
         assert!(check(&table(&["remove", "disk5"]), &d, DEV).is_err());
         assert_eq!(
-            refused(check(&table(&["add", "disk4", "GPT", "1", "1", "basic", "X"]), &d, DEV)),
+            refused(check(
+                &table(&["add", "disk4", "GPT", "1", "1", "basic", "X"]),
+                &d,
+                DEV
+            )),
             "disk4 is not part of disk5"
         );
         let mut usb = image();
@@ -463,15 +484,19 @@ mod tests {
         d.size = 2_147_483_648;
         let p = |args: &[&str]| crate::raw::parse(&table(args), &d).map(|_| ());
         p(&["add", "disk5", "GPT", "1048576", "1048576", "apfs", "X"]).unwrap();
-        assert!(p(&["add", "disk5", "MBR", "1048576", "1048576", "basic", "X"])
-            .unwrap_err()
-            .contains("GPT table"));
+        assert!(
+            p(&["add", "disk5", "MBR", "1048576", "1048576", "basic", "X"])
+                .unwrap_err()
+                .contains("GPT table")
+        );
         assert!(p(&["add", "disk5", "GPT", "1000", "1048576", "basic", "X"])
             .unwrap_err()
             .contains("aligned"));
-        assert!(p(&["add", "disk5", "GPT", "2147483136", "1048576", "basic", "X"])
-            .unwrap_err()
-            .contains("does not fit"));
+        assert!(
+            p(&["add", "disk5", "GPT", "2147483136", "1048576", "basic", "X"])
+                .unwrap_err()
+                .contains("does not fit")
+        );
         assert!(p(&["add", "disk5", "GPT", "1048576", "1048576", "zfs", "X"]).is_err());
         assert!(p(&["add", "disk6", "GPT", "1048576", "1048576", "basic", "X"]).is_err());
     }

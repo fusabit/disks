@@ -111,9 +111,7 @@ pub fn mbr_add(
     if sector0.len() < 512 || sector0[510] != 0x55 || sector0[511] != 0xAA {
         return Err("the disk has no valid MBR".into());
     }
-    let type_byte = kind
-        .mbr_type()
-        .ok_or("APFS needs a GPT partition table.")?;
+    let type_byte = kind.mbr_type().ok_or("APFS needs a GPT partition table.")?;
     if sectors == 0 || start == 0 {
         return Err("invalid partition position".into());
     }

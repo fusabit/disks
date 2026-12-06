@@ -54,9 +54,10 @@ fn run(query: ReadOnlyQuery<'_>) -> Result<Vec<u8>, Error> {
                 return Err(Error::InvalidDeviceId(id.to_string()));
             }
             match query {
-                ReadOnlyQuery::ApfsLimits(_) => {
-                    (DISKUTIL, vec!["apfs", "resizeContainer", id, "limits", "-plist"])
-                }
+                ReadOnlyQuery::ApfsLimits(_) => (
+                    DISKUTIL,
+                    vec!["apfs", "resizeContainer", id, "limits", "-plist"],
+                ),
                 _ => (DISKUTIL, vec!["resizeVolume", id, "limits", "-plist"]),
             }
         }
@@ -107,7 +108,11 @@ pub fn discover() -> Result<Inventory, Error> {
 /// they can't be changed anyway. Failures only lose the limits.
 fn add_resize_limits(inventory: &mut Inventory) {
     let mut wanted: Vec<(String, bool)> = Vec::new();
-    for d in inventory.disks.iter().filter(|d| !d.protection.is_protected) {
+    for d in inventory
+        .disks
+        .iter()
+        .filter(|d| !d.protection.is_protected)
+    {
         for p in &d.partitions {
             match p.fs {
                 FsKind::Apfs if p.apfs_container.is_some() => wanted.push((p.id.clone(), true)),

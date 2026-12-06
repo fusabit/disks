@@ -315,7 +315,11 @@ pub fn for_operation(
                                 &name,
                             ],
                         ),
-                        ToolCommand::new(id, true, &["eraseVolume", personality(*fs), &name, &target]),
+                        ToolCommand::new(
+                            id,
+                            true,
+                            &["eraseVolume", personality(*fs), &name, &target],
+                        ),
                         ToolCommand::new(id, true, &["mountDisk", id]).optional(),
                     ]);
                 }
@@ -343,7 +347,10 @@ pub fn for_operation(
         }
 
         Operation::FormatPartition {
-            partition, fs, name, ..
+            partition,
+            fs,
+            name,
+            ..
         } => {
             let name = fs.normalise_name(name)?;
             match container_of(d, partition) {
