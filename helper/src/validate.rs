@@ -1,0 +1,129 @@
+//! The helper's own checks of a request, against its own scan of the
+//! disks. Nothing the app decided is taken on trust: protection is assessed
+//! again from the scan, every device must be one the request names, and
+//! the queue is planned again by `core`.
+
+use std::collections::BTreeSet;
+
+use fusabit_core::ops::{self, Operation, Policy};
+use fusabit_core::{assess, Inventory, ProtectionReason};
+
+use crate::is_disk_image;
+use crate::protocol::{Request, MAX_OPERATIONS, PROTOCOL_VERSION};
+
+/// A whole-disk identifier: `disk` and digits, nothing else.
+fn is_whole_disk_id(s: &str) -> bool {
+    s.strip_prefix("disk")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn reason_text(r: &ProtectionReason) -> String {
+    match r {
+        ProtectionReason::Internal => "it is an internal disk".into(),
+        ProtectionReason::LocationUnknown => {
+            "macOS does not say whether it is internal or external".into()
+        }
+        ProtectionReason::BootDisk => "it is the boot disk".into(),
+        ProtectionReason::SystemVolumeMounted { mount_point } => {
+            format!("it holds a mounted system volume ({mount_point})")
+        }
+    }
+}
+
+/// The policy the helper runs with: images only if the request or the
+/// helper's own environment says so.
+pub fn policy(req: &Request, env_images_only: Option<&str>) -> Policy {
+    let env = Policy::from_images_only(env_images_only);
+    Policy {
+        allow_physical_writes: env.allow_physical_writes && !req.images_only,
+    }
+}
+
+/// Checks `req` against `inv` (the helper's own scan). On success returns
+/// the operations with every target partition pinned to where it starts,
+/// ready for [`crate::execute::run`].
+pub fn validate(req: &Request, inv: &Inventory, policy: Policy) -> Result<Vec<Operation>, String> {
+    if req.version != PROTOCOL_VERSION {
+        return Err(format!(
+            "The helper speaks protocol version {PROTOCOL_VERSION}, the request is version {}.",
+            req.version
+        ));
+    }
+    if req.operations.is_empty() {
+        return Err("The request has no operations.".into());
+    }
+    if req.operations.len() > MAX_OPERATIONS {
+        return Err(format!(
+            "The request has more than {MAX_OPERATIONS} operations."
+        ));
+    }
+
+    let mut named = BTreeSet::new();
+    for id in &req.disks {
+        if !is_whole_disk_id(id) {
+            return Err(format!("{id:?} is not a whole-disk identifier."));
+        }
+        if !named.insert(id.as_str()) {
+            return Err(format!("{id} is named twice."));
+        }
+    }
+    let used: BTreeSet<&str> = req.operations.iter().map(Operation::disk).collect();
+    if let Some(id) = used.difference(&named).next() {
+        return Err(format!("{id} is not one of the disks in the request."));
+    }
+    if let Some(id) = named.difference(&used).next() {
+        return Err(format!(
+            "{id} is in the request, but no operation changes it."
+        ));
+    }
+
+    for id in &named {
+        let d = inv
+            .disks
+            .iter()
+            .find(|d| d.id == *id)
+            .ok_or_else(|| format!("{id} is no longer connected."))?;
+        // Assessed again from this scan; the app's verdict is not used.
+        let protection = assess(d);
+        if let Some(r) = protection.reasons.first() {
+            return Err(format!(
+                "{id} is protected: {}. Nothing was changed.",
+                reason_text(r)
+            ));
+        }
+        if !is_disk_image(d) && !policy.allow_physical_writes {
+            return Err(format!(
+                "{id} is not a disk image, and FUSABIT_IMAGES_ONLY=1 allows only disk images."
+            ));
+        }
+    }
+
+    // Our own scan with protection re-assessed, so `core` and `disk-io`
+    // see the helper's verdict too.
+    let mut inv = inv.clone();
+    for d in &mut inv.disks {
+        d.protection = assess(d);
+    }
+    let plan = ops::plan(&inv, &req.operations, policy);
+    if let Some(e) = plan.error {
+        return Err(format!("Step {}: {}", e.step + 1, e.message));
+    }
+    if let Some(s) = plan.steps.iter().find(|s| !named.contains(s.disk.as_str())) {
+        return Err(format!(
+            "A step changes {}, which is not in the request.",
+            s.disk
+        ));
+    }
+
+    let mut pinned = req.operations.clone();
+    for op in &mut pinned {
+        if let Some(d) = inv.disks.iter().find(|d| d.id == op.disk()) {
+            op.pin_offset(d);
+        }
+    }
+    Ok(pinned)
+}
+
+#[cfg(test)]
+#[path = "validate_tests.rs"]
+mod tests;

@@ -1,0 +1,23 @@
+[package]
+name = "fusabit-helper"
+description = "Fusabit Disks privileged helper: runs validated operation plans, nothing else."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "fusabit_helper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fusabit-helper"
+path = "src/main.rs"
+
+[dependencies]
+fusabit-core = { workspace = true }
+fusabit-platform = { workspace = true }
+fusabit-disk-io = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

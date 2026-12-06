@@ -848,11 +848,23 @@ version = "0.1.0"
 dependencies = [
  "fusabit-core",
  "fusabit-disk-io",
+ "fusabit-helper",
  "fusabit-platform",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+]
+
+[[package]]
+name = "fusabit-helper"
+version = "0.1.0"
+dependencies = [
+ "fusabit-core",
+ "fusabit-disk-io",
+ "fusabit-platform",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

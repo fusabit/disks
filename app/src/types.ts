@@ -178,6 +178,8 @@ export interface ApplyReport {
   commands: string[];
   error: string | null;
   needsAdmin: boolean;
+  /** The administrator prompt was cancelled; nothing ran. */
+  cancelled: boolean;
 }
 
 export interface AppInfo {

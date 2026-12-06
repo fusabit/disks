@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/platform", "crates/disk-io", "app/src-tauri"]
+members = ["crates/core", "crates/platform", "crates/disk-io", "helper", "app/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ rust-version = "1.80"
 fusabit-core = { path = "crates/core" }
 fusabit-platform = { path = "crates/platform" }
 fusabit-disk-io = { path = "crates/disk-io" }
+fusabit-helper = { path = "helper" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 plist = "1"

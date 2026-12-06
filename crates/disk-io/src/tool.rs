@@ -50,7 +50,8 @@ pub enum ToolError {
     /// The command was not run because a safety check failed.
     Refused(String),
     /// The OS needs administrator rights for this. Nothing was changed by us
-    /// to get around it (no sudo); the privileged helper is a later step.
+    /// to get around it (no sudo); physical disks are changed by the helper
+    /// started with administrator rights.
     NeedsAdmin {
         command: String,
         output: String,
@@ -69,8 +70,8 @@ impl std::fmt::Display for ToolError {
             ToolError::Refused(why) => write!(f, "Refused: {why}"),
             ToolError::NeedsAdmin { command, output } => write!(
                 f,
-                "This change needs administrator rights, which Fusabit Disks does not have yet \
-                 (the privileged helper is still to come). Nothing was changed.\n{command}\n{output}"
+                "macOS refused this change for lack of administrator rights. \
+                 This step changed nothing.\n{command}\n{output}"
             ),
             ToolError::Failed { command, output } => write!(f, "{command} failed:\n{output}"),
             ToolError::Io(e) => write!(f, "could not start the tool: {e}"),

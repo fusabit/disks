@@ -730,7 +730,7 @@ function stepItem(summary: string): { li: HTMLElement; set: (s: StepState, error
 }
 
 const ADMIN_HELP =
-  "This change needs administrator rights. Fusabit Disks never uses sudo; a separate privileged helper will handle such changes in a later version. Nothing after this step was run.";
+  "macOS refused this change for lack of administrator rights. Fusabit Disks never uses sudo; changes to physical disks run in its helper after you enter your administrator password. Nothing after this step was run.";
 
 export function applyChanges(opts: {
   inventory: Inventory;
@@ -800,6 +800,15 @@ export function applyChanges(opts: {
             h("p", { class: "result ok" }, "Dry run: nothing was written."),
             h("p", {}, "These are the exact commands Apply would run:"),
             h("pre", { class: "pre" }, r.commands.join("\n")),
+          );
+          return;
+        }
+        if (r.cancelled) {
+          // The administrator prompt was cancelled: the helper never ran.
+          steps.forEach((s) => s.set("skipped"));
+          dialog.setBody(
+            h("p", { class: "result bad" }, "Cancelled. Nothing was changed."),
+            h("p", {}, "You cancelled the administrator password prompt, so no change was applied. Your pending changes are still in the queue; press Apply to try again."),
           );
           return;
         }

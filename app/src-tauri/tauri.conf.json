@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "com.fusabit.disks",
   "build": {
-    "beforeDevCommand": "../scripts/build-fs-tools.sh && npm run dev",
+    "beforeDevCommand": "../scripts/build-fs-tools.sh && cargo build -p fusabit-helper && npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "../scripts/build-fs-tools.sh && npm run build",
+    "beforeBuildCommand": "../scripts/build-fs-tools.sh && cargo build --release -p fusabit-helper && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -58,6 +58,7 @@
         }
       },
       "files": {
+        "Helpers/fusabit-helper": "../../target/release/fusabit-helper",
         "Helpers/fs-tools/mke2fs": "../../target/fs-tools/bin/mke2fs",
         "Helpers/fs-tools/e2fsck": "../../target/fs-tools/bin/e2fsck",
         "Helpers/fs-tools/resize2fs": "../../target/fs-tools/bin/resize2fs",

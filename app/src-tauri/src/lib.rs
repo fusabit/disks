@@ -4,8 +4,11 @@
 //! raw commands (see ARCHITECTURE.md): it sends operations,
 //! `core` plans and validates them, and `disk-io` runs the resulting
 //! commands. Changes run only from `apply_operations`, which the UI calls
-//! after the user pressed Apply and confirmed.
+//! after the user pressed Apply and confirmed, and only in the separate
+//! `fusabit-helper` program (see `helper_client.rs`); the app itself never
+//! writes to a disk.
 
+mod helper_client;
 mod menu;
 
 use std::collections::HashMap;
@@ -15,6 +18,7 @@ use fusabit_core::ops::{self, Operation, Plan, Policy};
 use fusabit_core::Inventory;
 use fusabit_core::{check, commands};
 use fusabit_disk_io::tool::{self as diskio, ToolError};
+use fusabit_helper::protocol::{Event, Request, StepState, PROTOCOL_VERSION};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
@@ -257,15 +261,14 @@ struct ApplyReport {
     /// Set when a step failed; later steps did not run.
     error: Option<String>,
     needs_admin: bool,
+    /// The administrator prompt was cancelled; nothing ran.
+    cancelled: bool,
 }
 
 /// Run the queue, in order, after the user confirmed. Rescans before each
 /// step and re-validates it against the disk as it is then.
 #[tauri::command]
-async fn apply_operations(
-    app: AppHandle,
-    ops: Vec<Operation>,
-) -> Result<ApplyReport, String> {
+async fn apply_operations(app: AppHandle, ops: Vec<Operation>) -> Result<ApplyReport, String> {
     blocking(move || apply(&app, &ops)).await
 }
 
@@ -292,111 +295,84 @@ fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
         return Ok(report);
     }
 
-    // Remember where each target partition starts: identifiers change
-    // when a table changes, so every step finds its partition again by
-    // position after the rescan.
-    let mut ops = ops.to_vec();
-    for op in &mut ops {
-        if let Some(d) = inv.disks.iter().find(|d| d.id == op.disk()) {
-            op.pin_offset(d);
+    // The helper does the work and checks everything again itself. It
+    // needs administrator rights only for disks that are not disk images.
+    let mut disks: Vec<String> = Vec::new();
+    for op in ops {
+        if !disks.iter().any(|d| d == op.disk()) {
+            disks.push(op.disk().to_string());
         }
     }
-
-    let total = ops.len();
-    let emit = |step: usize, state: &'static str| {
-        let _ = app.emit(
-            "apply-progress",
-            Progress {
-                step,
-                total,
-                summary: plan.steps[step].summary.clone(),
-                state,
-            },
-        );
+    let physical: Vec<&str> = disks
+        .iter()
+        .filter(|id| {
+            !inv.disks
+                .iter()
+                .any(|d| d.id == **id && fusabit_helper::is_disk_image(d))
+        })
+        .map(String::as_str)
+        .collect();
+    let launch = if physical.is_empty() {
+        helper_client::Launch::Direct
+    } else {
+        helper_client::Launch::Authorized
     };
-    let mut current = inv;
-    for (i, queued) in ops.iter().enumerate() {
-        emit(i, "running");
-        if i > 0 {
-            current = discover()?;
-        }
-        let result = (|| -> Result<(), ToolError> {
-            let refuse = |m: String| ToolError::Refused(m);
-            let find = |inv: &Inventory, id: &str| {
-                inv.disks
-                    .iter()
-                    .find(|d| d.id == id)
-                    .cloned()
-                    .ok_or_else(|| refuse(format!("{id} is no longer connected")))
-            };
-            let mut disk = find(&current, queued.disk())?;
-            let mut op = queued.clone();
-            op.rebind(&disk).map_err(refuse)?;
-            let check = ops::plan(&current, std::slice::from_ref(&op), policy);
-            if let Some(e) = check.error {
-                return Err(refuse(e.message));
-            }
-            let cmds =
-                commands::for_operation(&op, &disk, &ops::current_layout(&disk)).map_err(refuse)?;
-            for mut cmd in cmds {
-                if let Some((_, offset)) = cmd.offset_placeholder() {
-                    // A partition an earlier command of this step created:
-                    // wait for macOS to list it, then use its identifier.
-                    let (fresh, id) = wait_for_partition(&disk.id, offset).map_err(refuse)?;
-                    disk = fresh;
-                    cmd.resolve_placeholder(offset, &id);
-                }
-                report.commands.push(cmd.display());
-                match diskio::run(&cmd, &disk, policy) {
-                    Ok(_) => {}
-                    Err(e) if cmd.optional => {
-                        eprintln!("fusabit: optional command failed: {e}");
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(())
-        })();
-        match result {
-            Ok(()) => {
-                report.completed += 1;
-                emit(i, "done");
-            }
-            Err(e) => {
-                emit(i, "failed");
-                report.needs_admin = matches!(e, ToolError::NeedsAdmin { .. });
-                report.error = Some(format!("Step {} ({}): {e}", i + 1, plan.steps[i].summary));
-                break;
-            }
-        }
-    }
-    Ok(report)
-}
+    let prompt = format!(
+        "Fusabit Disks wants to apply the changes you confirmed to {}.",
+        physical.join(", ")
+    );
+    let request = Request {
+        version: PROTOCOL_VERSION,
+        disks,
+        operations: ops.to_vec(),
+        images_only: !policy.allow_physical_writes,
+    };
 
-/// Rescans until the partition starting at `offset` (within 1 MiB) is
-/// listed on `disk`, for up to about 10 seconds.
-fn wait_for_partition(disk: &str, offset: u64) -> Result<(fusabit_core::Disk, String), String> {
-    const MIB: u64 = 1024 * 1024;
-    for attempt in 0..20 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(500));
+    let total = plan.steps.len();
+    let mut on_event = |ev: &Event| match ev {
+        Event::Step { step, state } => {
+            let _ = app.emit(
+                "apply-progress",
+                Progress {
+                    step: *step,
+                    total,
+                    summary: plan
+                        .steps
+                        .get(*step)
+                        .map_or(String::new(), |s| s.summary.clone()),
+                    state: match state {
+                        StepState::Running => "running",
+                        StepState::Done => "done",
+                        StepState::Failed => "failed",
+                    },
+                },
+            );
         }
-        let inv = discover()?;
-        let Some(d) = inv.disks.into_iter().find(|d| d.id == disk) else {
-            continue;
-        };
-        let found = d
-            .partitions
-            .iter()
-            .find(|p| p.offset.is_some_and(|o| o >= offset && o - offset < MIB))
-            .map(|p| p.id.clone());
-        if let Some(id) = found {
-            return Ok((d, id));
+        Event::Command { command } => report.commands.push(command.clone()),
+        _ => {}
+    };
+    let outcome = helper_client::run(&request, launch, &prompt, &mut on_event);
+    match outcome {
+        helper_client::Outcome::Finished {
+            completed,
+            error,
+            needs_admin,
+        } => {
+            report.completed = completed;
+            report.needs_admin = needs_admin;
+            report.error = error.map(|e| {
+                let summary = plan.steps.get(completed).map_or("", |s| s.summary.as_str());
+                format!("Step {} ({summary}): {e}", completed + 1)
+            });
+            Ok(report)
         }
+        helper_client::Outcome::Cancelled => {
+            report.cancelled = true;
+            Ok(report)
+        }
+        helper_client::Outcome::Refused(m) => Err(m),
+        helper_client::Outcome::Failed(m) => Err(m),
     }
-    Err(format!(
-        "macOS did not list the new partition on {disk} (at byte {offset}). Nothing more was changed; rescan to see the disk as it is."
-    ))
 }
 
 #[derive(Serialize)]

@@ -1,0 +1,305 @@
+use super::*;
+use fusabit_core::{
+    ApfsContainer, ApfsVolume, Disk, FsKind, Location, Partition, PartitionScheme, Protection,
+};
+
+const GB: u64 = 1_000_000_000;
+const RELEASE: Policy = Policy {
+    allow_physical_writes: true,
+};
+const IMAGES_ONLY: Policy = Policy {
+    allow_physical_writes: false,
+};
+
+fn part(id: &str, offset: u64, size: u64) -> Partition {
+    Partition {
+        id: id.into(),
+        offset: Some(offset),
+        size,
+        type_name: Some("Microsoft Basic Data".into()),
+        filesystem: Some("ExFAT".into()),
+        fs: FsKind::Exfat,
+        display_name: "DATA".into(),
+        volume_name: Some("DATA".into()),
+        mount_point: None,
+        free_space: None,
+        apfs_container: None,
+        resize_limits: None,
+    }
+}
+
+/// A USB stick: external, physical, one exFAT partition.
+fn usb(id: &str) -> Disk {
+    let mut d = Disk {
+        id: id.into(),
+        device_node: format!("/dev/{id}"),
+        size: 4 * GB,
+        media_name: Some("USB Stick".into()),
+        scheme: PartitionScheme::Gpt,
+        bus: Some("USB".into()),
+        location: Location::External,
+        is_virtual: false,
+        image_path: None,
+        removable: true,
+        ejectable: true,
+        block_size: Some(512),
+        partitions: vec![part(&format!("{id}s1"), 1_048_576, GB)],
+        protection: Protection::default(),
+    };
+    d.protection = assess(&d);
+    d
+}
+
+fn image(id: &str) -> Disk {
+    let mut d = usb(id);
+    d.bus = Some("Disk Image".into());
+    d.is_virtual = true;
+    d.media_name = Some("Disk Image".into());
+    d.image_path = Some("/x/fusabit-test-disk.dmg".into());
+    d
+}
+
+fn inv(disks: Vec<Disk>) -> Inventory {
+    Inventory {
+        disks,
+        unattached_containers: vec![],
+        details_pending: false,
+    }
+}
+
+fn delete(disk: &str) -> Operation {
+    Operation::DeletePartition {
+        disk: disk.into(),
+        partition: format!("{disk}s1"),
+        offset: None,
+    }
+}
+
+fn request(disks: &[&str], operations: Vec<Operation>) -> Request {
+    Request {
+        version: PROTOCOL_VERSION,
+        disks: disks.iter().map(|d| d.to_string()).collect(),
+        operations,
+        images_only: false,
+    }
+}
+
+fn refused(r: Result<Vec<Operation>, String>) -> String {
+    r.expect_err("expected the helper to refuse")
+}
+
+#[test]
+fn accepts_a_usb_stick_and_pins_offsets() {
+    let ops = validate(
+        &request(&["disk4"], vec![delete("disk4")]),
+        &inv(vec![usb("disk4")]),
+        RELEASE,
+    )
+    .unwrap();
+    assert_eq!(
+        ops,
+        vec![Operation::DeletePartition {
+            disk: "disk4".into(),
+            partition: "disk4s1".into(),
+            offset: Some(1_048_576),
+        }]
+    );
+}
+
+#[test]
+fn accepts_a_disk_image_in_images_only_mode() {
+    validate(
+        &request(&["disk5"], vec![delete("disk5")]),
+        &inv(vec![image("disk5")]),
+        IMAGES_ONLY,
+    )
+    .unwrap();
+}
+
+#[test]
+fn refuses_an_internal_disk_even_if_the_scan_says_unprotected() {
+    let mut d = usb("disk0");
+    d.location = Location::Internal;
+    // Whatever protection the scan carries is ignored and assessed again.
+    d.protection = Protection::default();
+    let e = refused(validate(
+        &request(&["disk0"], vec![delete("disk0")]),
+        &inv(vec![d]),
+        RELEASE,
+    ));
+    assert_eq!(
+        e,
+        "disk0 is protected: it is an internal disk. Nothing was changed."
+    );
+}
+
+#[test]
+fn refuses_a_disk_of_unknown_location() {
+    let mut d = usb("disk4");
+    d.location = Location::Unknown;
+    d.protection = Protection::default();
+    let e = refused(validate(
+        &request(&["disk4"], vec![delete("disk4")]),
+        &inv(vec![d]),
+        RELEASE,
+    ));
+    assert!(e.contains("does not say whether it is internal"), "{e}");
+}
+
+#[test]
+fn refuses_the_boot_disk() {
+    let mut d = usb("disk4");
+    d.partitions[0].mount_point = Some("/".into());
+    d.protection = Protection::default();
+    let e = refused(validate(
+        &request(&["disk4"], vec![delete("disk4")]),
+        &inv(vec![d]),
+        RELEASE,
+    ));
+    assert_eq!(
+        e,
+        "disk4 is protected: it is the boot disk. Nothing was changed."
+    );
+}
+
+#[test]
+fn refuses_a_disk_with_a_mounted_system_volume() {
+    let mut d = usb("disk4");
+    d.partitions[0].apfs_container = Some(ApfsContainer {
+        id: "disk7".into(),
+        size: GB,
+        physical_stores: vec!["disk4s1".into()],
+        volumes: vec![ApfsVolume {
+            id: "disk7s1".into(),
+            name: Some("Data".into()),
+            mount_point: Some("/System/Volumes/Data".into()),
+            capacity_in_use: None,
+            os_internal: false,
+        }],
+    });
+    d.protection = Protection::default();
+    let e = refused(validate(
+        &request(&["disk4"], vec![delete("disk4")]),
+        &inv(vec![d]),
+        RELEASE,
+    ));
+    assert!(
+        e.contains("mounted system volume (/System/Volumes/Data)"),
+        "{e}"
+    );
+}
+
+#[test]
+fn refuses_an_operation_on_a_disk_not_in_the_request() {
+    let e = refused(validate(
+        &request(&["disk4"], vec![delete("disk4"), delete("disk6")]),
+        &inv(vec![usb("disk4"), usb("disk6")]),
+        RELEASE,
+    ));
+    assert_eq!(e, "disk6 is not one of the disks in the request.");
+}
+
+#[test]
+fn refuses_a_listed_disk_no_operation_needs() {
+    let e = refused(validate(
+        &request(&["disk4", "disk6"], vec![delete("disk4")]),
+        &inv(vec![usb("disk4"), usb("disk6")]),
+        RELEASE,
+    ));
+    assert_eq!(e, "disk6 is in the request, but no operation changes it.");
+}
+
+#[test]
+fn refuses_device_paths_partitions_and_duplicates() {
+    let i = inv(vec![usb("disk4")]);
+    for bad in [
+        "/dev/disk4",
+        "disk4s1",
+        "rdisk4",
+        "disk",
+        "disk4 ",
+        "disk0;rm",
+    ] {
+        let e = refused(validate(
+            &request(&[bad], vec![delete("disk4")]),
+            &i,
+            RELEASE,
+        ));
+        assert!(e.contains("is not a whole-disk identifier"), "{bad}: {e}");
+    }
+    let e = refused(validate(
+        &request(&["disk4", "disk4"], vec![delete("disk4")]),
+        &i,
+        RELEASE,
+    ));
+    assert_eq!(e, "disk4 is named twice.");
+}
+
+#[test]
+fn refuses_a_disk_that_is_gone() {
+    let e = refused(validate(
+        &request(&["disk4"], vec![delete("disk4")]),
+        &inv(vec![]),
+        RELEASE,
+    ));
+    assert_eq!(e, "disk4 is no longer connected.");
+}
+
+#[test]
+fn refuses_physical_disks_when_images_only() {
+    let e = refused(validate(
+        &request(&["disk4"], vec![delete("disk4")]),
+        &inv(vec![usb("disk4")]),
+        IMAGES_ONLY,
+    ));
+    assert!(e.contains("FUSABIT_IMAGES_ONLY=1"), "{e}");
+}
+
+#[test]
+fn images_only_in_the_request_or_environment_only_tightens() {
+    let mut r = request(&["disk4"], vec![delete("disk4")]);
+    assert!(policy(&r, None).allow_physical_writes);
+    assert!(!policy(&r, Some("1")).allow_physical_writes);
+    r.images_only = true;
+    assert!(!policy(&r, None).allow_physical_writes);
+    assert!(!policy(&r, Some("0")).allow_physical_writes);
+}
+
+#[test]
+fn refuses_what_core_refuses() {
+    let e = refused(validate(
+        &request(
+            &["disk4"],
+            vec![Operation::DeletePartition {
+                disk: "disk4".into(),
+                partition: "disk4s9".into(),
+                offset: None,
+            }],
+        ),
+        &inv(vec![usb("disk4")]),
+        RELEASE,
+    ));
+    assert!(e.starts_with("Step 1: "), "{e}");
+}
+
+#[test]
+fn refuses_other_versions_and_empty_or_huge_requests() {
+    let i = inv(vec![usb("disk4")]);
+    let mut r = request(&["disk4"], vec![delete("disk4")]);
+    r.version = 2;
+    assert!(refused(validate(&r, &i, RELEASE)).contains("protocol version"));
+    assert_eq!(
+        refused(validate(&request(&[], vec![]), &i, RELEASE)),
+        "The request has no operations."
+    );
+    let many = vec![delete("disk4"); MAX_OPERATIONS + 1];
+    assert!(refused(validate(&request(&["disk4"], many), &i, RELEASE)).contains("more than"));
+}
+
+#[test]
+fn request_json_rejects_unknown_fields() {
+    let ok = r#"{"version":1,"disks":["disk4"],"operations":[{"kind":"deletePartition","disk":"disk4","partition":"disk4s1"}]}"#;
+    serde_json::from_str::<Request>(ok).unwrap();
+    let with_command = r#"{"version":1,"disks":["disk4"],"operations":[],"commands":["rm -rf /"]}"#;
+    assert!(serde_json::from_str::<Request>(with_command).is_err());
+}
