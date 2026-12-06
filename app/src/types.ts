@@ -35,11 +35,27 @@ export interface ApfsContainer {
   volumes: ApfsVolume[];
 }
 
+/** Keys of fusabit-core's FsKind (see crates/core/src/fs_kind.rs). */
+export type FsKey =
+  | "apfs" | "hfsplus" | "ntfs" | "exfat" | "fat32" | "fat16" | "fat12"
+  | "ext2" | "ext3" | "ext4" | "btrfs" | "xfs" | "swap"
+  | "efi" | "recovery" | "free" | "unknown";
+
+export interface FsKind {
+  key: FsKey;
+  /** Neutral label from core, e.g. "FAT32", "EFI System". */
+  label: string;
+}
+
 export interface Partition {
   id: string;
   size: number;
+  /** Raw OS partition type; only shown as "Partition type (raw)". */
   typeName: string | null;
   filesystem: string | null;
+  fs: FsKind;
+  /** Volume name, or a neutral description such as "APFS container". */
+  displayName: string;
   volumeName: string | null;
   mountPoint: string | null;
   /** Free bytes when mounted and known; null = unknown. */

@@ -1,4 +1,4 @@
-import type { Disk, Partition, PartitionScheme, ProtectionReason } from "./types";
+import type { Disk, FsKey, FsKind, PartitionScheme, ProtectionReason } from "./types";
 
 /** Decimal units, like Finder and Disk Utility. */
 export function formatBytes(bytes: number): string {
@@ -79,59 +79,38 @@ export function protectionSummary(reasons: ProtectionReason[]): { lines: string[
   return { lines, systemMounts };
 }
 
-/** File-system family; drives the colour token and the advice text. */
-export type FsKind = "apfs" | "ext4" | "ntfs" | "exfat" | "fat32" | "hfs" | "efi" | "unknown";
+/** Shown for gaps between partitions; matches core's FsKind::Unallocated. */
+export const UNALLOCATED: FsKind = { key: "free", label: "Unallocated" };
 
-export function fsKind(p: Partition): FsKind {
-  const fs = (p.filesystem ?? "").toLowerCase();
-  const type = (p.typeName ?? "").toLowerCase();
-  if (type === "efi") return "efi";
-  if (p.apfsContainer || fs.includes("apfs") || type.startsWith("apple_apfs")) return "apfs";
-  if (fs.includes("exfat")) return "exfat";
-  if (fs.includes("fat")) return "fat32";
-  if (fs.includes("ntfs")) return "ntfs";
-  if (fs.includes("hfs") || type === "apple_hfs") return "hfs";
-  if (fs.startsWith("ext") || type.includes("linux")) return "ext4";
-  return "unknown";
-}
-
-export function fsLabel(p: Partition): string {
-  switch (fsKind(p)) {
-    case "apfs":
-      return "APFS";
-    case "exfat":
-      return "exFAT";
-    case "fat32":
-      return "FAT32";
-    case "efi":
-      return "EFI (FAT32)";
-    case "ntfs":
-      return "NTFS";
-    case "hfs":
-      return "HFS+";
-    case "ext4":
-      return p.filesystem ?? "Linux";
-    case "unknown":
-      return p.filesystem ?? "Unknown";
-  }
-}
-
-export function bestUsedFor(p: Partition): string {
-  switch (fsKind(p)) {
+export function bestUsedFor(kind: FsKey): string {
+  switch (kind) {
     case "apfs":
       return "Macs only: macOS, Time Machine and everyday files on a Mac.";
+    case "hfsplus":
+      return "Older Macs and Time Machine on macOS before Big Sur.";
     case "exfat":
       return "Sharing between Mac, Windows and Linux, including files over 4 GB.";
     case "fat32":
       return "Widest compatibility (cameras, TVs, older devices); files must be under 4 GB.";
-    case "efi":
-      return "Boot loaders only. Leave it alone and don't store files here.";
+    case "fat16":
+    case "fat12":
+      return "Very small or very old devices. Prefer FAT32 or exFAT for new data.";
     case "ntfs":
       return "Windows disks. macOS can read NTFS but cannot write to it.";
-    case "hfs":
-      return "Older Macs and Time Machine on macOS before Big Sur.";
+    case "ext2":
+    case "ext3":
     case "ext4":
+    case "btrfs":
+    case "xfs":
       return "Linux systems. macOS cannot read it without extra tools.";
+    case "swap":
+      return "Virtual memory for a Linux system. It holds no files.";
+    case "efi":
+      return "Boot loaders only. Leave it alone and don't store files here.";
+    case "recovery":
+      return "Repairing or reinstalling the operating system. Leave it alone.";
+    case "free":
+      return "A new partition (coming in a later version).";
     case "unknown":
       return "Unknown format. macOS can't read it; it may be empty or used by another system.";
   }

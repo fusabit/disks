@@ -73,16 +73,20 @@
 }
 
 :root {
-  /* file systems: same in both themes, white text on top.
-   * ext4 is #C1571F rather than #C2571F: one step darker so white text
-   * reaches 4.5:1 (4.52 vs 4.49). */
+  /* File systems: one colour each, the same in both themes, white text on
+   * top. Every colour has >= 4.5:1 with white and >= 3:1 against both theme
+   * backgrounds. EFI System, Recovery, Unallocated and
+   * Unknown have no colour of their own; they use theme tokens below. */
   --fs-apfs: #2b5cff;
-  --fs-ext4: #c1571f;
+  --fs-hfsplus: #4f6baa;
   --fs-ntfs: #6a4fd6;
   --fs-exfat: #3e7f6e;
   --fs-fat32: #5b6476;
-  --fs-hfs: #4f6baa;
-  --fs-unknown: #4b5263;
+  --fs-fat16: #7a6a4f; /* also FAT12 */
+  --fs-ext: #c1571f; /* ext2, ext3, ext4 */
+  --fs-btrfs: #2f7d9a;
+  --fs-xfs: #4a7a3a;
+  --fs-swap: #a84a72;
   --on-fs: #ffffff;
 
   --font-text: "Inter", system-ui, sans-serif;
@@ -91,8 +95,8 @@
 
   --radius: 8px;
   --radius-sm: 6px;
-  --statusbar-h: 56px;
-  --corner-size: 44px;
+  --statusbar-h: 84px;
+  --corner-size: 66px; /* 50% larger than the first 44px version */
 
   font-family: var(--font-text);
   font-size: 13px;
@@ -312,7 +316,6 @@ h3 { font-size: 16px; font-weight: 700; margin: 0; }
   min-width: 12px;
   border-radius: var(--radius);
   padding: 8px 10px;
-  color: var(--on-fs);
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -333,21 +336,46 @@ h3 { font-size: 16px; font-weight: 700; margin: 0; }
 .seg-size { font-size: 11.5px; opacity: 0.9; overflow: hidden; text-overflow: ellipsis; }
 .seg.narrow { padding: 0; }
 .seg.narrow > * { display: none; }
-.seg.free {
+.seg.fs-free:hover { filter: none; border-color: var(--muted); }
+.seg.empty { cursor: default; flex-grow: 1; }
+
+/* One class per file-system key from fusabit-core (FsKind::key). Used by
+ * map segments, chips, table dots and the legend alike. */
+.fs-apfs { background: var(--fs-apfs); color: var(--on-fs); }
+.fs-hfsplus { background: var(--fs-hfsplus); color: var(--on-fs); }
+.fs-ntfs { background: var(--fs-ntfs); color: var(--on-fs); }
+.fs-exfat { background: var(--fs-exfat); color: var(--on-fs); }
+.fs-fat32 { background: var(--fs-fat32); color: var(--on-fs); }
+.fs-fat16, .fs-fat12 { background: var(--fs-fat16); color: var(--on-fs); }
+.fs-ext2, .fs-ext3, .fs-ext4 { background: var(--fs-ext); color: var(--on-fs); }
+.fs-btrfs { background: var(--fs-btrfs); color: var(--on-fs); }
+.fs-xfs { background: var(--fs-xfs); color: var(--on-fs); }
+.fs-swap { background: var(--fs-swap); color: var(--on-fs); }
+.fs-efi, .fs-recovery {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--text);
+}
+.fs-unknown { background: var(--surface-2); color: var(--muted); }
+.fs-free {
   background: transparent;
   border: 1.5px dashed var(--line);
   color: var(--muted);
 }
-.seg.free:hover { filter: none; border-color: var(--muted); }
-.seg.empty { cursor: default; flex-grow: 1; }
+.swatch.fs-unknown { border: 1px solid var(--line); }
+.seg.fs-efi.selected, .seg.fs-recovery.selected, .seg.fs-unknown.selected, .seg.fs-free.selected { border-color: transparent; }
 
-.fs-apfs { background: var(--fs-apfs); }
-.fs-ext4 { background: var(--fs-ext4); }
-.fs-ntfs { background: var(--fs-ntfs); }
-.fs-exfat { background: var(--fs-exfat); }
-.fs-fat32, .fs-efi { background: var(--fs-fat32); }
-.fs-hfs { background: var(--fs-hfs); }
-.fs-unknown { background: var(--fs-unknown); }
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.legend li { display: inline-flex; align-items: center; }
 
 /* ------------------------------------------------------------ details panel */
 
@@ -366,7 +394,6 @@ h3 { font-size: 16px; font-weight: 700; margin: 0; }
   border-radius: 999px;
   color: var(--on-fs);
 }
-.chip.free-chip { color: var(--muted); background: transparent; border: 1px dashed var(--line); }
 .details-grid {
   display: grid;
   grid-template-columns: max-content 1fr;
@@ -420,13 +447,25 @@ table.parts {
 .parts tr.sub.head td { font-size: 11.5px; padding-top: 5px; padding-bottom: 5px; }
 .container-link { color: var(--muted); }
 .container-link code { color: var(--accent-text); }
-.container-head { display: inline-flex; align-items: center; gap: 4px; }
-.container-head code { color: var(--accent-text); }
+.container-info { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.container-info code { color: var(--accent-text); }
+.name-cell .name { color: var(--text); }
+.parts tr.sub .name-cell .name { color: var(--text); }
+.id-sub {
+  margin-left: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+code.raw { font-size: 11.5px; }
+.parts tbody tr.sub { cursor: pointer; }
+.parts tbody tr.sub.head { cursor: default; }
 .swatch {
   display: inline-block;
+  flex-shrink: 0;
   width: 10px;
   height: 10px;
   border-radius: 3px;
+  box-sizing: border-box;
   margin-right: 8px;
   vertical-align: -1px;
 }
@@ -471,35 +510,101 @@ table.parts {
 
 /* ------------------------------------------------------------ status bar + corner logo */
 
+/* The lockup (mark + "fusabit") is a normal flex item at the right end of
+ * the status bar, so it can never overlap the status text. */
 .statusbar {
   display: flex;
   align-items: center;
-  /* The right side is reserved for the corner logo, so it never covers text. */
-  padding: 0 calc(var(--corner-size) + 28px) 0 16px;
+  gap: 24px;
+  padding: 0 24px 0 16px;
   border-top: 1px solid var(--line);
   background: var(--surface);
   color: var(--muted);
   font-size: 12px;
-  position: relative;
 }
-.status-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .corner-logo {
-  position: absolute;
-  right: 14px;
-  top: calc((var(--statusbar-h) - var(--corner-size)) / 2);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+.corner-mark {
   width: var(--corner-size);
   height: var(--corner-size);
 }
-.corner-logo.corner-hidden { visibility: hidden; }
-.corner-logo .mark { width: 100%; height: 100%; display: block; }
-.corner-logo .ring { animation: spin 60s linear infinite; }
+.corner-word {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 30px;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  transition: opacity 400ms ease-out;
+}
+.corner-logo.corner-hidden .corner-mark { visibility: hidden; }
+.corner-logo.corner-hidden .corner-word { opacity: 0; }
+.corner-mark .mark { width: 100%; height: 100%; display: block; }
+/* Only the ring turns; the F and the word stay still. */
+.corner-mark .ring { animation: spin 60s linear infinite; }
+
+/* ------------------------------------------------------------ view menu */
+
+.view-menu { position: relative; }
+.popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 40;
+  width: 300px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.popover[hidden] { display: none; }
+.popover-title {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 13px;
+  margin-bottom: 10px;
+}
+.setting { display: flex; align-items: flex-start; gap: 14px; }
+.setting-text { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+.setting-label { font-weight: 500; }
+.setting-help { color: var(--muted); font-size: 12px; }
+.switch {
+  flex-shrink: 0;
+  position: relative;
+  width: 34px;
+  height: 20px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--muted);
+  transition: transform 120ms ease, background-color 120ms ease;
+}
+.switch[aria-checked="true"] { background: var(--accent); border-color: var(--accent); }
+.switch[aria-checked="true"] .switch-knob { transform: translateX(14px); background: #ffffff; }
 
 /* ------------------------------------------------------------ logo + intro */
 
-.mark .seg1 { stroke: var(--mark-1); }
-.mark .seg2 { stroke: var(--mark-2); }
-.mark .seg3 { stroke: var(--mark-3); }
+.mark .ring-seg1 { stroke: var(--mark-1); }
+.mark .ring-seg2 { stroke: var(--mark-2); }
+.mark .ring-seg3 { stroke: var(--mark-3); }
 .mark .f-body { fill: var(--mark-1); }
 .mark .f-bit { fill: var(--mark-3); }
 .mark .ring { transform-origin: 32px 32px; }
@@ -516,9 +621,9 @@ table.parts {
 }
 .intro.leaving { background: transparent; pointer-events: none; }
 .intro-mark { width: 168px; height: 168px; }
-.intro-mark .seg1 { animation: seg-in 700ms ease-out 150ms backwards; }
-.intro-mark .seg2 { animation: seg-in 700ms ease-out 450ms backwards; }
-.intro-mark .seg3 { animation: seg-in 700ms ease-out 750ms backwards; }
+.intro-mark .ring-seg1 { animation: seg-in 700ms ease-out 150ms backwards; }
+.intro-mark .ring-seg2 { animation: seg-in 700ms ease-out 450ms backwards; }
+.intro-mark .ring-seg3 { animation: seg-in 700ms ease-out 750ms backwards; }
 .intro-mark .f-mark { animation: fade-in 450ms ease-out 1100ms backwards; }
 .intro-mark .f-bit { animation: pulse 2400ms ease-in-out 1550ms infinite; }
 
@@ -537,7 +642,7 @@ table.parts {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .corner-logo .ring,
+  .corner-mark .ring,
   .intro-mark * { animation: none !important; }
-  .app, .seg, .tooltip { transition: none; }
+  .app, .seg, .tooltip, .corner-word, .switch, .switch-knob { transition: none; }
 }

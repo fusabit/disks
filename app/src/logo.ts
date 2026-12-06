@@ -1,13 +1,13 @@
 // Fusabit mark (from assets/fusabit-mark.svg, metadata stripped) and the
 // startup animation: intro in the centre, then a glide to the bottom-right
-// corner where it keeps rotating slowly. Colours come from CSS tokens.
+// corner where the ring keeps rotating slowly next to the word "fusabit". Colours come from CSS tokens.
 
 const MARK_SVG =
   '<svg viewBox="0 0 64 64" class="mark" aria-hidden="true">' +
   '<g class="ring"><g transform="rotate(-90 32 32)" fill="none" stroke-width="10">' +
-  '<circle class="seg seg1" cx="32" cy="32" r="22" stroke-dasharray="62 76.23" stroke-dashoffset="0"/>' +
-  '<circle class="seg seg2" cx="32" cy="32" r="22" stroke-dasharray="40 98.23" stroke-dashoffset="-64.7"/>' +
-  '<circle class="seg seg3" cx="32" cy="32" r="22" stroke-dasharray="28 110.23" stroke-dashoffset="-107.4"/>' +
+  '<circle class="ring-seg1" cx="32" cy="32" r="22" stroke-dasharray="62 76.23" stroke-dashoffset="0"/>' +
+  '<circle class="ring-seg2" cx="32" cy="32" r="22" stroke-dasharray="40 98.23" stroke-dashoffset="-64.7"/>' +
+  '<circle class="ring-seg3" cx="32" cy="32" r="22" stroke-dasharray="28 110.23" stroke-dashoffset="-107.4"/>' +
   "</g></g>" +
   '<g class="f-mark" transform="translate(33.4 32) scale(0.46) translate(-32 -32)">' +
   '<rect class="f-body" x="14" y="10" width="12" height="44" rx="3"/>' +
@@ -29,8 +29,14 @@ const GLIDE_MS = 600;
  * caller before this, and any click or key press skips straight to the end.
  */
 export function runIntro(app: HTMLElement, corner: HTMLElement): void {
-  const cornerMark = createMark();
-  corner.append(cornerMark);
+  // Lockup: the mark (rotating ring) and the still word "fusabit".
+  const markSlot = document.createElement("span");
+  markSlot.className = "corner-mark";
+  markSlot.append(createMark());
+  const word = document.createElement("span");
+  word.className = "corner-word";
+  word.textContent = "fusabit";
+  corner.replaceChildren(markSlot, word);
   let overlay: HTMLDivElement | null = null;
   let done = false;
   let holdTimer = 0;
@@ -57,7 +63,9 @@ export function runIntro(app: HTMLElement, corner: HTMLElement): void {
   function glide(): void {
     if (done) return;
     const from = big.getBoundingClientRect();
-    const to = corner.getBoundingClientRect();
+    // The mark glides into its slot; the word fades in once it lands
+    // (see finish(), which removes .corner-hidden).
+    const to = markSlot.getBoundingClientRect();
     const scale = to.width / from.width;
     const dx = to.left + to.width / 2 - (from.left + from.width / 2);
     const dy = to.top + to.height / 2 - (from.top + from.height / 2);
