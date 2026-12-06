@@ -14,6 +14,8 @@
 //! SMAppService daemon. The request, the checks and the events stay the same.
 
 pub mod execute;
+pub mod files;
+pub mod log;
 pub mod protocol;
 pub mod validate;
 

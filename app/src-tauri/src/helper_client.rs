@@ -19,6 +19,7 @@
 //! `--daemon` mode) reached over XPC with the same `Request` and `Event`
 //! messages. Only this file changes; `lib.rs` and the UI stay as they are.
 
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File};
 use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
@@ -102,18 +103,29 @@ impl Drop for WorkDir {
 
 /// The AppleScript for [`Launch::Authorized`]. Every value comes from
 /// `argv`, so nothing we pass is ever parsed as script or shell code.
+/// argv: the helper, its arguments, the prompt text (last).
 const AUTHORIZED_SCRIPT: &[&str] = &[
     "on run argv",
-    "set cmd to (quoted form of item 1 of argv) & \" --request \" & (quoted form of item 2 of argv) & \" --events \" & (quoted form of item 3 of argv)",
-    "do shell script cmd with prompt (item 4 of argv) with administrator privileges",
+    "set cmd to quoted form of item 1 of argv",
+    "repeat with i from 2 to (count of argv) - 1",
+    "set cmd to cmd & \" \" & quoted form of item i of argv",
+    "end repeat",
+    "do shell script cmd with prompt (last item of argv) with administrator privileges",
     "end run",
 ];
 
-fn command(launch: Launch, helper: &Path, request: &Path, events: &Path, prompt: &str) -> Command {
+/// The helper's arguments, the same for every way of starting it (an
+/// earlier version passed the bare paths through Authorization Services,
+/// which the helper refused as bad arguments).
+pub fn helper_args(request: &Path, events: &Path) -> Vec<OsString> {
+    fusabit_helper::protocol::arguments(request, events)
+}
+
+fn command(launch: Launch, helper: &Path, args: &[OsString], prompt: &str) -> Command {
     match launch {
         Launch::Direct => {
             let mut c = Command::new(helper);
-            c.arg("--request").arg(request).arg("--events").arg(events);
+            c.args(args);
             c
         }
         Launch::Authorized => {
@@ -121,10 +133,20 @@ fn command(launch: Launch, helper: &Path, request: &Path, events: &Path, prompt:
             for line in AUTHORIZED_SCRIPT {
                 c.arg("-e").arg(line);
             }
-            c.arg(helper).arg(request).arg(events).arg(prompt);
+            c.arg(helper).args(args).arg(prompt);
             c
         }
     }
+}
+
+/// The exit code from the helper's last stdout line,
+/// `fusabit-helper: exit <code>`.
+pub fn exit_code_from(stdout: &str) -> Option<i32> {
+    stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("fusabit-helper: exit "))
+        .and_then(|c| c.trim().parse().ok())
 }
 
 /// The user pressed Cancel in the authorization prompt (AppleScript error
@@ -163,10 +185,10 @@ impl EventReader {
 /// A helper that has been started.
 enum Running {
     Process(std::process::Child, Option<std::thread::JoinHandle<String>>),
-    /// Started as root by Authorization Services; the receiver says when
-    /// it has exited.
+    /// Started as root by Authorization Services; the receiver gets the
+    /// helper's stdout once it has exited.
     #[cfg(target_os = "macos")]
-    Authorized(std::sync::mpsc::Receiver<()>),
+    Authorized(std::sync::mpsc::Receiver<String>, Option<String>),
 }
 
 impl Running {
@@ -174,26 +196,27 @@ impl Running {
         match self {
             Running::Process(child, _) => !matches!(child.try_wait(), Ok(None)),
             #[cfg(target_os = "macos")]
-            Running::Authorized(rx) => {
-                !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
-            }
+            Running::Authorized(rx, out) => match rx.try_recv() {
+                Ok(s) => {
+                    *out = Some(s);
+                    true
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => out.is_some(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
+            },
         }
     }
 
-    /// How it ended, and what it printed to stderr (when we can see it).
-    fn finish(self) -> (String, String) {
+    /// Its exit code (when known), and what it printed to stderr (when we
+    /// can see it).
+    fn finish(self) -> (Option<i32>, String) {
         match self {
-            Running::Process(mut child, stderr) => {
-                let status = child
-                    .wait()
-                    .map_or("unknown status".into(), |s| s.to_string());
-                (
-                    status,
-                    stderr.and_then(|t| t.join().ok()).unwrap_or_default(),
-                )
-            }
+            Running::Process(mut child, stderr) => (
+                child.wait().ok().and_then(|s| s.code()),
+                stderr.and_then(|t| t.join().ok()).unwrap_or_default(),
+            ),
             #[cfg(target_os = "macos")]
-            Running::Authorized(_) => ("started with administrator rights".into(), String::new()),
+            Running::Authorized(_, out) => (out.as_deref().and_then(exit_code_from), String::new()),
         }
     }
 }
@@ -201,11 +224,10 @@ impl Running {
 fn spawn(
     launch: Launch,
     helper: &Path,
-    request: &Path,
-    events: &Path,
+    args: &[OsString],
     prompt: &str,
 ) -> Result<Running, Outcome> {
-    let mut child = command(launch, helper, request, events, prompt)
+    let mut child = command(launch, helper, args, prompt)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -234,19 +256,20 @@ fn start(
     events: &Path,
     prompt: &str,
 ) -> Result<Running, Outcome> {
+    let args = helper_args(request, events);
     if launch == Launch::Direct {
-        return spawn(launch, helper, request, events, prompt);
+        return spawn(launch, helper, &args, prompt);
     }
     #[cfg(target_os = "macos")]
-    match crate::authorize::run_as_admin(helper, &[request, events], prompt) {
-        crate::authorize::Started::Running(rx) => return Ok(Running::Authorized(rx)),
+    match crate::authorize::run_as_admin(helper, &args, prompt) {
+        crate::authorize::Started::Running(rx) => return Ok(Running::Authorized(rx, None)),
         crate::authorize::Started::Cancelled => return Err(Outcome::Cancelled),
         crate::authorize::Started::Denied(why) => return Err(Outcome::Failed(why)),
         crate::authorize::Started::Unavailable(why) => {
             eprintln!("fusabit: {why}; using the osascript prompt instead");
         }
     }
-    spawn(launch, helper, request, events, prompt)
+    spawn(launch, helper, &args, prompt)
 }
 
 /// Runs `req` through the helper, calling `on_event` for every event as it
@@ -301,7 +324,7 @@ pub fn run(
             break;
         }
         // Started as root but never reported anything: it could not run.
-        if matches!(running, Running::Authorized(_))
+        if matches!(running, Running::Authorized(..))
             && !started.get()
             && began.elapsed() > Duration::from_secs(120)
         {
@@ -327,10 +350,18 @@ pub fn run(
         _ if !started && launch == Launch::Authorized && is_cancelled(&stderr) => {
             Outcome::Cancelled
         }
-        _ => Outcome::Failed(format!(
-            "The helper ended without a report ({status}). {}",
-            stderr.trim()
-        )),
+        _ => {
+            let log = fusabit_helper::log::path(
+                launch == Launch::Authorized,
+                std::env::var("HOME").ok().as_deref(),
+            );
+            Outcome::Failed(format!(
+                "The helper ended without a report ({}). Nothing more is known here; the helper's log is {}.{}",
+                status.map_or("exit code unknown".into(), |c| format!("exit code {c}")),
+                log.display(),
+                if stderr.trim().is_empty() { String::new() } else { format!("\n{}", stderr.trim()) }
+            ))
+        }
     }
 }
 
@@ -351,8 +382,10 @@ mod tests {
         let c = command(
             Launch::Authorized,
             Path::new("/A/Fusabit Disks.app/Contents/Helpers/fusabit-helper"),
-            Path::new("/t/x'; rm -rf / '/request.json"),
-            Path::new("/t/e.jsonl"),
+            &helper_args(
+                Path::new("/t/x'; rm -rf / '/request.json"),
+                Path::new("/t/e.jsonl"),
+            ),
             "prompt",
         );
         let args: Vec<_> = c
@@ -370,10 +403,39 @@ mod tests {
             &args[n..],
             [
                 "/A/Fusabit Disks.app/Contents/Helpers/fusabit-helper",
+                "--request",
                 "/t/x'; rm -rf / '/request.json",
+                "--events",
                 "/t/e.jsonl",
                 "prompt"
             ]
         );
+    }
+
+    /// Every way of starting the helper gives it the same arguments: the
+    /// direct start, the osascript prompt and Authorization Services (which
+    /// gets `helper_args` as its argv).
+    #[test]
+    fn every_launch_passes_request_and_events_flags() {
+        let (r, e) = (Path::new("/t/request.json"), Path::new("/t/e.jsonl"));
+        let want = ["--request", "/t/request.json", "--events", "/t/e.jsonl"];
+        let args: Vec<_> = helper_args(r, e)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, want);
+        let direct = command(Launch::Direct, Path::new("/h"), &helper_args(r, e), "p");
+        let direct: Vec<_> = direct
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(direct, want);
+    }
+
+    #[test]
+    fn reads_the_exit_code_from_the_last_line() {
+        assert_eq!(exit_code_from("fusabit-helper: exit 64\n"), Some(64));
+        assert_eq!(exit_code_from("noise\nfusabit-helper: exit 0"), Some(0));
+        assert_eq!(exit_code_from(""), None);
     }
 }

@@ -2,101 +2,134 @@
 //!
 //! Reads one [`Request`] (JSON) from the request file, checks it against
 //! its own scan of the disks, runs it, and writes [`Event`]s as JSON lines
-//! to the events file, which it creates (it must not exist yet). Started by
-//! the app: as the user for disk images, as root through the macOS
-//! authorization prompt for physical disks. Takes no other input: no shell
-//! strings, no commands, no environment it relies on (only
-//! `FUSABIT_IMAGES_ONLY=1`, which can make it stricter).
+//! to the events file, which it creates (it must not exist yet). Both files
+//! must be in one private folder (see `files.rs`). Started by the app: as
+//! the user for disk images, as root through the macOS authorization prompt
+//! for physical disks. Takes no other input: no shell strings, no commands,
+//! no environment it relies on (only `FUSABIT_IMAGES_ONLY=1`, which can make
+//! it stricter).
+//!
+//! Every run is logged (`log.rs`). The last line on stdout is always
+//! `fusabit-helper: exit <code>`: started through Authorization Services
+//! the app has no other way to learn the exit code.
 //!
 //! Exit status: 0 when every step ran, 1 when a step failed, 2 when the
 //! request was refused (nothing ran), 64 for bad arguments or files.
 
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
 
-use fusabit_helper::protocol::{Event, Request, MAX_REQUEST_BYTES};
-use fusabit_helper::{discover, execute, validate};
+use fusabit_helper::log::{self, Log};
+use fusabit_helper::protocol::Event;
+use fusabit_helper::{discover, execute, files, validate};
 
-const O_NOFOLLOW: i32 = 0x0100; // macOS <sys/fcntl.h>
-
-fn usage() -> ExitCode {
-    eprintln!("usage: fusabit-helper --request <file> --events <file>");
-    ExitCode::from(64)
+extern "C" {
+    fn getuid() -> u32;
+    fn geteuid() -> u32;
+    fn setuid(uid: u32) -> i32;
 }
 
-fn read_request(path: &str) -> Result<Request, String> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| format!("open {path}: {e}"))?;
-    let meta = f.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err(format!("{path} is not a regular file"));
-    }
-    let mut text = String::new();
-    f.take(MAX_REQUEST_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("read {path}: {e}"))?;
-    if text.len() as u64 > MAX_REQUEST_BYTES {
-        return Err(format!("{path} is too large"));
-    }
-    serde_json::from_str(&text).map_err(|e| format!("the request is not valid: {e}"))
-}
-
-/// A new file only (never an existing one, never through a link),
-/// readable by the user who started the app.
-fn create_events(path: &str) -> Result<File, String> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(O_NOFOLLOW)
-        .mode(0o644)
-        .open(path)
-        .map_err(|e| format!("create {path}: {e}"))
-}
+const USAGE: &str = "usage: fusabit-helper --request <file> --events <file>";
 
 fn main() -> ExitCode {
+    // Authorization Services starts tools with only the effective user id
+    // set to root; make the real one root too, so every tool we start
+    // (diskutil, mke2fs, ...) sees a plain root process.
+    // SAFETY: plain system calls without pointers.
+    let (uid, euid) = unsafe { (getuid(), geteuid()) };
+    if euid == 0 && uid != 0 {
+        // SAFETY: as above.
+        unsafe { setuid(0) };
+    }
+    let root = euid == 0;
+    let mut log = Log::open(log::path(root, std::env::var("HOME").ok().as_deref()));
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (request, events) = match &args[..] {
-        [a, r, b, e] if a == "--request" && b == "--events" => (r.as_str(), e.as_str()),
-        _ => return usage(),
+    log.line(&format!(
+        "start: uid {uid}, euid {euid}, arguments {args:?}"
+    ));
+
+    let code = run(&args, &mut log);
+
+    log.line(&format!("exit {code}"));
+    println!("fusabit-helper: exit {code}");
+    let _ = std::io::stdout().flush();
+    ExitCode::from(code)
+}
+
+fn run(args: &[String], log: &mut Log) -> u8 {
+    let (request, events) = match args {
+        [a, r, b, e] if a == "--request" && b == "--events" => (Path::new(r), Path::new(e)),
+        _ => {
+            eprintln!("{USAGE}");
+            log.line(&format!("bad arguments; {USAGE}"));
+            return 64;
+        }
     };
-    let mut out = match create_events(events) {
+    let (_, owner) = match files::work_dir(request, events) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("fusabit-helper: {e}");
+            log.line(&format!("refused the files: {e}"));
+            return 64;
+        }
+    };
+    let mut out = match files::create_events(events, owner) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("fusabit-helper: {e}");
-            return ExitCode::from(64);
+            log.line(&format!("could not create the events file: {e}"));
+            return 64;
         }
     };
-    let mut emit = |ev: Event| {
+    let mut emit = |log: &mut Log, ev: Event| {
+        match &ev {
+            Event::Started { steps } => {
+                log.line(&format!("checks passed; running {steps} step(s)"))
+            }
+            Event::Step { step, state } => log.line(&format!("step {}: {state:?}", step + 1)),
+            Event::Command { command } => log.line(&format!("run: {command}")),
+            Event::Refused { message } => log.line(&format!("refused: {message}")),
+            Event::Finished {
+                completed, error, ..
+            } => log.line(&format!(
+                "finished: {completed} step(s) done{}",
+                error
+                    .as_ref()
+                    .map_or(String::new(), |e| format!("; error: {e}"))
+            )),
+        }
         if let Ok(mut line) = serde_json::to_string(&ev) {
             line.push('\n');
             let _ = out.write_all(line.as_bytes());
             let _ = out.flush();
         }
     };
-    let refuse = |emit: &mut dyn FnMut(Event), message: String| {
+    let mut refuse = |log: &mut Log, message: String| {
         eprintln!("fusabit-helper: refused: {message}");
-        emit(Event::Refused { message });
-        ExitCode::from(2)
+        emit(log, Event::Refused { message });
+        2
     };
 
-    let req = match read_request(request) {
+    let req = match files::read_request(request, owner) {
         Ok(r) => r,
-        Err(e) => return refuse(&mut emit, e),
+        Err(e) => return refuse(log, e),
     };
+    log.line(&format!(
+        "request: disks {:?}, {} operation(s), imagesOnly {}",
+        req.disks,
+        req.operations.len(),
+        req.images_only
+    ));
     let policy = validate::policy(&req, std::env::var("FUSABIT_IMAGES_ONLY").ok().as_deref());
     let inv = match discover() {
         Ok(i) => i,
-        Err(e) => return refuse(&mut emit, format!("Could not scan the disks: {e}")),
+        Err(e) => return refuse(log, format!("Could not scan the disks: {e}")),
     };
     let ops = match validate::validate(&req, &inv, policy) {
         Ok(ops) => ops,
-        Err(e) => return refuse(&mut emit, e),
+        Err(e) => return refuse(log, e),
     };
     let allowed: BTreeSet<String> = req.disks.iter().cloned().collect();
     let mut failed = false;
@@ -104,7 +137,7 @@ fn main() -> ExitCode {
         if let Event::Finished { error: Some(_), .. } = &ev {
             failed = true;
         }
-        emit(ev);
+        emit(log, ev);
     });
-    ExitCode::from(u8::from(failed))
+    u8::from(failed)
 }

@@ -16,7 +16,7 @@
 //! the `osascript` prompt. Arguments are passed as an argv array, never
 //! through a shell.
 
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_int, c_void, CString, OsString};
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::FromRawFd;
@@ -86,9 +86,9 @@ type ExecuteWithPrivileges = unsafe extern "C" fn(
 
 /// What happened when asking for administrator rights.
 pub enum Started {
-    /// The tool is running as root; the receiver gets a message when it
-    /// has exited.
-    Running(Receiver<()>),
+    /// The tool is running as root; the receiver gets everything it wrote
+    /// to stdout once it has exited.
+    Running(Receiver<String>),
     /// The user cancelled the prompt. Nothing ran.
     Cancelled,
     /// macOS did not authorize it (wrong password, not an administrator,
@@ -187,7 +187,7 @@ fn ask(tool: &Path, prompt: &str, interaction: bool) -> Result<Asked, OSStatus> 
 
 /// Shows the authorization prompt (Touch ID or password) and, if the user
 /// authorizes, starts `tool` with `args` as root.
-pub fn run_as_admin(tool: &Path, args: &[&Path], prompt: &str) -> Started {
+pub fn run_as_admin(tool: &Path, args: &[OsString], prompt: &str) -> Started {
     // SAFETY: plain symbol lookup.
     let aewp = unsafe { dlsym(RTLD_DEFAULT, c"AuthorizationExecuteWithPrivileges".as_ptr()) };
     if aewp.is_null() {
@@ -254,9 +254,14 @@ pub fn run_as_admin(tool: &Path, args: &[&Path], prompt: &str) -> Started {
         // descriptor is read until the tool exits, and never closed here
         // (ManuallyDrop).
         let mut f = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-        let mut sink = [0u8; 256];
-        while matches!(f.read(&mut sink), Ok(n) if n > 0) {}
-        let _ = tx.send(());
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = f.read(&mut buf) {
+            if out.len() < 64 * 1024 {
+                out.extend_from_slice(&buf[..n]);
+            }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&out).into_owned());
     });
     Started::Running(rx)
 }

@@ -16,6 +16,17 @@ pub const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 /// Most operations in one request.
 pub const MAX_OPERATIONS: usize = 64;
 
+/// The helper's command line (after the program), the same for every way
+/// of starting it: `--request <file> --events <file>`.
+pub fn arguments(request: &std::path::Path, events: &std::path::Path) -> Vec<std::ffi::OsString> {
+    vec![
+        "--request".into(),
+        request.as_os_str().to_owned(),
+        "--events".into(),
+        events.as_os_str().to_owned(),
+    ]
+}
+
 /// One Apply: the queue, in order, and the whole disks it touches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
