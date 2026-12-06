@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>BusProtocol</key><string>Apple Fabric</string>
+	<key>Content</key><string>Apple_APFS</string>
+	<key>DeviceBlockSize</key><integer>4096</integer>
+	<key>DeviceIdentifier</key><string>disk0s2</string>
+	<key>DeviceNode</key><string>/dev/disk0s2</string>
+	<key>Ejectable</key><false/>
+	<key>Internal</key><true/>
+	<key>MediaName</key><string></string>
+	<key>MountPoint</key><string></string>
+	<key>ParentWholeDisk</key><string>disk0</string>
+	<key>RemovableMedia</key><false/>
+	<key>Size</key><integer>494384795648</integer>
+	<key>VirtualOrPhysical</key><string>Physical</string>
+	<key>VolumeName</key><string></string>
+	<key>WholeDisk</key><false/>
+	<key>Writable</key><true/>
+</dict>
+</plist>

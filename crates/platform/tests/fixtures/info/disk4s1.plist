@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>BusProtocol</key><string>USB</string>
+	<key>Content</key><string>EFI</string>
+	<key>DeviceBlockSize</key><integer>512</integer>
+	<key>DeviceIdentifier</key><string>disk4s1</string>
+	<key>DeviceNode</key><string>/dev/disk4s1</string>
+	<key>Ejectable</key><true/>
+	<key>FilesystemName</key><string>MS-DOS FAT32</string>
+	<key>FilesystemUserVisibleName</key><string>MS-DOS FAT32</string>
+	<key>Internal</key><false/>
+	<key>MediaName</key><string></string>
+	<key>MountPoint</key><string></string>
+	<key>ParentWholeDisk</key><string>disk4</string>
+	<key>RemovableMedia</key><false/>
+	<key>Size</key><integer>209715200</integer>
+	<key>VirtualOrPhysical</key><string>Physical</string>
+	<key>VolumeName</key><string>EFI</string>
+	<key>WholeDisk</key><false/>
+	<key>Writable</key><true/>
+</dict>
+</plist>

@@ -39,6 +39,7 @@ dependencies = [
  "fusabit-core",
  "plist",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

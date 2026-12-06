@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>BusProtocol</key><string>USB</string>
+	<key>Content</key><string>GUID_partition_scheme</string>
+	<key>DeviceBlockSize</key><integer>512</integer>
+	<key>DeviceIdentifier</key><string>disk4</string>
+	<key>DeviceNode</key><string>/dev/disk4</string>
+	<key>Ejectable</key><true/>
+	<key>Internal</key><false/>
+	<key>MediaName</key><string>Example External SSD</string>
+	<key>MountPoint</key><string></string>
+	<key>ParentWholeDisk</key><string>disk4</string>
+	<key>RemovableMedia</key><false/>
+	<key>Size</key><integer>1000204886016</integer>
+	<key>VirtualOrPhysical</key><string>Physical</string>
+	<key>VolumeName</key><string></string>
+	<key>WholeDisk</key><true/>
+	<key>Writable</key><true/>
+</dict>
+</plist>

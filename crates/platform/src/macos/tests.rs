@@ -1,0 +1,255 @@
+use std::collections::HashMap;
+
+use fusabit_core::{Location, PartitionScheme, ProtectionReason};
+
+use super::*;
+
+const LIST: &[u8] = include_bytes!("../../tests/fixtures/list.plist");
+
+macro_rules! info_fixtures {
+    ($($id:literal),* $(,)?) => {
+        [$(($id, include_bytes!(concat!("../../tests/fixtures/info/", $id, ".plist")) as &[u8])),*]
+    };
+}
+
+const INFOS: [(&str, &[u8]); 10] = info_fixtures!(
+    "disk0", "disk0s1", "disk0s2", "disk4", "disk4s1", "disk4s2", "disk4s3", "disk5", "disk5s1",
+    "disk6",
+);
+
+fn all_infos() -> HashMap<String, DiskutilInfo> {
+    INFOS
+        .iter()
+        .map(|(id, bytes)| (id.to_string(), parse_info(bytes).expect(id)))
+        .collect()
+}
+
+fn fixture_inventory() -> fusabit_core::Inventory {
+    build_inventory(&parse_list(LIST).unwrap(), &all_infos())
+}
+
+#[test]
+fn parses_list_plist() {
+    let list = parse_list(LIST).unwrap();
+    assert_eq!(
+        list.whole_disks,
+        ["disk0", "disk1", "disk3", "disk4", "disk5", "disk6"]
+    );
+    assert_eq!(list.all_disks_and_partitions.len(), 6);
+    let disk4 = &list.all_disks_and_partitions[3];
+    assert_eq!(disk4.device_identifier, "disk4");
+    assert_eq!(disk4.size, 1_000_204_886_016);
+    assert_eq!(disk4.partitions.len(), 3);
+    assert_eq!(
+        disk4.partitions[1].mount_point.as_deref(),
+        Some("/Volumes/BACKUP")
+    );
+    let disk3 = &list.all_disks_and_partitions[2];
+    assert!(disk3.is_apfs_container());
+    assert_eq!(disk3.apfs_volumes.len(), 4);
+}
+
+#[test]
+fn parses_info_plist_and_ignores_unknown_keys() {
+    let infos = all_infos();
+    let d0 = &infos["disk0"];
+    assert_eq!(d0.internal, Some(true));
+    assert_eq!(d0.bus_protocol.as_deref(), Some("Apple Fabric"));
+    assert_eq!(d0.device_block_size, Some(4096));
+    let s2 = &infos["disk4s2"];
+    assert_eq!(s2.filesystem_user_visible_name.as_deref(), Some("ExFAT"));
+    assert_eq!(s2.mount_point.as_deref(), Some("/Volumes/BACKUP"));
+}
+
+#[test]
+fn rejects_garbage() {
+    assert!(parse_list(b"not a plist").is_err());
+    assert!(parse_info(b"<plist version=\"1.0\"><array/></plist>").is_err());
+}
+
+#[test]
+fn ids_needing_info_skips_apfs_containers() {
+    let ids = ids_needing_info(&parse_list(LIST).unwrap());
+    assert_eq!(
+        ids,
+        [
+            "disk0", "disk0s1", "disk0s2", "disk4", "disk4s1", "disk4s2", "disk4s3", "disk5",
+            "disk5s1", "disk6"
+        ]
+    );
+}
+
+#[test]
+fn lists_only_physical_whole_disks_at_top_level() {
+    let inv = fixture_inventory();
+    let ids: Vec<_> = inv.disks.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, ["disk0", "disk4", "disk5", "disk6"]);
+    assert!(inv.unattached_containers.is_empty());
+}
+
+#[test]
+fn internal_boot_disk_has_apfs_containers_and_is_protected() {
+    let inv = fixture_inventory();
+    let d0 = &inv.disks[0];
+    assert_eq!(d0.scheme, PartitionScheme::Gpt);
+    assert_eq!(d0.location, Location::Internal);
+    assert_eq!(d0.media_name.as_deref(), Some("APPLE SSD AP0512Z"));
+    assert_eq!(d0.partitions.len(), 2);
+
+    let main = &d0.partitions[1];
+    assert_eq!(main.filesystem.as_deref(), Some("APFS"));
+    let c = main.apfs_container.as_ref().unwrap();
+    assert_eq!(c.id, "disk3");
+    // The sealed snapshot disk3s1s1 is folded into Macintosh HD.
+    let names: Vec<_> = c
+        .volumes
+        .iter()
+        .map(|v| v.name.as_deref().unwrap())
+        .collect();
+    assert_eq!(names, ["Macintosh HD", "Preboot", "Data"]);
+    assert_eq!(c.volumes[0].mount_point.as_deref(), Some("/"));
+
+    assert!(d0.protection.is_protected);
+    assert_eq!(d0.protection.reasons[0], ProtectionReason::BootDisk);
+    assert!(d0.protection.reasons.contains(&ProtectionReason::Internal));
+    assert!(d0
+        .protection
+        .reasons
+        .contains(&ProtectionReason::SystemVolumeMounted {
+            mount_point: "/System/Volumes/Data".into()
+        }));
+}
+
+#[test]
+fn external_usb_disk_is_described_and_not_protected() {
+    let inv = fixture_inventory();
+    let d4 = &inv.disks[1];
+    assert_eq!(d4.device_node, "/dev/disk4");
+    assert_eq!(d4.location, Location::External);
+    assert_eq!(d4.bus.as_deref(), Some("USB"));
+    assert_eq!(d4.block_size, Some(512));
+    assert!(!d4.is_virtual);
+    assert!(!d4.protection.is_protected, "{:?}", d4.protection);
+
+    let p: Vec<_> = d4
+        .partitions
+        .iter()
+        .map(|p| {
+            (
+                p.id.as_str(),
+                p.type_name.as_deref(),
+                p.filesystem.as_deref(),
+                p.volume_name.as_deref(),
+                p.mount_point.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        p,
+        [
+            (
+                "disk4s1",
+                Some("EFI"),
+                Some("MS-DOS FAT32"),
+                Some("EFI"),
+                None
+            ),
+            (
+                "disk4s2",
+                Some("Microsoft Basic Data"),
+                Some("ExFAT"),
+                Some("BACKUP"),
+                Some("/Volumes/BACKUP")
+            ),
+            ("disk4s3", Some("Linux Filesystem"), None, None, None),
+        ]
+    );
+    assert_eq!(
+        d4.unpartitioned_bytes(),
+        1_000_204_886_016 - 209_715_200 - 600_000_000_000 - 399_790_088_192
+    );
+}
+
+#[test]
+fn mbr_stick_and_blank_disk_image() {
+    let inv = fixture_inventory();
+    let d5 = &inv.disks[2];
+    assert_eq!(d5.scheme, PartitionScheme::Mbr);
+    assert!(d5.removable);
+    assert_eq!(d5.partitions[0].filesystem.as_deref(), Some("MS-DOS FAT32"));
+
+    let d6 = &inv.disks[3];
+    assert_eq!(d6.scheme, PartitionScheme::None);
+    assert!(d6.is_virtual);
+    assert!(d6.partitions.is_empty());
+    assert!(!d6.protection.is_protected);
+}
+
+#[test]
+fn missing_info_makes_disk_protected() {
+    let mut infos = all_infos();
+    infos.remove("disk4");
+    let inv = build_inventory(&parse_list(LIST).unwrap(), &infos);
+    let d4 = &inv.disks[1];
+    assert_eq!(d4.location, Location::Unknown);
+    assert_eq!(d4.device_node, "/dev/disk4");
+    assert!(d4.protection.is_protected);
+    assert_eq!(d4.protection.reasons, [ProtectionReason::LocationUnknown]);
+}
+
+#[test]
+fn container_without_listed_store_is_kept() {
+    let mut list = parse_list(LIST).unwrap();
+    list.all_disks_and_partitions[1].apfs_physical_stores[0].device_identifier = "disk99s2".into();
+    let inv = build_inventory(&list, &all_infos());
+    assert_eq!(inv.unattached_containers.len(), 1);
+    assert_eq!(inv.unattached_containers[0].id, "disk1");
+    assert!(inv.disks[0].partitions[0].apfs_container.is_none());
+}
+
+#[test]
+fn whole_disk_file_system_becomes_single_partition() {
+    let list = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>AllDisksAndPartitions</key><array><dict>
+  <key>Content</key><string>Windows_FAT_32</string>
+  <key>DeviceIdentifier</key><string>disk7</string>
+  <key>MountPoint</key><string>/Volumes/OLDSTICK</string>
+  <key>Size</key><integer>2000000000</integer>
+  <key>VolumeName</key><string>OLDSTICK</string>
+</dict></array>
+<key>WholeDisks</key><array><string>disk7</string></array>
+</dict></plist>"#;
+    let inv = build_inventory(&parse_list(list).unwrap(), &HashMap::new());
+    let d = &inv.disks[0];
+    assert_eq!(d.scheme, PartitionScheme::None);
+    assert_eq!(d.partitions.len(), 1);
+    assert_eq!(d.partitions[0].id, "disk7");
+    assert_eq!(
+        d.partitions[0].mount_point.as_deref(),
+        Some("/Volumes/OLDSTICK")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn device_id_validation() {
+    for ok in ["disk0", "disk4s2", "disk3s1s1", "disk12s10"] {
+        assert!(is_valid_device_id(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "disk",
+        "disks1",
+        "disk1s",
+        "/dev/disk1",
+        "disk1 ",
+        "disk1;rm",
+        "-plist",
+        "rdisk1",
+        "disk1s1x",
+        "eraseDisk",
+    ] {
+        assert!(!is_valid_device_id(bad), "{bad}");
+    }
+}

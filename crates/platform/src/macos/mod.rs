@@ -1,0 +1,27 @@
+//! macOS discovery via `diskutil list -plist` and `diskutil info -plist`.
+
+mod assemble;
+mod plist_types;
+#[cfg(target_os = "macos")]
+mod run;
+
+pub use assemble::{build_inventory, ids_needing_info};
+pub use plist_types::{parse_info, parse_list, DiskutilInfo, DiskutilList};
+#[cfg(target_os = "macos")]
+pub use run::{discover, is_valid_device_id};
+
+/// Errors from macOS discovery.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("could not parse diskutil output: {0}")]
+    Parse(#[from] plist::Error),
+    #[error("could not run diskutil: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("diskutil {args} failed: {stderr}")]
+    Command { args: String, stderr: String },
+    #[error("refusing invalid device identifier {0:?}")]
+    InvalidDeviceId(String),
+}
+
+#[cfg(test)]
+mod tests;
