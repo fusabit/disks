@@ -84,6 +84,13 @@ fn build_volume(v: &ListApfsVolume) -> ApfsVolume {
     }
 }
 
+/// Free space is only meaningful for a mounted file system; diskutil
+/// reports 0 for anything else.
+fn free_space_of(info: Option<&DiskutilInfo>, mount_point: &Option<String>) -> Option<u64> {
+    mount_point.as_ref()?;
+    info.and_then(|i| i.free_space).filter(|&f| f > 0)
+}
+
 fn filesystem_of(info: Option<&DiskutilInfo>) -> Option<String> {
     info.and_then(|i| {
         non_empty(&i.filesystem_user_visible_name).or_else(|| non_empty(&i.filesystem_name))
@@ -129,6 +136,8 @@ pub fn build_inventory(list: &DiskutilList, infos: &HashMap<String, DiskutilInfo
                 }
                 let filesystem =
                     filesystem_of(pinfo).or_else(|| container.as_ref().map(|_| "APFS".to_string()));
+                let mount_point = non_empty(&p.mount_point)
+                    .or_else(|| pinfo.and_then(|i| non_empty(&i.mount_point)));
                 Partition {
                     id: p.device_identifier.clone(),
                     size: p.size,
@@ -136,8 +145,8 @@ pub fn build_inventory(list: &DiskutilList, infos: &HashMap<String, DiskutilInfo
                     filesystem,
                     volume_name: non_empty(&p.volume_name)
                         .or_else(|| pinfo.and_then(|i| non_empty(&i.volume_name))),
-                    mount_point: non_empty(&p.mount_point)
-                        .or_else(|| pinfo.and_then(|i| non_empty(&i.mount_point))),
+                    free_space: free_space_of(pinfo, &mount_point),
+                    mount_point,
                     apfs_container: container,
                 }
             })
@@ -152,6 +161,8 @@ pub fn build_inventory(list: &DiskutilList, infos: &HashMap<String, DiskutilInfo
             if let PartitionScheme::Other(_) = scheme {
                 scheme = PartitionScheme::None;
             }
+            let mount_point = non_empty(&entry.mount_point)
+                .or_else(|| info.and_then(|i| non_empty(&i.mount_point)));
             partitions.push(Partition {
                 id: entry.device_identifier.clone(),
                 size: entry.size,
@@ -159,8 +170,8 @@ pub fn build_inventory(list: &DiskutilList, infos: &HashMap<String, DiskutilInfo
                 filesystem: filesystem_of(info),
                 volume_name: non_empty(&entry.volume_name)
                     .or_else(|| info.and_then(|i| non_empty(&i.volume_name))),
-                mount_point: non_empty(&entry.mount_point)
-                    .or_else(|| info.and_then(|i| non_empty(&i.mount_point))),
+                free_space: free_space_of(info, &mount_point),
+                mount_point,
                 apfs_container: containers.get(&entry.device_identifier).cloned(),
             });
             if let Some(c) = containers.get(&entry.device_identifier) {

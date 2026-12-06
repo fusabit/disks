@@ -90,6 +90,7 @@ mod tests {
             filesystem: None,
             volume_name: None,
             mount_point: mount.map(Into::into),
+            free_space: None,
             apfs_container: None,
         }
     }

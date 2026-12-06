@@ -253,3 +253,35 @@ fn device_id_validation() {
         assert!(!is_valid_device_id(bad), "{bad}");
     }
 }
+
+#[test]
+fn free_space_only_for_mounted_file_systems() {
+    let inv = fixture_inventory();
+    let d4 = &inv.disks[1];
+    // Mounted exFAT volume: diskutil's FreeSpace is used.
+    assert_eq!(d4.partitions[1].free_space, Some(412_000_000_000));
+    assert_eq!(
+        d4.partitions[1].used_space(),
+        Some(600_000_000_000 - 412_000_000_000)
+    );
+    // Unmounted EFI and Linux partitions report 0, which means "unknown".
+    assert_eq!(d4.partitions[0].free_space, None);
+    assert_eq!(d4.partitions[2].free_space, None);
+    // APFS partitions: usage comes from the container's volumes instead.
+    let d0 = &inv.disks[0];
+    assert_eq!(d0.partitions[1].free_space, None);
+    let c = d0.partitions[1].apfs_container.as_ref().unwrap();
+    assert_eq!(
+        c.used_space(),
+        12_000_000_000 + 8_000_000_000 + 150_000_000_000
+    );
+}
+
+#[test]
+fn free_space_ignored_when_info_says_mounted_elsewhere_but_list_does_not() {
+    // Mount point missing everywhere -> no free space even if info has one.
+    let mut infos = all_infos();
+    infos.get_mut("disk4s3").unwrap().free_space = Some(123);
+    let inv = build_inventory(&parse_list(LIST).unwrap(), &infos);
+    assert_eq!(inv.disks[1].partitions[2].free_space, None);
+}

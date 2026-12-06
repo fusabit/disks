@@ -83,6 +83,9 @@ pub struct Partition {
     pub filesystem: Option<String>,
     pub volume_name: Option<String>,
     pub mount_point: Option<String>,
+    /// Free bytes in the file system, when it is mounted and the OS reports
+    /// it. `None` means unknown, not "full".
+    pub free_space: Option<u64>,
     /// Set when this partition is the physical store of an APFS container.
     pub apfs_container: Option<ApfsContainer>,
 }
@@ -110,6 +113,21 @@ pub struct ApfsVolume {
     pub capacity_in_use: Option<u64>,
     /// macOS-internal helper volume (Preboot, Recovery, ...).
     pub os_internal: bool,
+}
+
+impl Partition {
+    /// Bytes in use, when the free space is known. Never underflows.
+    pub fn used_space(&self) -> Option<u64> {
+        self.free_space.map(|free| self.size.saturating_sub(free))
+    }
+}
+
+impl ApfsContainer {
+    /// Bytes used by all volumes together. Volumes share the container's
+    /// space, so this is what is actually taken from it.
+    pub fn used_space(&self) -> u64 {
+        self.volumes.iter().filter_map(|v| v.capacity_in_use).sum()
+    }
 }
 
 impl Disk {
@@ -147,6 +165,7 @@ mod tests {
             filesystem: None,
             volume_name: None,
             mount_point: mount.map(Into::into),
+            free_space: None,
             apfs_container: None,
         }
     }
@@ -204,6 +223,49 @@ mod tests {
         assert_eq!(d.unpartitioned_bytes(), 100);
         let over = disk(vec![part("disk9s1", 5000, None)]);
         assert_eq!(over.unpartitioned_bytes(), 0);
+    }
+
+    #[test]
+    fn used_space_needs_known_free_space() {
+        let mut p = part("disk9s1", 1000, Some("/Volumes/X"));
+        assert_eq!(p.used_space(), None);
+        p.free_space = Some(250);
+        assert_eq!(p.used_space(), Some(750));
+        p.free_space = Some(5000); // bogus OS value: clamp, don't underflow
+        assert_eq!(p.used_space(), Some(0));
+    }
+
+    #[test]
+    fn container_used_space_sums_volumes() {
+        let c = ApfsContainer {
+            id: "disk10".into(),
+            size: 1000,
+            physical_stores: vec!["disk9s2".into()],
+            volumes: vec![
+                ApfsVolume {
+                    id: "disk10s1".into(),
+                    name: None,
+                    mount_point: None,
+                    capacity_in_use: Some(300),
+                    os_internal: false,
+                },
+                ApfsVolume {
+                    id: "disk10s2".into(),
+                    name: None,
+                    mount_point: None,
+                    capacity_in_use: None,
+                    os_internal: true,
+                },
+                ApfsVolume {
+                    id: "disk10s3".into(),
+                    name: None,
+                    mount_point: None,
+                    capacity_in_use: Some(20),
+                    os_internal: true,
+                },
+            ],
+        };
+        assert_eq!(c.used_space(), 320);
     }
 
     #[test]

@@ -10,6 +10,7 @@
 	<key>Ejectable</key><true/>
 	<key>FilesystemName</key><string>MS-DOS FAT32</string>
 	<key>FilesystemUserVisibleName</key><string>MS-DOS FAT32</string>
+	<key>FreeSpace</key><integer>0</integer>
 	<key>Internal</key><false/>
 	<key>MediaName</key><string></string>
 	<key>MountPoint</key><string></string>

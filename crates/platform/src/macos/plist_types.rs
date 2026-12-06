@@ -120,6 +120,8 @@ pub struct DiskutilInfo {
     pub volume_name: Option<String>,
     #[serde(rename = "MountPoint", default)]
     pub mount_point: Option<String>,
+    #[serde(rename = "FreeSpace", default)]
+    pub free_space: Option<u64>,
     #[serde(rename = "WholeDisk", default)]
     pub whole_disk: Option<bool>,
 }
