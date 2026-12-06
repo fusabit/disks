@@ -8,6 +8,7 @@ pub mod fs_kind;
 pub mod model;
 pub mod ops;
 pub mod safety;
+pub mod table;
 pub mod units;
 
 pub use fs_kind::{partition_display_name, FsKind};
