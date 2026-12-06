@@ -25,6 +25,7 @@ fn part(id: &str, offset: u64, size: u64, fs: FsKind, name: &str) -> Partition {
         free_space: None,
         apfs_container: None,
         resize_limits: None,
+        details_need_admin: false,
     }
 }
 
@@ -790,6 +791,52 @@ fn ext4_and_ntfs_can_be_resized_with_known_limits() {
         });
         let p = plan(&inv(vec![d]), &[resize("disk5s3", 300 * MIB)], RELEASE);
         assert!(p.error.is_none(), "{fs:?}: {:?}", p.error);
+    }
+}
+
+/// On a physical disk the app can't read ext4/NTFS partitions: Resize
+/// says so (and the UI then reads the limits through the helper). Once the
+/// limits are known, shrinking works without any free space after the
+/// partition, on GPT and MBR.
+#[test]
+fn unread_partitions_ask_for_admin_and_shrink_without_free_space() {
+    let mut d = test_image();
+    d.partitions[0].fs = FsKind::Unknown;
+    d.partitions[0].apfs_container = None;
+    d.partitions[0].resize_limits = None;
+    d.partitions[0].details_need_admin = true;
+    let p = plan(&inv(vec![d.clone()]), &[], RELEASE);
+    let info = &p.previews[0].resize[0];
+    assert!(info.needs_admin);
+    assert_eq!(info.reason.as_deref(), Some(RESIZE_NEEDS_ADMIN));
+    assert!(err(&plan(
+        &inv(vec![d.clone()]),
+        &[resize("disk5s1", 300 * MIB)],
+        RELEASE
+    ))
+    .contains("administrator"));
+
+    for scheme in [PartitionScheme::Gpt, PartitionScheme::Mbr] {
+        for fs in [FsKind::Ntfs, FsKind::Ext4] {
+            let mut d = d.clone();
+            d.scheme = scheme.clone();
+            d.partitions[0].fs = fs;
+            d.partitions[0].resize_limits = Some(ResizeLimits {
+                min: 20 * MIB,
+                max: 0,
+            });
+            let p = plan(&inv(vec![d.clone()]), &[], RELEASE);
+            let info = &p.previews[0].resize[0];
+            assert!(
+                !info.needs_admin && info.reason.is_none(),
+                "{:?}",
+                info.reason
+            );
+            assert_eq!(info.max, info.current, "{fs:?}: no free space after it");
+            assert!(info.min < info.current);
+            let p = plan(&inv(vec![d]), &[resize("disk5s1", 300 * MIB)], RELEASE);
+            assert!(p.error.is_none(), "{scheme:?} {fs:?}: {:?}", p.error);
+        }
     }
 }
 

@@ -126,6 +126,7 @@ fn new_partition(
         free_space,
         apfs_container,
         resize_limits: None,
+        details_need_admin: false,
     }
 }
 

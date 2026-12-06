@@ -333,3 +333,134 @@ fn gpt_edit_refuses_overlaps_and_the_reserved_area() {
     assert!(edit(409_600, 300_000).is_err());
     assert!(edit(2048, 300_000).is_ok(), "shrinking is fine");
 }
+
+// ------------------------------------------------- MBR logical partitions
+
+/// An EBR: entry 0 the logical partition (start relative to the EBR),
+/// entry 1 the link (start relative to the extended partition).
+fn ebr(lba: u64, logical: (u8, u32, u32), link: (u8, u32, u32)) -> Ebr {
+    Ebr {
+        lba,
+        sector: mbr(&[logical, link]),
+    }
+}
+
+/// What hdiutil makes for the MBR test image: three primaries, then an
+/// extended partition holding one logical NTFS partition, free space after.
+fn with_logical() -> (Vec<u8>, Vec<Ebr>) {
+    let s0 = mbr(&[
+        (0x0B, 2048, 781_256),
+        (0x07, 784_384, 781_256),
+        (0x83, 1_566_720, 585_944),
+        (0x05, 2_152_664, 587_776),
+    ]);
+    // The logical partition starts 1832 blocks after its EBR.
+    (s0, vec![ebr(2_152_664, (0x07, 1832, 585_944), (0, 0, 0))])
+}
+
+#[test]
+fn reads_the_chain_of_logical_partitions() {
+    let (s0, chain) = with_logical();
+    assert_eq!(mbr_extended(&s0), Some((3, 2_152_664, 587_776)));
+    assert!(mbr_primary_at(&s0, 1_566_720));
+    assert!(
+        !mbr_primary_at(&s0, 2_152_664),
+        "the extended entry is no partition"
+    );
+    let mut read = |lba: u64| {
+        assert_eq!(lba, 2_152_664);
+        Ok(chain[0].sector.clone())
+    };
+    assert_eq!(ebr_chain(2_152_664, 587_776, &mut read).unwrap(), chain);
+
+    // A link to 0 ends the chain; a record that links to itself loops.
+    let a = ebr(2_152_664, (0x07, 63, 100), (0x05, 200, 300));
+    let b = ebr(2_152_864, (0x07, 63, 100), (0x05, 200, 300));
+    let mut read = |lba: u64| {
+        Ok(if lba == 2_152_664 {
+            a.sector.clone()
+        } else {
+            b.sector.clone()
+        })
+    };
+    assert!(ebr_chain(2_152_664, 587_776, &mut read)
+        .unwrap_err()
+        .contains("loops"));
+    let mut read = |_| Ok(vec![0u8; 512]);
+    assert!(ebr_chain(2_152_664, 587_776, &mut read).is_err());
+}
+
+#[test]
+fn shrinks_and_grows_a_logical_partition() {
+    let (s0, chain) = with_logical();
+    let start = 2_152_664 + 1832;
+    // Shrink: only its own record changes.
+    let w = mbr_edit_logical(&s0, &chain, DISK, start, Some(409_600), None).unwrap();
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].0, 2_152_664);
+    assert_eq!(mbr_entry(&w[0].1, 0), (0x07, 1832, 409_600));
+    assert_eq!(
+        w[0].1[..458],
+        chain[0].sector[..458],
+        "only the size changed"
+    );
+
+    // Grow past the extended partition: sector 0 first, the extended
+    // entry grows with it.
+    let w = mbr_edit_logical(&s0, &chain, DISK, start, Some(1_000_000), None).unwrap();
+    assert_eq!(w.iter().map(|x| x.0).collect::<Vec<_>>(), [0, 2_152_664]);
+    assert_eq!(mbr_entry(&w[0].1, 3), (0x05, 2_152_664, 1_001_832));
+    assert_eq!(mbr_entry(&w[0].1, 2), mbr_entry(&s0, 2));
+    assert_eq!(mbr_entry(&w[1].1, 0), (0x07, 1832, 1_000_000));
+
+    // Type change only.
+    let w = mbr_edit_logical(&s0, &chain, DISK, start, None, Some(EntryKind::Linux)).unwrap();
+    assert_eq!(mbr_entry(&w[0].1, 0), (0x83, 1832, 585_944));
+
+    assert!(
+        mbr_edit_logical(&s0, &chain, DISK, start + 1, Some(10), None)
+            .unwrap_err()
+            .contains("no partition")
+    );
+    assert!(
+        mbr_edit_logical(&s0, &chain, 3_000_000, start, Some(1_000_000), None)
+            .unwrap_err()
+            .contains("does not fit")
+    );
+}
+
+#[test]
+fn a_logical_partition_keeps_clear_of_the_next_one_and_of_primaries() {
+    // Two logical partitions; the first can't grow into the second's record.
+    let s0 = mbr(&[
+        (0x0B, 2048, 100_000),
+        (0x05, 200_000, 400_000),
+        (0x07, 700_000, 100_000),
+    ]);
+    let chain = vec![
+        ebr(200_000, (0x07, 2048, 100_000), (0x05, 150_000, 152_048)),
+        ebr(350_000, (0x83, 2048, 150_000), (0, 0, 0)),
+    ];
+    assert!(
+        mbr_edit_logical(&s0, &chain, DISK, 202_048, Some(148_000), None)
+            .unwrap_err()
+            .contains("overlap")
+    );
+    assert!(mbr_edit_logical(&s0, &chain, DISK, 202_048, Some(147_952), None).is_ok());
+    // The last one grows past the extended partition only up to the primary
+    // after it.
+    assert!(
+        mbr_edit_logical(&s0, &chain, DISK, 352_048, Some(400_000), None)
+            .unwrap_err()
+            .contains("overlap")
+    );
+    // Shrinking the second updates the link in the first record too.
+    let w = mbr_edit_logical(&s0, &chain, DISK, 352_048, Some(50_000), None).unwrap();
+    assert_eq!(
+        w.iter().map(|x| x.0).collect::<Vec<_>>(),
+        [350_000, 200_000]
+    );
+    assert_eq!(mbr_entry(&w[0].1, 0), (0x83, 2048, 50_000));
+    assert_eq!(mbr_entry(&w[1].1, 1), (0x05, 150_000, 52_048));
+    assert_eq!(mbr_entry(&w[1].1, 0), (0x07, 2048, 100_000));
+}

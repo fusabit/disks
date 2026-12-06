@@ -16,11 +16,13 @@ mod menu;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use fusabit_core::check;
 use fusabit_core::ops::{self, Operation, Plan, Policy};
 use fusabit_core::Inventory;
-use fusabit_core::{check, commands};
-use fusabit_disk_io::tool::{self as diskio, ToolError};
-use fusabit_helper::protocol::{Event, Request, StepState, PROTOCOL_VERSION};
+use fusabit_disk_io::tool as diskio;
+use fusabit_helper::protocol::{
+    Event, PartitionDetails, Request, StepState, Task, PROTOCOL_VERSION,
+};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
@@ -65,6 +67,7 @@ fn discover() -> Result<Inventory, String> {
     let mut inv = fusabit_platform::discover().map_err(|e| e.to_string())?;
     // ext and NTFS: names, space in use and resize limits (read-only).
     fusabit_disk_io::probe::enrich(&mut inv);
+    add_known_details(&mut inv);
     Ok(inv)
 }
 
@@ -146,125 +149,119 @@ struct CheckResult {
     disk_repairable: bool,
 }
 
-/// Runs one read-only verify command and reads its result.
-fn verify_item(
-    d: &fusabit_core::Disk,
-    partition: Option<&fusabit_core::Partition>,
-) -> check::CheckItem {
-    let cmd = commands::verify(d, partition.map(|p| p.id.as_str()));
-    let (status, message, output) = match diskio::run(&cmd, d, policy()) {
-        Ok(out) => {
-            let text = out.text();
-            let status = if partition.is_some() {
-                check::volume_status(out.success, &text)
-            } else {
-                check::disk_status(out.success, &text)
-            };
-            (status, check::message_for(status, &text), text)
-        }
-        Err(ToolError::NeedsAdmin { output, .. }) => (
-            check::CheckStatus::NotChecked,
-            "Not checked: macOS needs administrator rights for this check.".into(),
-            output,
-        ),
-        Err(e) => (
-            check::CheckStatus::NotChecked,
-            format!("Not checked: {e}"),
-            String::new(),
-        ),
+/// How the helper is started for `d`: as the user for disk images and
+/// protected disks (read-only checks of those run as before, with what
+/// macOS lets the user read), as root through the authorization prompt for
+/// other physical disks, which only root can read.
+fn read_launch(d: &fusabit_core::Disk) -> helper_client::Launch {
+    if fusabit_helper::is_disk_image(d) || fusabit_core::assess(d).is_protected {
+        helper_client::Launch::Direct
+    } else {
+        helper_client::Launch::Authorized
+    }
+}
+
+/// Runs a read-only task in the helper and returns its events (after the
+/// helper said it finished without an error).
+fn run_read_task(d: &fusabit_core::Disk, task: Task, prompt: &str) -> Result<Vec<Event>, String> {
+    let request = Request {
+        version: PROTOCOL_VERSION,
+        task,
+        disks: vec![d.id.clone()],
+        operations: vec![],
+        images_only: !policy().allow_physical_writes,
     };
-    check::CheckItem {
-        name: partition.map_or("Partition table".into(), |p| p.display_name.clone()),
-        partition: partition.map(|p| p.id.clone()),
-        status,
-        message,
-        command: Some(cmd.display()),
-        output,
+    let mut events = Vec::new();
+    let outcome = helper_client::run(&request, read_launch(d), prompt, &mut |ev| {
+        events.push(ev.clone())
+    });
+    match outcome {
+        helper_client::Outcome::Finished { error: None, .. } => Ok(events),
+        helper_client::Outcome::Finished { error: Some(e), .. } => Err(e),
+        helper_client::Outcome::Cancelled => Err(CANCELLED.into()),
+        helper_client::Outcome::Refused(m) | helper_client::Outcome::Failed(m) => Err(m),
     }
 }
 
-/// A partition macOS has no checker for (shown neutral, never as a failure).
-fn not_checked(p: &fusabit_core::Partition) -> check::CheckItem {
-    check::CheckItem {
-        name: p.display_name.clone(),
-        partition: Some(p.id.clone()),
-        status: check::CheckStatus::NotChecked,
-        message: check::NOT_CHECKED_FS.into(),
-        command: None,
-        output: String::new(),
-    }
+/// The administrator prompt was cancelled for a read-only task.
+const CANCELLED: &str = "Cancelled. Nothing was read.";
+
+fn find_disk(inv: &Inventory, disk: &str) -> Result<fusabit_core::Disk, String> {
+    inv.disks
+        .iter()
+        .find(|d| d.id == disk)
+        .cloned()
+        .ok_or_else(|| format!("{disk} is no longer connected."))
 }
 
-/// Where `verifyDisk` can't run (MBR disks): our own structure check of
-/// the table, then `verifyVolume` on every partition macOS can verify.
-fn check_each_partition(
-    d: &fusabit_core::Disk,
-    verify_disk: check::CheckItem,
-) -> Vec<check::CheckItem> {
-    let mut problems = check::layout_problems(d);
-    let mut checked = "layout".to_string();
-    #[cfg(unix)]
-    if d.scheme == fusabit_core::PartitionScheme::Mbr {
-        if let Ok(sector0) = fusabit_disk_io::raw::read_first_block(d) {
-            let block = d.block_size.filter(|&b| b >= 512).unwrap_or(512);
-            problems.extend(check::mbr_problems(&sector0, d.size / block));
-            checked = "MBR structure and layout".into();
-        }
-    }
-    let mut table = check::table_item(&problems, &format!("checked by Fusabit Disks: {checked}"));
-    table.command = verify_disk.command;
-    table.output = verify_disk.output;
-    let mut items = vec![table];
-    for p in &d.partitions {
-        if check::can_verify(p.fs) {
-            items.push(verify_item(d, Some(p)));
-        } else {
-            items.push(not_checked(p));
-        }
-    }
-    items
-}
-
-/// Check a disk or partition for errors. Read-only, so it runs at once.
+/// Check a disk or partition for errors. Read-only, so it runs at once,
+/// in the helper: on a physical disk with administrator rights (asked for
+/// like for Apply), since macOS lets only root read it.
 #[tauri::command]
 async fn check_for_errors(disk: String, partition: Option<String>) -> Result<CheckResult, String> {
     blocking(move || {
-        let inv = discover()?;
-        let d = inv
-            .disks
-            .iter()
-            .find(|d| d.id == disk)
-            .ok_or_else(|| format!("{disk} is no longer connected."))?;
-        if let Some(id) = partition {
-            let p = d
-                .partitions
-                .iter()
-                .find(|p| p.id == id)
-                .ok_or_else(|| format!("{id} is no longer there. Refresh and try again."))?;
-            let item = if check::can_verify(p.fs) {
-                verify_item(d, Some(p))
-            } else {
-                not_checked(p)
-            };
-            return Ok(CheckResult {
-                items: vec![item],
-                disk_repairable: false,
-            });
-        }
-        let whole = verify_item(d, None);
-        if whole.status == check::CheckStatus::NotChecked {
-            return Ok(CheckResult {
-                items: check_each_partition(d, whole),
-                disk_repairable: false,
-            });
-        }
-        let disk_repairable = whole.status == check::CheckStatus::Problems;
-        Ok(CheckResult {
-            items: vec![whole],
-            disk_repairable,
-        })
+        let d = find_disk(&discover()?, &disk)?;
+        let prompt = format!("Fusabit Disks wants to check {disk} for errors (read-only).");
+        let events = run_read_task(&d, Task::Check { partition }, &prompt)?;
+        events
+            .into_iter()
+            .find_map(|ev| match ev {
+                Event::Checked {
+                    items,
+                    disk_repairable,
+                } => Some(CheckResult {
+                    items,
+                    disk_repairable,
+                }),
+                _ => None,
+            })
+            .ok_or_else(|| "The helper did not report the check.".into())
     })
     .await
+}
+
+/// Partition details the helper read as root, per disk, put into every
+/// later scan while the partitions are unchanged (`inspect::apply_details`).
+static DETAILS: Mutex<Option<HashMap<String, Vec<PartitionDetails>>>> = Mutex::new(None);
+
+fn add_known_details(inv: &mut Inventory) {
+    let known = DETAILS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(known) = known.as_ref() else { return };
+    for d in &mut inv.disks {
+        if let Some(details) = known.get(&d.id) {
+            fusabit_helper::inspect::apply_details(d, details);
+        }
+    }
+}
+
+/// Reads the partition details of a physical disk that only root can read
+/// (file system, space in use, resize limits), through the helper with
+/// administrator rights, and returns the scan with them. Read-only.
+#[tauri::command]
+async fn inspect_disk(state: State<'_, AppState>, disk: String) -> Result<Inventory, String> {
+    let inv = blocking(move || {
+        let d = find_disk(&discover()?, &disk)?;
+        let prompt = format!(
+            "Fusabit Disks wants to read how much of each partition on {disk} is in use (read-only)."
+        );
+        let events = run_read_task(&d, Task::Inspect, &prompt)?;
+        let details = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                Event::Details { partitions } => Some(partitions),
+                _ => None,
+            })
+            .ok_or("The helper did not report the details.")?;
+        DETAILS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(disk, details);
+        discover()
+    })
+    .await?;
+    *state.inventory.lock().unwrap() = Some(inv.clone());
+    Ok(inv)
 }
 
 #[derive(Clone, Serialize)]
@@ -350,6 +347,7 @@ fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
     );
     let request = Request {
         version: PROTOCOL_VERSION,
+        task: Task::Apply,
         disks,
         operations: ops.to_vec(),
         images_only: !policy.allow_physical_writes,
@@ -522,6 +520,7 @@ pub fn run() {
             plan_operations,
             check_name,
             check_for_errors,
+            inspect_disk,
             apply_operations,
             app_info,
             open_link,

@@ -174,6 +174,7 @@ fn disk(parts: &[(u64, u64)]) -> Disk {
                 free_space: None,
                 apfs_container: None,
                 resize_limits: None,
+                details_need_admin: false,
             })
             .collect(),
         protection: Protection::default(),
@@ -201,4 +202,35 @@ fn table_item_summarises_structure_checks() {
     let bad = table_item(&["Entries 1 and 2 overlap.".into()], "MBR structure");
     assert_eq!(bad.status, CheckStatus::Problems);
     assert_eq!(bad.message, "Entries 1 and 2 overlap.");
+}
+
+/// What `ntfsfix -n` prints when it may not open a physical disk (run
+/// without administrator rights): a permission problem, never corruption.
+const NTFSFIX_NO_PERMISSION: &str =
+    "Mounting volume... Error opening '/dev/rdisk4s1': Permission denied\n\
+FAILED\n\
+Attempting to correct errors... \n\
+Error opening '/dev/rdisk4s1': Permission denied\n\
+Volume is corrupt. You should run chkdsk.\n";
+
+#[test]
+fn permission_failures_are_never_reported_as_corruption() {
+    assert!(says_no_permission(NTFSFIX_NO_PERMISSION));
+    assert_eq!(
+        volume_status(false, NTFSFIX_NO_PERMISSION),
+        CheckStatus::NotChecked
+    );
+    assert_eq!(
+        message_for(CheckStatus::NotChecked, NTFSFIX_NO_PERMISSION),
+        NOT_CHECKED_PERMISSION
+    );
+    assert_eq!(
+        volume_status(
+            false,
+            "e2fsck: Operation not permitted while trying to open /dev/rdisk4s2"
+        ),
+        CheckStatus::NotChecked
+    );
+    assert!(!says_no_permission(VERIFY_BROKEN));
+    assert!(!says_no_permission(E2FSCK_BROKEN));
 }

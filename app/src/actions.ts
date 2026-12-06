@@ -661,7 +661,13 @@ export function checkForErrors(opts: {
     })
     .catch((e) => {
       dialog.dismissable = true;
-      dialog.setBody(h("p", { class: "result bad" }, "The check could not run."), h("p", {}, String(e)));
+      const text = String(e);
+      if (text.startsWith("Cancelled")) {
+        // The administrator prompt (physical disks) was cancelled.
+        dialog.setBody(h("p", { class: "result" }, "Cancelled. Nothing was checked."));
+      } else {
+        dialog.setBody(h("p", { class: "result bad" }, "The check could not run."), h("p", {}, text));
+      }
       dialog.setButtons([{ label: "Close", kind: "primary", autofocus: true }]);
     });
 }

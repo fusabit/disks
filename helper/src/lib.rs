@@ -15,6 +15,7 @@
 
 pub mod execute;
 pub mod files;
+pub mod inspect;
 pub mod log;
 pub mod protocol;
 pub mod validate;

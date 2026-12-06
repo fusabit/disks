@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::Task;
 use fusabit_core::{
     ApfsContainer, ApfsVolume, Disk, FsKind, Location, Partition, PartitionScheme, Protection,
 };
@@ -25,6 +26,7 @@ fn part(id: &str, offset: u64, size: u64) -> Partition {
         free_space: None,
         apfs_container: None,
         resize_limits: None,
+        details_need_admin: false,
     }
 }
 
@@ -78,6 +80,7 @@ fn delete(disk: &str) -> Operation {
 fn request(disks: &[&str], operations: Vec<Operation>) -> Request {
     Request {
         version: PROTOCOL_VERSION,
+        task: Task::Apply,
         disks: disks.iter().map(|d| d.to_string()).collect(),
         operations,
         images_only: false,
@@ -302,4 +305,107 @@ fn request_json_rejects_unknown_fields() {
     serde_json::from_str::<Request>(ok).unwrap();
     let with_command = r#"{"version":1,"disks":["disk4"],"operations":[],"commands":["rm -rf /"]}"#;
     assert!(serde_json::from_str::<Request>(with_command).is_err());
+}
+
+fn read_request(disks: &[&str], task: Task) -> Request {
+    Request {
+        task,
+        ..request(disks, vec![])
+    }
+}
+
+#[test]
+fn read_only_requests_name_one_disk_and_no_operations() {
+    let i = inv(vec![usb("disk4"), usb("disk5")]);
+    let check = |p: Option<&str>| Task::Check {
+        partition: p.map(Into::into),
+    };
+    assert_eq!(
+        validate_read(&read_request(&["disk4"], Task::Inspect), &i, true)
+            .unwrap()
+            .id,
+        "disk4"
+    );
+    assert!(validate_read(&read_request(&["disk4"], check(Some("disk4s1"))), &i, true).is_ok());
+    assert!(validate_read(&read_request(&["disk4"], check(None)), &i, true).is_ok());
+
+    let e = |r: Result<&Disk, String>| r.expect_err("expected a refusal");
+    assert!(e(validate_read(
+        &read_request(&["disk4", "disk5"], Task::Inspect),
+        &i,
+        true
+    ))
+    .contains("exactly one"));
+    assert!(e(validate_read(&read_request(&[], Task::Inspect), &i, true)).contains("exactly one"));
+    assert!(e(validate_read(
+        &read_request(&["disk4"], check(Some("disk5s1"))),
+        &i,
+        true
+    ))
+    .contains("not a partition"));
+    assert!(e(validate_read(
+        &read_request(&["disk9"], Task::Inspect),
+        &i,
+        true
+    ))
+    .contains("no longer connected"));
+    assert!(e(validate_read(
+        &read_request(&["/dev/disk4"], Task::Inspect),
+        &i,
+        true
+    ))
+    .contains("whole-disk"));
+    let with_ops = Request {
+        task: Task::Inspect,
+        ..request(&["disk4"], vec![delete("disk4")])
+    };
+    assert!(e(validate_read(&with_ops, &i, true)).contains("no operations"));
+    // An Apply request is never taken as read-only, and the other way round.
+    assert!(e(validate_read(
+        &request(&["disk4"], vec![delete("disk4")]),
+        &i,
+        true
+    ))
+    .contains("not read-only"));
+    assert!(refused(validate(
+        &read_request(&["disk4"], Task::Inspect),
+        &i,
+        RELEASE
+    ))
+    .contains("does not apply"));
+}
+
+#[test]
+fn read_only_requests_never_read_protected_disks_as_root() {
+    let mut d = usb("disk0");
+    d.location = Location::Internal;
+    d.protection = Protection::default();
+    let i = inv(vec![d]);
+    let check = Task::Check { partition: None };
+    assert!(validate_read(&read_request(&["disk0"], Task::Inspect), &i, false).is_err());
+    assert!(validate_read(&read_request(&["disk0"], check.clone()), &i, true).is_err());
+    // As the user, a protected disk may be checked (macOS decides what it
+    // lets the user read).
+    assert!(validate_read(&read_request(&["disk0"], check), &i, false).is_ok());
+}
+
+#[test]
+fn request_json_without_a_task_is_an_apply() {
+    let r: Request =
+        serde_json::from_str(r#"{"version":1,"disks":["disk4"],"operations":[]}"#).unwrap();
+    assert_eq!(r.task, Task::Apply);
+    let r: Request = serde_json::from_str(
+        r#"{"version":1,"task":{"kind":"check","partition":"disk4s1"},"disks":["disk4"],"operations":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        r.task,
+        Task::Check {
+            partition: Some("disk4s1".into())
+        }
+    );
+    assert!(serde_json::from_str::<Request>(
+        r#"{"version":1,"task":{"kind":"format"},"disks":["disk4"],"operations":[]}"#
+    )
+    .is_err());
 }

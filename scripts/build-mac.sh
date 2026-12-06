@@ -63,6 +63,9 @@ for f in Contents/MacOS/fusabit-disks Contents/Helpers/fusabit-helper "Contents/
   [[ -z "$minos" || "${minos%%.*}" -le 13 ]] || die "$f needs macOS $minos; the minimum is 13"
 done
 echo "ok: files present, arm64, system libraries only, macOS 13 or older"
+[[ "$(plutil -extract LSApplicationCategoryType raw "$APP/Contents/Info.plist")" == public.app-category.utilities ]] \
+  || die "Info.plist has no LSApplicationCategoryType public.app-category.utilities"
+echo "ok: Info.plist lists the app under Utilities"
 
 # The installed app must work alone: copy it where nothing of the repository
 # is near, start it with an empty environment, and ask it where its helper
@@ -80,7 +83,14 @@ hdiutil attach -quiet -readonly -nobrowse -noverify -mountpoint "$MNT" "$DMG" >/
 [[ -d "$MNT/Fusabit Disks.app" ]] || die "the .dmg does not hold Fusabit Disks.app"
 [[ -L "$MNT/Applications" ]] || die "the .dmg has no Applications shortcut"
 [[ -f "$MNT/.VolumeIcon.icns" ]] || die "the .dmg has no volume icon"
-echo "ok: .dmg holds the app, an Applications shortcut and the volume icon"
+cmp -s "$MNT/.VolumeIcon.icns" "$ROOT/app/src-tauri/icons/icon.icns" \
+  || die "the volume icon is not the Fusabit icon (app/src-tauri/icons/icon.icns)"
+# Finder shows .VolumeIcon.icns only with the "custom icon" flag (0x0400 in
+# the Finder flags, byte 8 of com.apple.FinderInfo) on the volume.
+flags="$(xattr -px com.apple.FinderInfo "$MNT" 2>/dev/null | tr -d ' \n' | cut -c17-18)"
+[[ -n "$flags" && $((0x$flags & 0x04)) -ne 0 ]] || die "the volume's custom-icon flag is not set"
+[[ -f "$MNT/.background/dmg-background.tiff" ]] || die "the .dmg window has no background image"
+echo "ok: .dmg holds the app, an Applications shortcut, the Fusabit volume icon and the background"
 
 echo
 echo "Done:"

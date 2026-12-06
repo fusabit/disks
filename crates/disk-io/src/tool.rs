@@ -113,7 +113,16 @@ fn bundled_writes(tool: FsTool, args: &[String]) -> Option<bool> {
         FsTool::E2fsck if has("-y") && !has("-n") => true,
         FsTool::E2fsck => return None,
         FsTool::Resize2fs => !has("-P"),
-        FsTool::Ntfsresize => !(has("-i") || has("--info") || has("-n") || has("--no-action")),
+        // -c/--check only checks the volume (exit 1 on errors) and exits;
+        // with a size or -x it would be a resize.
+        FsTool::Ntfsresize => {
+            !(has("-i")
+                || has("--info")
+                || has("-n")
+                || has("--no-action")
+                || ((has("-c") || has("--check"))
+                    && !(has("-s") || has("--size") || has("-x") || has("--expand"))))
+        }
         FsTool::Ntfsfix => !has("-n"),
         // `ntfslabel <device>` prints the label; with a new label it writes.
         FsTool::Ntfslabel => args.len() > 1,
@@ -330,6 +339,7 @@ mod tests {
             free_space: None,
             apfs_container: None,
             resize_limits: None,
+            details_need_admin: false,
         };
         p.apfs_container = Some(ApfsContainer {
             id: "disk6".into(),
@@ -614,6 +624,17 @@ mod tests {
         ok(FsTool::E2fsck, false, &["-f", "-n", "/dev/rdisk5s2"]);
         ok(FsTool::Resize2fs, false, &["-P", "/dev/rdisk5s2"]);
         ok(FsTool::Ntfsresize, false, &["-i", "-P", "/dev/rdisk5s2"]);
+        ok(
+            FsTool::Ntfsresize,
+            false,
+            &["-f", "-c", "-P", "/dev/disk5s2"],
+        );
+        ok(
+            FsTool::Ntfsresize,
+            true,
+            &["-f", "-P", "-s", "100", "/dev/disk5s2"],
+        );
+        ok(FsTool::Ntfsfix, true, &["-d", "/dev/disk5s2"]);
         ok(FsTool::Ntfslabel, false, &["/dev/rdisk5s2"]);
         // Never the whole disk, another disk, or no / two devices.
         let whole = bundled(FsTool::Mke2fs, true, &["-F", "/dev/rdisk5"]);
@@ -639,6 +660,19 @@ mod tests {
         bad(FsTool::Ntfslabel, false, &["/dev/rdisk5s2", "NEW"]);
         bad(FsTool::Ntfsfix, false, &["/dev/rdisk5s2"]);
         bad(FsTool::Ntfsfix, true, &["-n", "/dev/rdisk5s2"]);
+        bad(FsTool::Ntfsfix, false, &["-d", "/dev/rdisk5s2"]);
+        bad(FsTool::Ntfsresize, false, &["-f", "-P", "/dev/rdisk5s2"]);
+        // A check with a size would resize.
+        bad(
+            FsTool::Ntfsresize,
+            false,
+            &["-c", "-s", "100", "/dev/rdisk5s2"],
+        );
+        bad(
+            FsTool::Ntfsresize,
+            true,
+            &["-f", "-c", "-P", "/dev/rdisk5s2"],
+        );
         // Writes on a physical disk are refused in images-only mode.
         let mut usb = with_ext4();
         usb.is_virtual = false;

@@ -96,6 +96,7 @@ mod tests {
             free_space: None,
             apfs_container: None,
             resize_limits: None,
+            details_need_admin: false,
         }
     }
 

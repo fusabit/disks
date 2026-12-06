@@ -9,7 +9,7 @@ use fusabit_core::ops::{self, Operation, Policy};
 use fusabit_core::{assess, Inventory, ProtectionReason};
 
 use crate::is_disk_image;
-use crate::protocol::{Request, MAX_OPERATIONS, PROTOCOL_VERSION};
+use crate::protocol::{Request, Task, MAX_OPERATIONS, PROTOCOL_VERSION};
 
 /// A whole-disk identifier: `disk` and digits, nothing else.
 fn is_whole_disk_id(s: &str) -> bool {
@@ -48,6 +48,9 @@ pub fn validate(req: &Request, inv: &Inventory, policy: Policy) -> Result<Vec<Op
             "The helper speaks protocol version {PROTOCOL_VERSION}, the request is version {}.",
             req.version
         ));
+    }
+    if req.task != Task::Apply {
+        return Err("This request does not apply changes.".into());
     }
     if req.operations.is_empty() {
         return Err("The request has no operations.".into());
@@ -122,6 +125,52 @@ pub fn validate(req: &Request, inv: &Inventory, policy: Policy) -> Result<Vec<Op
         }
     }
     Ok(pinned)
+}
+
+/// Checks a read-only request ([`Task::Inspect`], [`Task::Check`]): one
+/// connected disk, no operations, and a partition of that disk if one is
+/// named. Run as root (`as_root`), the helper reads only unprotected disks;
+/// the app checks protected disks as the user, as macOS allows.
+pub fn validate_read<'a>(
+    req: &Request,
+    inv: &'a Inventory,
+    as_root: bool,
+) -> Result<&'a fusabit_core::Disk, String> {
+    if req.version != PROTOCOL_VERSION {
+        return Err(format!(
+            "The helper speaks protocol version {PROTOCOL_VERSION}, the request is version {}.",
+            req.version
+        ));
+    }
+    if req.task == Task::Apply {
+        return Err("This request is not read-only.".into());
+    }
+    if !req.operations.is_empty() {
+        return Err("A read-only request has no operations.".into());
+    }
+    let [id] = req.disks.as_slice() else {
+        return Err("A read-only request names exactly one disk.".into());
+    };
+    if !is_whole_disk_id(id) {
+        return Err(format!("{id:?} is not a whole-disk identifier."));
+    }
+    let d = inv
+        .disks
+        .iter()
+        .find(|d| d.id == *id)
+        .ok_or_else(|| format!("{id} is no longer connected."))?;
+    let protection = assess(d);
+    if let Some(r) = protection.reasons.first() {
+        if as_root || req.task == Task::Inspect {
+            return Err(format!("{id} is protected: {}.", reason_text(r)));
+        }
+    }
+    if let Task::Check { partition: Some(p) } = &req.task {
+        if !d.partitions.iter().any(|x| x.id == *p) {
+            return Err(format!("{p} is not a partition of {id}."));
+        }
+    }
+    Ok(d)
 }
 
 #[cfg(test)]

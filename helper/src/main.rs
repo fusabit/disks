@@ -22,14 +22,16 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use fusabit_helper::log::{self, Log};
-use fusabit_helper::protocol::Event;
-use fusabit_helper::{discover, execute, files, validate};
+use fusabit_helper::protocol::{Event, Task};
+use fusabit_helper::{discover, execute, files, inspect, validate};
 
 extern "C" {
     fn getuid() -> u32;
     fn geteuid() -> u32;
     fn setuid(uid: u32) -> i32;
 }
+
+static ROOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const USAGE: &str = "usage: fusabit-helper --request <file> --events <file>";
 
@@ -44,6 +46,7 @@ fn main() -> ExitCode {
         unsafe { setuid(0) };
     }
     let root = euid == 0;
+    ROOT.store(root, std::sync::atomic::Ordering::Relaxed);
     let mut log = Log::open(log::path(root, std::env::var("HOME").ok().as_deref()));
     let args: Vec<String> = std::env::args().skip(1).collect();
     log.line(&format!(
@@ -91,6 +94,18 @@ fn run(args: &[String], log: &mut Log) -> u8 {
             Event::Step { step, state } => log.line(&format!("step {}: {state:?}", step + 1)),
             Event::Command { command } => log.line(&format!("run: {command}")),
             Event::Refused { message } => log.line(&format!("refused: {message}")),
+            Event::Details { partitions } => log.line(&format!(
+                "read the details of {} partition(s)",
+                partitions.len()
+            )),
+            Event::Checked { items, .. } => {
+                for i in items {
+                    log.line(&format!(
+                        "checked {}: {:?}: {}",
+                        i.name, i.status, i.message
+                    ))
+                }
+            }
             Event::Finished {
                 completed, error, ..
             } => log.line(&format!(
@@ -117,7 +132,8 @@ fn run(args: &[String], log: &mut Log) -> u8 {
         Err(e) => return refuse(log, e),
     };
     log.line(&format!(
-        "request: disks {:?}, {} operation(s), imagesOnly {}",
+        "request: {:?}, disks {:?}, {} operation(s), imagesOnly {}",
+        req.task,
         req.disks,
         req.operations.len(),
         req.images_only
@@ -127,6 +143,52 @@ fn run(args: &[String], log: &mut Log) -> u8 {
         Ok(i) => i,
         Err(e) => return refuse(log, format!("Could not scan the disks: {e}")),
     };
+
+    // Read-only tasks: one disk, nothing written.
+    if req.task != Task::Apply {
+        let root = ROOT.load(std::sync::atomic::Ordering::Relaxed);
+        let d = match validate::validate_read(&req, &inv, root) {
+            Ok(d) => d,
+            Err(e) => return refuse(log, e),
+        };
+        emit(log, Event::Started { steps: 1 });
+        let error = match &req.task {
+            Task::Inspect => {
+                emit(
+                    log,
+                    Event::Details {
+                        partitions: inspect::details(d),
+                    },
+                );
+                None
+            }
+            Task::Check { partition } => match inspect::check(d, partition.as_deref(), policy) {
+                Ok((items, disk_repairable)) => {
+                    emit(
+                        log,
+                        Event::Checked {
+                            items,
+                            disk_repairable,
+                        },
+                    );
+                    None
+                }
+                Err(e) => Some(e),
+            },
+            Task::Apply => unreachable!(),
+        };
+        let failed = error.is_some();
+        emit(
+            log,
+            Event::Finished {
+                completed: usize::from(!failed),
+                error,
+                needs_admin: false,
+            },
+        );
+        return u8::from(failed);
+    }
+
     let ops = match validate::validate(&req, &inv, policy) {
         Ok(ops) => ops,
         Err(e) => return refuse(log, e),

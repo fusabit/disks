@@ -15,6 +15,11 @@
 //! it, [`Started::Unavailable`] is returned and the caller falls back to
 //! the `osascript` prompt. Arguments are passed as an argv array, never
 //! through a shell.
+//!
+//! The authorization is kept for [`KEEP`] (macOS's own timeout for this
+//! right is 5 minutes), so reading a physical disk's details and then
+//! applying a change to it ask only once. Only this process holds it, and
+//! it only ever starts our own helper.
 
 use std::ffi::{c_char, c_int, c_void, CString, OsString};
 use std::fs::File;
@@ -99,6 +104,55 @@ pub enum Started {
     Unavailable(String),
 }
 
+/// How long a granted authorization is reused.
+const KEEP: std::time::Duration = std::time::Duration::from_secs(270);
+
+/// The last authorization and when it was created.
+struct Kept(AuthorizationRef, std::time::Instant);
+// SAFETY: an AuthorizationRef is an opaque handle Authorization Services
+// lets any thread use; it is only used under the mutex below.
+unsafe impl Send for Kept {}
+
+static KEPT: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
+
+/// A recent authorization, or `None` (an old one is freed).
+fn take_kept() -> Option<AuthorizationRef> {
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    match kept.take() {
+        Some(Kept(a, at)) if at.elapsed() < KEEP => {
+            *kept = Some(Kept(a, at));
+            Some(a)
+        }
+        Some(Kept(a, _)) => {
+            // SAFETY: created by `ask`, no longer used anywhere.
+            unsafe { AuthorizationFree(a, 0) };
+            None
+        }
+        None => None,
+    }
+}
+
+fn keep(auth: AuthorizationRef) {
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.as_ref().is_some_and(|k| k.0 == auth) {
+        return;
+    }
+    if let Some(Kept(old, _)) = kept.take() {
+        // SAFETY: replaced; no longer used anywhere.
+        unsafe { AuthorizationFree(old, 0) };
+    }
+    *kept = Some(Kept(auth, std::time::Instant::now()));
+}
+
+fn forget(auth: AuthorizationRef) {
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.as_ref().is_some_and(|k| k.0 == auth) {
+        *kept = None;
+    }
+    // SAFETY: created by `ask`; removed from KEPT above.
+    unsafe { AuthorizationFree(auth, 0) };
+}
+
 /// What [`ask`] got from the prompt.
 enum Asked {
     Granted(AuthorizationRef),
@@ -130,7 +184,12 @@ fn raw_items(items: &[Item]) -> Vec<AuthorizationItem> {
 /// Asks for the right to run a tool as an administrator. With
 /// `interaction` false nothing is shown: macOS answers
 /// `errAuthorizationInteractionNotAllowed` unless it already holds the right.
-fn ask(tool: &Path, prompt: &str, interaction: bool) -> Result<Asked, OSStatus> {
+fn ask(
+    tool: &Path,
+    prompt: &str,
+    interaction: bool,
+    existing: Option<AuthorizationRef>,
+) -> Result<Asked, OSStatus> {
     let tool_path = tool.to_string_lossy().into_owned().into_bytes();
     let right = [Item {
         name: CString::new("system.privilege.admin").unwrap(),
@@ -150,13 +209,16 @@ fn ask(tool: &Path, prompt: &str, interaction: bool) -> Result<Asked, OSStatus> 
         count: env_items.len() as u32,
         items: env_items.as_mut_ptr(),
     };
-    let mut auth: AuthorizationRef = std::ptr::null_mut();
+    let mut auth: AuthorizationRef = existing.unwrap_or(std::ptr::null_mut());
     // SAFETY: the item sets point into vectors that live until the end of
-    // this function; `auth` receives a reference we free below.
+    // this function; `auth` is a reference we created (now or before) and
+    // free when it is refused.
     unsafe {
-        let status = AuthorizationCreate(std::ptr::null(), std::ptr::null(), 0, &mut auth);
-        if status != 0 {
-            return Err(status);
+        if existing.is_none() {
+            let status = AuthorizationCreate(std::ptr::null(), std::ptr::null(), 0, &mut auth);
+            if status != 0 {
+                return Err(status);
+            }
         }
         let mut flags = FLAG_EXTEND_RIGHTS | FLAG_PRE_AUTHORIZE;
         if interaction {
@@ -170,15 +232,15 @@ fn ask(tool: &Path, prompt: &str, interaction: bool) -> Result<Asked, OSStatus> 
         match status {
             0 => Ok(Asked::Granted(auth)),
             ERR_AUTHORIZATION_CANCELED => {
-                AuthorizationFree(auth, 0);
+                forget(auth);
                 Ok(Asked::Cancelled)
             }
             ERR_AUTHORIZATION_DENIED | ERR_INTERACTION_NOT_ALLOWED => {
-                AuthorizationFree(auth, 0);
+                forget(auth);
                 Ok(Asked::Denied(status))
             }
             other => {
-                AuthorizationFree(auth, 0);
+                forget(auth);
                 Err(other)
             }
         }
@@ -196,7 +258,9 @@ pub fn run_as_admin(tool: &Path, args: &[OsString], prompt: &str) -> Started {
     // SAFETY: the symbol has this signature (Authorization.h).
     let aewp: ExecuteWithPrivileges = unsafe { std::mem::transmute(aewp) };
 
-    let auth = match ask(tool, prompt, true) {
+    // A recent authorization is used again: macOS shows no prompt while it
+    // is still valid.
+    let auth = match ask(tool, prompt, true, take_kept()) {
         Ok(Asked::Granted(a)) => a,
         Ok(Asked::Cancelled) => return Started::Cancelled,
         Ok(Asked::Denied(s)) => {
@@ -207,9 +271,8 @@ pub fn run_as_admin(tool: &Path, args: &[OsString], prompt: &str) -> Started {
         }
     };
 
+    keep(auth);
     let Ok(tool_c) = CString::new(tool.to_string_lossy().into_owned()) else {
-        // SAFETY: `auth` was created above.
-        unsafe { AuthorizationFree(auth, 0) };
         return Started::Unavailable("the tool path has a NUL byte".into());
     };
     let args_c: Vec<CString> = args
@@ -217,8 +280,6 @@ pub fn run_as_admin(tool: &Path, args: &[OsString], prompt: &str) -> Started {
         .filter_map(|a| CString::new(a.to_string_lossy().into_owned()).ok())
         .collect();
     if args_c.len() != args.len() {
-        // SAFETY: `auth` was created above.
-        unsafe { AuthorizationFree(auth, 0) };
         return Started::Unavailable("an argument has a NUL byte".into());
     }
     let mut argv: Vec<*mut c_char> = args_c.iter().map(|a| a.as_ptr() as *mut c_char).collect();
@@ -228,9 +289,8 @@ pub fn run_as_admin(tool: &Path, args: &[OsString], prompt: &str) -> Started {
     // SAFETY: `argv` is NULL-terminated and outlives the call; the tool's
     // stdin/stdout come back as a FILE* in `pipe`.
     let status = unsafe { aewp(auth, tool_c.as_ptr(), 0, argv.as_ptr(), &mut pipe) };
-    // SAFETY: created above; the tool no longer needs the reference.
-    unsafe { AuthorizationFree(auth, 0) };
     if status != 0 {
+        forget(auth);
         return Started::Unavailable(format!(
             "AuthorizationExecuteWithPrivileges failed (status {status})"
         ));
@@ -275,12 +335,10 @@ mod tests {
     /// framework reads them. Never shows a prompt.
     #[test]
     fn rights_request_is_understood_by_authorization_services() {
-        match ask(Path::new("/usr/bin/true"), "test", false) {
+        match ask(Path::new("/usr/bin/true"), "test", false, None) {
             Ok(Asked::Denied(s)) => assert_eq!(s, ERR_INTERACTION_NOT_ALLOWED),
-            Ok(Asked::Granted(a)) => unsafe {
-                // Only if this session already holds the right.
-                AuthorizationFree(a, 0);
-            },
+            // Only if this session already holds the right.
+            Ok(Asked::Granted(a)) => forget(a),
             Ok(Asked::Cancelled) => panic!("nothing was shown, so nothing can be cancelled"),
             Err(s) => panic!("Authorization Services rejected the request: {s}"),
         }

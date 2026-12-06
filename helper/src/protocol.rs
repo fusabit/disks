@@ -4,7 +4,9 @@
 //! JSON lines the helper appends to a file it creates itself. A future
 //! SMAppService daemon carries exactly the same messages over XPC.
 
+use fusabit_core::check::CheckItem;
 use fusabit_core::ops::Operation;
+use fusabit_core::ResizeLimits;
 use serde::{Deserialize, Serialize};
 
 /// Bumped when the request or the events change incompatibly.
@@ -27,11 +29,35 @@ pub fn arguments(request: &std::path::Path, events: &std::path::Path) -> Vec<std
     ]
 }
 
-/// One Apply: the queue, in order, and the whole disks it touches.
+/// What the helper is asked to do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Task {
+    /// Run the queued operations (the default).
+    #[default]
+    Apply,
+    /// Read-only: the file system, space in use and resize limits of the
+    /// partitions of the one disk in `disks` (macOS lets only root read a
+    /// physical disk). Answered with [`Event::Details`].
+    Inspect,
+    /// Read-only: check the one disk in `disks`, or one of its partitions,
+    /// for errors. Answered with [`Event::Checked`].
+    Check { partition: Option<String> },
+}
+
+/// One request: Apply (the queue, in order, and the whole disks it
+/// touches), or a read-only [`Task`] on one disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
     pub version: u32,
+    #[serde(default)]
+    pub task: Task,
     /// Whole-disk identifiers (`disk4`). Must be exactly the disks the
     /// operations name; the helper refuses any other device.
     pub disks: Vec<String>,
@@ -40,6 +66,21 @@ pub struct Request {
     /// stricter (it also honours its own environment).
     #[serde(default)]
     pub images_only: bool,
+}
+
+/// What the helper read about one partition ([`Task::Inspect`]). The app
+/// uses it only while the partition still starts at `offset` with `size`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PartitionDetails {
+    pub partition: String,
+    pub offset: Option<u64>,
+    pub size: u64,
+    /// [`fusabit_core::FsKind::key`].
+    pub fs: String,
+    pub volume_name: Option<String>,
+    pub free_space: Option<u64>,
+    pub resize_limits: Option<ResizeLimits>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +110,16 @@ pub enum Event {
     /// A command is about to run (as shown to the user).
     Command {
         command: String,
+    },
+    /// [`Task::Inspect`]: what was read.
+    Details {
+        partitions: Vec<PartitionDetails>,
+    },
+    /// [`Task::Check`]: one line per thing checked.
+    Checked {
+        items: Vec<CheckItem>,
+        /// A repair of the whole disk's partition map can be queued.
+        disk_repairable: bool,
     },
     /// The request was refused; nothing ran.
     Refused {

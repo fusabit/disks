@@ -18,6 +18,7 @@ fn disk() -> Disk {
         free_space: None,
         apfs_container: None,
         resize_limits: None,
+        details_need_admin: false,
     };
     let mut apfs = p("disk5s1", 20_480, 600_000_000, "APFS container");
     apfs.apfs_container = Some(ApfsContainer {
@@ -242,6 +243,12 @@ fn create_ext4_and_ntfs_writes_the_entry_then_makes_the_file_system() {
             start / 512
         )
     );
+    assert_eq!(
+        ntfs[3].display(),
+        format!("ntfsfix -d /dev/<partition at byte {start}>"),
+        "a new NTFS volume is checked and left clean"
+    );
+    assert_eq!(ntfs[4].display(), "diskutil mountDisk disk5");
 }
 
 #[test]
@@ -339,21 +346,51 @@ fn shrinking_ext4_shrinks_the_file_system_first() {
 }
 
 #[test]
-fn ntfs_resize_answers_the_prompt_in_both_directions() {
-    let grow = resize_cmds(FsKind::Ntfs, 600 * MIB);
+fn ntfs_resize_checks_forces_and_cleans_in_both_directions() {
+    let at = "/dev/<partition at byte 600020480>";
     assert_eq!(
-        grow[2],
-        "printf 'y\\n' | ntfsresize -P /dev/<partition at byte 600020480>"
+        resize_cmds(FsKind::Ntfs, 600 * MIB),
+        vec![
+            "diskutil unmountDisk disk5".to_string(),
+            format!(
+                "fusabit-write-table edit disk5 GPT 600020480 {} -",
+                600 * MIB
+            ),
+            format!("ntfsresize -f -c -P {at}"),
+            format!("printf 'y\\n' | ntfsresize -f -P {at}"),
+            format!("ntfsfix -d {at}"),
+            "diskutil mountDisk disk5".to_string(),
+        ]
     );
-    let shrink = resize_cmds(FsKind::Ntfs, 300 * MIB);
     assert_eq!(
-        shrink[1],
-        format!(
-            "printf 'y\\n' | ntfsresize -P -s {} /dev/disk5s2",
-            300 * MIB
-        )
+        resize_cmds(FsKind::Ntfs, 300 * MIB),
+        vec![
+            "diskutil unmountDisk disk5".to_string(),
+            "ntfsresize -f -c -P /dev/disk5s2".to_string(),
+            format!(
+                "printf 'y\\n' | ntfsresize -f -P -s {} /dev/disk5s2",
+                300 * MIB
+            ),
+            format!(
+                "fusabit-write-table edit disk5 GPT 600020480 {} -",
+                300 * MIB
+            ),
+            format!("ntfsfix -d {at}"),
+            "diskutil mountDisk disk5".to_string(),
+        ]
     );
-    assert!(shrink[2].starts_with("fusabit-write-table edit"));
+    // The check is read-only; a failure (real errors) stops the step
+    // before anything is written.
+    let d = disk_with(FsKind::Ntfs);
+    let op = Operation::ResizePartition {
+        disk: "disk5".into(),
+        partition: "disk5s2".into(),
+        offset: None,
+        size: 300 * MIB,
+    };
+    let cmds = for_operation(&op, &d, &current_layout(&d)).unwrap();
+    assert!(!cmds[1].writes && !cmds[1].optional);
+    assert!(cmds[2].writes);
 }
 
 #[test]
@@ -406,7 +443,7 @@ fn checks_and_limits_of_ext4_and_ntfs_are_read_only() {
     );
     assert_eq!(
         fs_limits(&ntfs, "disk5s2").unwrap().display(),
-        "ntfsresize -i -P /dev/disk5s2"
+        "ntfsresize -f -i -P /dev/disk5s2"
     );
     assert_eq!(
         ntfs_label(&ntfs, "disk5s2").display(),

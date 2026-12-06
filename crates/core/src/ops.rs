@@ -404,7 +404,15 @@ pub struct ResizeInfo {
     pub min: u64,
     pub max: u64,
     pub reason: Option<String>,
+    /// The limits can't be read without administrator rights (a physical
+    /// disk): the app reads them through the helper when the user asks to
+    /// resize, then plans again.
+    pub needs_admin: bool,
 }
+
+/// Why a partition's resize limits are not known yet on a physical disk.
+pub const RESIZE_NEEDS_ADMIN: &str =
+    "Fusabit Disks needs administrator rights to read how much of this partition is in use. Choose Resize to read it.";
 
 /// One validated step, ready to show in the queue and confirmation dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -622,6 +630,9 @@ fn resize_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(u64, u64, u64)
             "This partition is queued for formatting. Apply that first, then resize it.".into(),
         );
     }
+    if p.details_need_admin && p.resize_limits.is_none() {
+        return Err(RESIZE_NEEDS_ADMIN.into());
+    }
     if let Some(reason) = resize_unsupported(p.fs) {
         return Err(reason);
     }
@@ -640,7 +651,7 @@ fn resize_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(u64, u64, u64)
         FsKind::Apfs | FsKind::HfsPlus => {
             "macOS did not report how far this partition can be resized. Rescan and try again."
         }
-        FsKind::Ntfs => "The space in use on this NTFS partition could not be read, or Windows has marked it for a check (after a resize, for example). Run chkdsk /f on it in Windows, then rescan.",
+        FsKind::Ntfs => "The space in use on this NTFS partition could not be read. Check it for errors, then rescan.",
         _ => "The space in use on this partition could not be read, so it can't be resized safely. Rescan and try again.",
     })?;
     let current = sim.regions[idx].size;
@@ -661,6 +672,7 @@ fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
             min,
             max,
             reason: None,
+            needs_admin: false,
         },
         Err(reason) => {
             let current = sim.existing(id).map_or(0, |i| sim.regions[i].size);
@@ -669,6 +681,7 @@ fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
                 current,
                 min: current,
                 max: current,
+                needs_admin: reason == RESIZE_NEEDS_ADMIN,
                 reason: Some(reason),
             }
         }

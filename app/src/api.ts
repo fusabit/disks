@@ -13,6 +13,7 @@ export const api = {
   list: () => invoke<Inventory>("list_disks"),
   plan: (ops: Operation[]) => invoke<Plan>("plan_operations", { ops }),
   checkName: (fs: NewFs, name: string) => invoke<NameCheck>("check_name", { fs, name }),
+  inspect: (disk: string) => invoke<Inventory>("inspect_disk", { disk }),
   check: (disk: string, partition: string | null) => invoke<CheckResult>("check_for_errors", { disk, partition }),
   apply: (ops: Operation[]) => invoke<ApplyReport>("apply_operations", { ops }),
   info: () => invoke<AppInfo>("app_info"),

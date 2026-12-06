@@ -3,7 +3,7 @@
 //! Platform crates build these values from OS tools; the UI only displays
 //! them. All sizes are in bytes.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::fs_kind::FsKind;
 use crate::safety::Protection;
@@ -106,10 +106,14 @@ pub struct Partition {
     pub apfs_container: Option<ApfsContainer>,
     /// Resize limits reported by the OS, for file systems it can resize.
     pub resize_limits: Option<ResizeLimits>,
+    /// The partition could not be read without administrator rights (a
+    /// physical disk), so its file system, space in use and resize limits
+    /// are not known yet. The app asks the helper, as root, on demand.
+    pub details_need_admin: bool,
 }
 
 /// What the OS says about resizing a partition, in bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResizeLimits {
     /// Smallest size the file system can shrink to (its used space).
@@ -199,6 +203,7 @@ mod tests {
             free_space: None,
             apfs_container: None,
             resize_limits: None,
+            details_need_admin: false,
         }
     }
 

@@ -4,7 +4,10 @@
 //!
 //! Only partitions of unprotected disks are probed; nothing is written.
 //! Partitions that can't be read (a physical disk without administrator
-//! rights) keep what macOS reported.
+//! rights) keep what macOS reported and are marked
+//! `details_need_admin`: the app then asks the helper, which runs this
+//! same probe as root. A mounted NTFS volume needs no reading: macOS
+//! reports its free space.
 
 use fusabit_core::commands;
 use fusabit_core::ops::Policy;
@@ -41,8 +44,20 @@ pub fn enrich(inv: &mut Inventory) {
             if !worth_probing(&d.partitions[i]) {
                 continue;
             }
-            let Ok(start) = read_partition_start(d, &d.partitions[i].id) else {
-                continue;
+            let start = match read_partition_start(d, &d.partitions[i].id) {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    let p = &mut d.partitions[i];
+                    match (p.fs, p.free_space) {
+                        (FsKind::Ntfs, Some(free)) => {
+                            let min = p.size.saturating_sub(free);
+                            p.resize_limits = Some(probe::limits(min, p.size));
+                        }
+                        _ => p.details_need_admin = true,
+                    }
+                    continue;
+                }
+                Err(_) => continue,
             };
             if let Some(info) = parse_ext(&start) {
                 d.partitions[i].fs = info.kind;

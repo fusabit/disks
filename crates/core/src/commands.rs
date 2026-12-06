@@ -296,9 +296,26 @@ fn entry_kind(fs: NewFs) -> EntryKind {
     }
 }
 
+/// `ntfsfix -d` on the NTFS volume of `target` (identifier or
+/// placeholder), as the last part of every operation that writes NTFS
+/// (create, format, resize): it checks the volume, fixes what it safely
+/// can and clears the "dirty" flag, so Windows never asks for chkdsk
+/// because of our own change and a later resize is not blocked.
+fn ntfs_clean(id: &str, target: &str) -> ToolCommand {
+    ToolCommand::bundled(id, FsTool::Ntfsfix, true, &["-d", &block_device(target)])
+}
+
 /// Makes an ext4 or NTFS file system on partition `target` (an
 /// identifier, or a placeholder for one) that starts at byte `start`.
-fn make_fs(id: &str, fs: NewFs, name: &str, target: &str, start: u64, block: u64) -> ToolCommand {
+/// NTFS ends with [`ntfs_clean`].
+fn make_fs(
+    id: &str,
+    fs: NewFs,
+    name: &str,
+    target: &str,
+    start: u64,
+    block: u64,
+) -> Vec<ToolCommand> {
     // An empty name means no label at all: neither tool is given -L.
     let label: Vec<&str> = if name.is_empty() {
         vec![]
@@ -317,14 +334,17 @@ fn make_fs(id: &str, fs: NewFs, name: &str, target: &str, start: u64, block: u64
             ];
             args.extend(&label);
             args.push(&dev);
-            ToolCommand::bundled(id, FsTool::Mkntfs, true, &args)
+            vec![
+                ToolCommand::bundled(id, FsTool::Mkntfs, true, &args),
+                ntfs_clean(id, target),
+            ]
         }
         _ => {
             let dev = block_device(target);
             let mut args = vec!["-F", "-q", "-t", "ext4"];
             args.extend(&label);
             args.push(&dev);
-            ToolCommand::bundled(id, FsTool::Mke2fs, true, &args)
+            vec![ToolCommand::bundled(id, FsTool::Mke2fs, true, &args)]
         }
     }
 }
@@ -519,13 +539,13 @@ pub fn for_operation(
                     let make = if fs.bundled() {
                         make_fs(id, *fs, &name, &target, start, block)
                     } else {
-                        ToolCommand::new(
+                        vec![ToolCommand::new(
                             id,
                             true,
                             &["eraseVolume", personality(*fs), &name, &target],
-                        )
+                        )]
                     };
-                    return Ok(vec![
+                    let mut cmds = vec![
                         ToolCommand::new(id, true, &["unmountDisk", id]),
                         ToolCommand::table(
                             id,
@@ -539,9 +559,10 @@ pub fn for_operation(
                                 &name,
                             ],
                         ),
-                        make,
-                        ToolCommand::new(id, true, &["mountDisk", id]).optional(),
-                    ]);
+                    ];
+                    cmds.extend(make);
+                    cmds.push(ToolCommand::new(id, true, &["mountDisk", id]).optional());
+                    return Ok(cmds);
                 }
             };
             Ok(vec![ToolCommand::new(
@@ -588,16 +609,16 @@ pub fn for_operation(
                 cmds.extend([
                     ToolCommand::new(id, true, &["unmountDisk", id]),
                     table_edit(d, disk_scheme(d)?, start, None, Some(entry_kind(*fs))),
-                    make_fs(
-                        id,
-                        *fs,
-                        &name,
-                        &offset_placeholder(start),
-                        start,
-                        block_of(d),
-                    ),
-                    ToolCommand::new(id, true, &["mountDisk", id]).optional(),
                 ]);
+                cmds.extend(make_fs(
+                    id,
+                    *fs,
+                    &name,
+                    &offset_placeholder(start),
+                    start,
+                    block_of(d),
+                ));
+                cmds.push(ToolCommand::new(id, true, &["mountDisk", id]).optional());
                 return Ok(cmds);
             }
             match container_of(d, partition) {
@@ -649,9 +670,16 @@ pub fn for_operation(
                 ok_exit: &[0, 1],
                 ..ToolCommand::bundled(id, FsTool::E2fsck, true, &["-f", "-y", dev])
             };
+            // NTFS, like GParted: check first (read-only; exit 1 on real
+            // errors, which stops the step before anything is written), then
+            // resize. Both with -f, so the "scheduled for check" flag an
+            // earlier resize (ours, or Windows') left never blocks it.
+            let ntfs_check = |dev: &str| {
+                ToolCommand::bundled(id, FsTool::Ntfsresize, false, &["-f", "-c", "-P", dev])
+            };
             let ntfs_resize = |dev: &str, to: Option<u64>| {
                 let to = to.map(|b| b.to_string());
-                let mut args = vec!["-P"];
+                let mut args = vec!["-f", "-P"];
                 if let Some(b) = &to {
                     args.extend(["-s", b.as_str()]);
                 }
@@ -670,7 +698,9 @@ pub fn for_operation(
                     cmds.push(fsck(&dev));
                     cmds.push(ToolCommand::bundled(id, FsTool::Resize2fs, true, &[&dev]));
                 } else {
+                    cmds.push(ntfs_check(&dev));
                     cmds.push(ntfs_resize(&dev, None));
+                    cmds.push(ntfs_clean(id, &offset_placeholder(start)));
                 }
                 cmds.push(mount);
                 Ok(cmds)
@@ -687,10 +717,16 @@ pub fn for_operation(
                         true,
                         &[&dev, &kib],
                     ));
+                    cmds.push(table);
                 } else {
+                    cmds.push(ntfs_check(&dev));
                     cmds.push(ntfs_resize(&dev, Some(size)));
+                    cmds.push(table);
+                    // After the table change: ntfsfix also checks the
+                    // backup boot sector at the end of the partition.
+                    cmds.push(ntfs_clean(id, &offset_placeholder(start)));
                 }
-                cmds.extend([table, mount]);
+                cmds.push(mount);
                 Ok(cmds)
             }
         }
@@ -777,7 +813,9 @@ pub fn fs_limits(d: &Disk, partition: &str) -> Option<ToolCommand> {
             &d.id,
             FsTool::Ntfsresize,
             false,
-            &["-i", "-P", &block_device(partition)],
+            // -f: a volume marked for a check (after a resize) still
+            // reports its limits.
+            &["-f", "-i", "-P", &block_device(partition)],
         ))
     } else {
         None

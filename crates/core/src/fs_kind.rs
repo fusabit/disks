@@ -98,6 +98,11 @@ impl FsKind {
         }
     }
 
+    /// The kind with this [`FsKind::key`].
+    pub fn from_key(key: &str) -> Option<FsKind> {
+        FsKind::ALL.iter().copied().find(|k| k.key() == key)
+    }
+
     /// Decide the kind from the raw partition type and the file-system name
     /// reported by the OS. Either may be missing.
     ///
@@ -314,6 +319,10 @@ mod tests {
     fn keys_are_unique() {
         let keys: std::collections::HashSet<_> = FsKind::ALL.iter().map(|k| k.key()).collect();
         assert_eq!(keys.len(), FsKind::ALL.len());
+        for kind in FsKind::ALL {
+            assert_eq!(FsKind::from_key(kind.key()), Some(kind));
+        }
+        assert_eq!(FsKind::from_key("nope"), None);
     }
 
     #[test]

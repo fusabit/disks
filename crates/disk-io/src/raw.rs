@@ -12,7 +12,10 @@ use std::os::unix::fs::FileExt;
 
 use fusabit_core::commands::ToolCommand;
 use fusabit_core::probe::PROBE_LEN;
-use fusabit_core::table::{gpt_add, gpt_edit, gpt_locate, mbr_add, mbr_edit, EntryKind};
+use fusabit_core::table::{
+    ebr_chain, gpt_add, gpt_edit, gpt_locate, mbr_add, mbr_edit, mbr_edit_logical, mbr_extended,
+    mbr_primary_at, EntryKind,
+};
 use fusabit_core::{Disk, PartitionScheme};
 
 use crate::tool::{ToolError, ToolOutput};
@@ -164,6 +167,39 @@ pub fn write_table(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolErr
     };
 
     let done = match (parsed.scheme, &parsed.op) {
+        ("MBR", TableOp::Edit { start, size, kind })
+            if !mbr_primary_at(&read(0, b)?[..512], start / b)
+                && mbr_extended(&read(0, b)?[..512]).is_some() =>
+        {
+            // A logical partition: its record in the chain of extended
+            // boot records (and the extended entry when it grows past it).
+            let sector0 = read(0, b)?;
+            let (_, ext_start, ext_sectors) = mbr_extended(&sector0[..512]).unwrap();
+            let mut read512 = |lba: u64| {
+                read(lba, b)
+                    .map(|mut v| {
+                        v.truncate(512);
+                        v
+                    })
+                    .map_err(|e| e.to_string())
+            };
+            let chain = ebr_chain(ext_start, ext_sectors, &mut read512).map_err(failed)?;
+            let writes = mbr_edit_logical(
+                &sector0[..512],
+                &chain,
+                disk.size / b,
+                start / b,
+                size.map(|s| s / b),
+                *kind,
+            )
+            .map_err(failed)?;
+            for (lba, data) in writes {
+                let mut block = read(lba, b)?;
+                block[..512].copy_from_slice(&data);
+                write(lba, &block)?;
+            }
+            describe(&parsed, disk)
+        }
         ("MBR", op) => {
             let mut sector0 = read(0, b)?;
             let new = match *op {

@@ -210,6 +210,154 @@ pub fn mbr_edit(
     Ok(out)
 }
 
+// ------------------------------------------------- MBR logical partitions
+
+/// The extended partition in sector 0, if there is one: (slot, first
+/// block, blocks).
+pub fn mbr_extended(sector0: &[u8]) -> Option<(usize, u64, u64)> {
+    if sector0.len() < 512 {
+        return None;
+    }
+    (0..4).find_map(|i| {
+        let e = &sector0[MBR_TABLE + i * 16..MBR_TABLE + (i + 1) * 16];
+        matches!(e[4], 0x05 | 0x0F | 0x85).then(|| (i, u32_at(e, 8) as u64, u32_at(e, 12) as u64))
+    })
+}
+
+/// Whether a primary entry of sector 0 starts at block `start`.
+pub fn mbr_primary_at(sector0: &[u8], start: u64) -> bool {
+    sector0.len() >= 512
+        && (0..4).any(|i| {
+            let e = &sector0[MBR_TABLE + i * 16..MBR_TABLE + (i + 1) * 16];
+            e[4] != 0 && !matches!(e[4], 0x05 | 0x0F | 0x85) && u32_at(e, 8) as u64 == start
+        })
+}
+
+/// One extended boot record of the chain: where it is and its first 512
+/// bytes. Entry 0 is the logical partition (start relative to this EBR),
+/// entry 1 links to the next EBR (start relative to the extended
+/// partition; size from that EBR to the end of its logical partition).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ebr {
+    pub lba: u64,
+    pub sector: Vec<u8>,
+}
+
+/// Most logical partitions we follow (a loop in a broken chain ends here).
+const MAX_LOGICAL: usize = 128;
+
+/// Reads the chain of EBRs of the extended partition at `ext_start`
+/// (`read` returns the 512 bytes at a block). Refuses broken chains.
+pub fn ebr_chain(
+    ext_start: u64,
+    ext_sectors: u64,
+    read: &mut dyn FnMut(u64) -> Result<Vec<u8>, String>,
+) -> Result<Vec<Ebr>, String> {
+    let ext_end = ext_start + ext_sectors;
+    let mut chain = Vec::new();
+    let mut lba = ext_start;
+    loop {
+        if chain.len() >= MAX_LOGICAL {
+            return Err("the chain of logical partitions is too long or loops".into());
+        }
+        if lba < ext_start || lba >= ext_end {
+            return Err("a logical partition record is outside the extended partition".into());
+        }
+        let sector = read(lba)?;
+        if sector.len() < 512 || sector[510] != 0x55 || sector[511] != 0xAA {
+            return Err(format!("no valid logical partition record at block {lba}"));
+        }
+        let link = &sector[MBR_TABLE + 16..MBR_TABLE + 32];
+        let (link_type, next) = (link[4], u32_at(link, 8) as u64);
+        chain.push(Ebr { lba, sector });
+        if link_type == 0 || next == 0 {
+            return Ok(chain);
+        }
+        lba = ext_start + next;
+    }
+}
+
+/// Changes the logical partition that starts at block `start`: its size
+/// (the start stays) and/or its type. Returns the blocks to write, in a
+/// safe order: when it grows past the end of the extended partition, the
+/// extended entry in sector 0 (block 0) first; then its own EBR; then the
+/// link to it in the EBR before.
+pub fn mbr_edit_logical(
+    sector0: &[u8],
+    chain: &[Ebr],
+    disk_sectors: u64,
+    start: u64,
+    new_sectors: Option<u64>,
+    kind: Option<EntryKind>,
+) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    if sector0.len() < 512 || sector0[510] != 0x55 || sector0[511] != 0xAA {
+        return Err("the disk has no valid MBR".into());
+    }
+    let (ext_slot, ext_start, ext_sectors) =
+        mbr_extended(sector0).ok_or("no partition starts at that position")?;
+    let entry = |e: &Ebr, i: usize| {
+        let x = &e.sector[MBR_TABLE + i * 16..MBR_TABLE + (i + 1) * 16];
+        (x[4], u32_at(x, 8) as u64, u32_at(x, 12) as u64)
+    };
+    let k = chain
+        .iter()
+        .position(|e| {
+            let (ty, rel, n) = entry(e, 0);
+            ty != 0 && n != 0 && e.lba + rel == start
+        })
+        .ok_or("no partition starts at that position")?;
+    let current = entry(&chain[k], 0).2;
+    let sectors = new_sectors.unwrap_or(current);
+    if sectors == 0 {
+        return Err("invalid partition size".into());
+    }
+    let end = start + sectors;
+    if end > disk_sectors || end > u32::MAX as u64 + 1 {
+        return Err("the partition does not fit on the disk (MBR is limited to 2 TiB)".into());
+    }
+    let mut writes = Vec::new();
+    match chain.get(k + 1) {
+        // The next logical partition's record comes right after.
+        Some(next) if end > next.lba => {
+            return Err("the partition would overlap another one".into())
+        }
+        Some(_) => {}
+        // The last one may grow past the extended partition, which then
+        // grows with it, if no primary partition is in the way.
+        None if end > ext_start + ext_sectors => {
+            let overlaps = (0..4).filter(|&i| i != ext_slot).any(|i| {
+                let e = &sector0[MBR_TABLE + i * 16..MBR_TABLE + (i + 1) * 16];
+                let (s, n) = (u32_at(e, 8) as u64, u32_at(e, 12) as u64);
+                e[4] != 0 && n != 0 && ext_start < s + n && s < end
+            });
+            if overlaps {
+                return Err("the partition would overlap another one".into());
+            }
+            let mut s0 = sector0[..512].to_vec();
+            let e = &mut s0[MBR_TABLE + ext_slot * 16..MBR_TABLE + (ext_slot + 1) * 16];
+            e[12..16].copy_from_slice(&((end - ext_start) as u32).to_le_bytes());
+            writes.push((0, s0));
+        }
+        None => {}
+    }
+    let mut own = chain[k].sector[..512].to_vec();
+    {
+        let e = &mut own[MBR_TABLE..MBR_TABLE + 16];
+        if let Some(kind) = kind {
+            e[4] = kind.mbr_type().ok_or("APFS needs a GPT partition table.")?;
+        }
+        e[12..16].copy_from_slice(&(sectors as u32).to_le_bytes());
+    }
+    writes.push((chain[k].lba, own));
+    if k > 0 {
+        let mut prev = chain[k - 1].sector[..512].to_vec();
+        let e = &mut prev[MBR_TABLE + 16..MBR_TABLE + 32];
+        e[12..16].copy_from_slice(&((end - chain[k].lba) as u32).to_le_bytes());
+        writes.push((chain[k - 1].lba, prev));
+    }
+    Ok(writes)
+}
+
 // ------------------------------------------------------------------ GPT
 
 /// Where the GPT lives on a disk, read from the primary header.

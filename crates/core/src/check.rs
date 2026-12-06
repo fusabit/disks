@@ -5,12 +5,12 @@
 //! Pure: the app runs the read-only commands through `disk-io` and passes
 //! the output here. "macOS can't check this" is never shown as a failure.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Disk, FsKind};
 
 /// The outcome of checking one thing (the partition table, a partition).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CheckStatus {
     Ok,
@@ -21,7 +21,7 @@ pub enum CheckStatus {
 }
 
 /// One line of the combined result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckItem {
     /// "Partition table" or the partition's display name.
@@ -62,12 +62,29 @@ fn says_unsupported(output: &str) -> bool {
 pub fn disk_status(success: bool, output: &str) -> CheckStatus {
     if success {
         CheckStatus::Ok
-    } else if says_unsupported(output) {
+    } else if says_unsupported(output) || says_no_permission(output) {
         CheckStatus::NotChecked
     } else {
         CheckStatus::Problems
     }
 }
+
+/// The check could not open the device: no administrator rights (macOS
+/// lets only root read physical disks). Never a sign of damage, even when
+/// the tool goes on to say so (`ntfsfix` then reports "Volume is corrupt").
+pub fn says_no_permission(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    [
+        "permission denied",
+        "operation not permitted",
+        "must be root",
+    ]
+    .iter()
+    .any(|t| lower.contains(t))
+}
+
+pub const NOT_CHECKED_PERMISSION: &str =
+    "Not checked: administrator rights are needed to read this disk.";
 
 /// Reads the result of `diskutil verifyVolume`.
 pub fn volume_status(success: bool, output: &str) -> CheckStatus {
@@ -186,6 +203,7 @@ pub fn table_item(problems: &[String], what_was_checked: &str) -> CheckItem {
 pub fn message_for(status: CheckStatus, output: &str) -> String {
     match status {
         CheckStatus::Ok => NO_PROBLEMS.into(),
+        CheckStatus::NotChecked if says_no_permission(output) => NOT_CHECKED_PERMISSION.into(),
         CheckStatus::NotChecked => NOT_CHECKED_FS.into(),
         CheckStatus::Problems => last_error_line(output)
             .map(|l| format!("Problems found: {l}"))

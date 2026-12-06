@@ -141,6 +141,9 @@ export interface ResizeInfo {
   max: number;
   /** Set when the partition can't be resized. */
   reason: string | null;
+  /** A physical disk only root can read: Resize first reads the partition
+   *  through the helper (administrator prompt), then resizes as usual. */
+  needsAdmin: boolean;
 }
 
 export interface Step {

@@ -1,4 +1,6 @@
-//! Starts `fusabit-helper` for one Apply and reads its progress.
+//! Starts `fusabit-helper` for one Apply (or one read-only task: reading a
+//! physical disk's partitions, checking it for errors) and reads its
+//! progress.
 //!
 //! The app never writes to a disk itself. It writes a
 //! [`Request`] (JSON) to a private temporary folder and starts the helper
@@ -9,8 +11,9 @@
 //! - [`Launch::Direct`]: as the user, for plans that only touch disk
 //!   images (the user owns attached images; no prompt).
 //! - [`Launch::Authorized`]: as root, through the standard macOS
-//!   authorization prompt (password or Touch ID), once per Apply, when the
-//!   plan touches a physical disk. Uses `osascript … with administrator
+//!   authorization prompt (password or Touch ID) when the plan touches a
+//!   physical disk; the authorization is kept for a few minutes
+//!   (`authorize.rs`), so reading a disk and then applying ask once. Uses `osascript … with administrator
 //!   privileges`; the paths are passed as arguments and quoted by
 //!   AppleScript, never put into a script or shell string by us.
 //!

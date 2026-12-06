@@ -36,6 +36,8 @@ const applyBtn = document.getElementById("apply") as HTMLButtonElement;
 // ---------------------------------------------------------------- state
 
 let inventory: Inventory | null = null;
+/** Reading a physical disk's partitions through the helper. */
+let reading = false;
 let scannedAt: Date | null = null;
 /** Pending changes, in order. Nothing is written until Apply. */
 let queue: Operation[] = [];
@@ -343,6 +345,12 @@ function resizeInfoOf(d: Disk, partition: string): ResizeInfo | null {
   return previewOf(d).resize.find((r) => r.partition === partition) ?? null;
 }
 
+/** Resize… is offered: the range is known and not empty, or it can be read
+ *  first (a physical disk only root can read). */
+function canOfferResize(info: ResizeInfo | null): boolean {
+  return !!info && (info.needsAdmin || (!info.reason && info.min < info.max));
+}
+
 function pendingCount(diskId: string): number {
   return queue.filter((o) => o.disk === diskId).length;
 }
@@ -382,7 +390,7 @@ function statusText(): string {
 
 /** Toolbar buttons and menu bar items follow the queue and the selection. */
 function syncControls(): void {
-  const busy = applying;
+  const busy = applying || reading;
   undoBtn.disabled = busy || queue.length === 0;
   discardBtn.disabled = busy || queue.length === 0;
   applyBtn.disabled = busy || queue.length === 0 || !plan || !!plan.error;
@@ -404,7 +412,7 @@ function syncControls(): void {
       "partition.new": canChange && row?.kind === "free" && !previewOf(d!).newPartitionBlocked,
       "partition.delete": canChange && live,
       "partition.format": canChange && live,
-      "partition.resize": canChange && live && !!info && !info.reason && info.min < info.max,
+      "partition.resize": canChange && live && canOfferResize(info),
       "partition.check": canCheck && row?.kind === "existing" && !isDeleted(d!, row.key),
     })
     .catch(() => {});
@@ -500,13 +508,16 @@ function rowMenu(d: Disk, row: Row): MenuEntry[] {
     }
     case "existing": {
       const info = resizeInfoOf(d, row.key);
-      const noResize = info?.reason ?? (info && info.min >= info.max ? "There is no room to grow and nothing to shrink." : null);
+      const noResize = info?.needsAdmin
+        ? null
+        : (info?.reason ?? (info && info.min >= info.max ? "There is no room to grow and nothing to shrink." : null));
       entries.push(
         { header: row.name },
         ...lockedEntries(lock ?? checkLock),
         { label: "Format…", disabled: !!lock, onSelect: () => formatPartition(d, row) },
         { label: "Resize…", disabled: !!lock || !info || !!noResize, onSelect: () => resizePartition(d, row) },
         ...(noResize && !lock ? [{ note: noResize }] : []),
+        ...(info?.needsAdmin && !lock ? [{ note: "Asks for administrator rights to read the partition first." }] : []),
         { label: "Delete Partition", danger: true, disabled: !!lock, onSelect: () => deletePartition(d, row.key) },
         { label: "Check Partition for Errors", disabled: !!checkLock, onSelect: () => check(d, row.key) },
       );
@@ -608,6 +619,10 @@ function resizePartition(d: Disk, row: Row): void {
   if (lockReason(d) || !row.part) return;
   const part = row.part;
   const info = resizeInfoOf(d, part.id);
+  if (info?.needsAdmin) {
+    void readThenResize(d, part);
+    return;
+  }
   if (!info || info.reason || info.min >= info.max) return;
   resizeDialog({
     disk: d,
@@ -619,6 +634,41 @@ function resizePartition(d: Disk, row: Row): void {
     },
     submit: (size) => queueResize(d, part, size),
   });
+}
+
+/** A physical disk only root can read: read its partitions through the
+ *  helper (one administrator prompt, read-only), then open Resize. */
+async function readThenResize(d: Disk, part: Partition): Promise<void> {
+  if (applying || reading) return;
+  reading = true;
+  const before = statusEl.textContent;
+  statusEl.textContent = `Reading the partitions of ${d.id}…`;
+  syncControls();
+  let error: string | null = null;
+  try {
+    inventory = await api.inspect(d.id);
+    await replan();
+  } catch (err) {
+    error = String(err);
+  } finally {
+    reading = false;
+    statusEl.textContent = before;
+    render();
+  }
+  if (error) {
+    if (!error.startsWith("Cancelled")) alertDialog("Can't read this partition", error);
+    return;
+  }
+  const fresh = inventory?.disks.find((x) => x.id === d.id);
+  const p = fresh?.partitions.find((x) => x.offset === part.offset && x.size === part.size);
+  const row = fresh && p ? rowsOf(fresh).find((r) => r.kind === "existing" && r.key === p.id) : null;
+  const info = fresh && p ? resizeInfoOf(fresh, p.id) : null;
+  if (!fresh || !row || !info) return;
+  if (info.needsAdmin || info.reason || info.min >= info.max) {
+    alertDialog("Can't resize this partition", info.reason ?? "There is no room to grow and nothing to shrink.");
+    return;
+  }
+  resizePartition(fresh, row);
 }
 
 function deletePartition(d: Disk, id: string): void {
@@ -1060,7 +1110,9 @@ function renderDetails(d: Disk, key: string | null): HTMLElement {
     ["Size", `${formatBytes(p.size)} (${p.size.toLocaleString("en-US")} bytes)`],
     ...(info && !info.reason && !lockReason(d)
       ? [["Resize range", `${formatBytes(info.min)} to ${formatBytes(info.max)}`] as [string, string]]
-      : []),
+      : info?.needsAdmin && !lockReason(d)
+        ? [["Resize range", "Read when you choose Resize (needs administrator rights)"] as [string, string]]
+        : []),
     ["Used / free", used != null ? usageBar(used, p.size, usageNote) : p.mountPoint ? "Unknown" : "Unknown (not mounted)"],
     ["Mount point", p.mountPoint ?? (c ? mountSummary(c) : "Not mounted")],
   );
