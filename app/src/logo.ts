@@ -21,6 +21,31 @@ export function createMark(): SVGSVGElement {
   return t.content.firstElementChild as SVGSVGElement;
 }
 
+/**
+ * The mark with a slowly turning ring (status-bar lockup, About window).
+ *
+ * The ring and the "F" are two SVGs stacked in an HTML element, and the
+ * rotation is a CSS animation on the ring's HTML wrapper, not on an SVG
+ * group. WebKit runs `transform` animations on the compositor, which it
+ * can do for an HTML element (its own layer) but not for an element inside
+ * an SVG: there the ring only moved when something else repainted the
+ * page, so it seemed to stop and start at random. Pure CSS; nothing in
+ * the app re-creates or restyles these elements after they are made.
+ */
+export function createSpinningMark(): HTMLSpanElement {
+  const full = createMark();
+  const ring = full.cloneNode(true) as SVGSVGElement;
+  ring.querySelector(".f-mark")?.remove();
+  full.querySelector(".ring")?.remove();
+  const spin = document.createElement("span");
+  spin.className = "ring-spin";
+  spin.append(ring);
+  const stack = document.createElement("span");
+  stack.className = "mark-stack";
+  stack.append(spin, full);
+  return stack;
+}
+
 const INTRO_HOLD_MS = 2000;
 const GLIDE_MS = 600;
 
@@ -32,7 +57,7 @@ export function runIntro(app: HTMLElement, corner: HTMLElement): void {
   // Lockup: the mark (rotating ring) and the still word "fusabit".
   const markSlot = document.createElement("span");
   markSlot.className = "corner-mark";
-  markSlot.append(createMark());
+  markSlot.append(createSpinningMark());
   const word = document.createElement("span");
   word.className = "corner-word";
   word.textContent = "fusabit";

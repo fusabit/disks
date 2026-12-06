@@ -562,9 +562,8 @@ code.raw { font-size: 11.5px; }
 }
 .corner-logo.corner-hidden .corner-mark { visibility: hidden; }
 .corner-logo.corner-hidden .corner-word { opacity: 0; }
-.corner-mark .mark { width: 100%; height: 100%; display: block; }
-/* Only the ring turns; the F and the word stay still. */
-.corner-mark .ring { animation: spin 60s linear infinite; }
+/* Only the ring turns; the F and the word stay still (see
+ * createSpinningMark in logo.ts). */
 
 /* ------------------------------------------------------------ view menu */
 
@@ -658,8 +657,25 @@ code.raw { font-size: 11.5px; }
   to { transform: rotate(360deg); }
 }
 
+/* The turning mark: ring and F are stacked SVGs; the ring's HTML wrapper
+ * turns once per 55.6 s, on the compositor. */
+.mark-stack { position: relative; display: block; width: 100%; height: 100%; }
+.mark-stack > .mark,
+.ring-spin { position: absolute; inset: 0; }
+.mark-stack .mark { width: 100%; height: 100%; display: block; }
+.ring-spin {
+  display: block;
+  transform-origin: 50% 50%;
+  will-change: transform;
+  animation: ring-turn 55.6s linear infinite;
+}
+@keyframes ring-turn {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .corner-mark .ring,
+  .ring-spin,
   .intro-mark * { animation: none !important; }
   .app, .seg, .tooltip, .corner-word, .switch, .switch-knob { transition: none; }
 }
@@ -992,9 +1008,7 @@ select.input { padding-right: 6px; }
   padding: 24px;
 }
 .about-mark { width: 76px; height: 76px; margin-bottom: 18px; }
-.about-mark .mark { width: 100%; height: 100%; display: block; }
-/* Only the ring turns, slowly, like the corner mark. */
-.about-mark .ring { animation: spin 60s linear infinite; }
+/* Only the ring turns, at the same speed as the corner mark. */
 .about-title { font-family: var(--font-display); font-weight: 700; font-size: 24px; margin: 0 0 6px; }
 .about-version { margin: 0 0 16px; color: var(--muted); font-size: 12.5px; -webkit-user-select: text; user-select: text; }
 .about-line { margin: 2px 0; font-size: 12.5px; }
@@ -1008,9 +1022,7 @@ select.input { padding-right: 6px; }
   font-size: 12.5px;
 }
 .link:hover { text-decoration: underline; }
-@media (prefers-reduced-motion: reduce) {
-  .about-mark .ring { animation: none; }
-}
+
 
 /* Dialog titles are titles, not section labels. */
 .dialog-title { text-transform: none; color: var(--text); letter-spacing: -0.01em; font-weight: 700; font-size: 17px; }

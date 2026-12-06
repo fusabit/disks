@@ -9,7 +9,7 @@ import "./styles.css";
 
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, inApp } from "./api";
-import { createMark } from "./logo";
+import { createSpinningMark } from "./logo";
 import { initTheme } from "./theme";
 
 initTheme();
@@ -18,7 +18,7 @@ window.addEventListener("storage", (e) => {
   if (e.key === "fusabit.theme") initTheme();
 });
 
-document.getElementById("about-mark")!.append(createMark());
+document.getElementById("about-mark")!.append(createSpinningMark());
 
 const versionEl = document.getElementById("about-version")!;
 if (inApp) {
