@@ -5,7 +5,7 @@
 import { api, onProgress, type Progress } from "./api";
 import { h } from "./dom";
 import { diskTitle, formatBytes } from "./format";
-import type { Disk, FsKey, Inventory, NewFs, Operation, Partition, Plan, ResizeInfo, TableScheme } from "./types";
+import type { CheckItem, CheckStatus, Disk, FsKey, Inventory, NewFs, Operation, Partition, Plan, ResizeInfo, TableScheme } from "./types";
 import { openDialog, type Dialog } from "./ui";
 
 const MIB = 1024 * 1024;
@@ -514,7 +514,8 @@ export function checkForErrors(opts: {
   disk: Disk;
   partition: string | null;
   canRepair: boolean;
-  repair: () => Promise<string | null>;
+  /** Queue a repair of a partition, or of the disk when null. */
+  repair: (partition: string | null) => Promise<string | null>;
 }): void {
   const dialog = openDialog({
     title: opts.title,
@@ -523,48 +524,89 @@ export function checkForErrors(opts: {
     buttons: [],
   }) as Dialog & { dismissable: boolean };
 
-  const output = (text: string, command: string) =>
-    h(
+  const LABEL: Record<CheckStatus, string> = { ok: "No problems", problems: "Problems found", notChecked: "Not checked" };
+  const icon: Record<CheckStatus, IconState> = { ok: "done", problems: "failed", notChecked: "notChecked" };
+
+  const report = (items: CheckItem[]) => {
+    const runs = items.filter((i) => i.command);
+    if (runs.length === 0) return null;
+    return h(
       "details",
       { class: "output" },
       h("summary", {}, "Show the full report"),
-      h("p", { class: "muted small" }, h("code", {}, command)),
-      h("pre", { class: "pre" }, text.trim() || "(no output)"),
+      ...runs.flatMap((i) => [
+        h("p", { class: "muted small" }, h("code", {}, i.command!)),
+        h("pre", { class: "pre" }, i.output.trim() || "(no output)"),
+      ]),
     );
+  };
 
   api
     .check(opts.disk.id, opts.partition)
     .then((r) => {
       dialog.dismissable = true;
-      if (r.ok) {
-        dialog.setBody(h("p", { class: "result ok" }, "No problems found."), output(r.output, r.command));
+      const list = h(
+        "ul",
+        { class: "steps check-items" },
+        ...r.items.map((i) =>
+          h(
+            "li",
+            { class: `step check-${i.status}` },
+            h("span", { class: "step-icon" }, statusIcon(icon[i.status])),
+            h(
+              "span",
+              { class: "step-text" },
+              h("span", { class: "sr-only" }, `${LABEL[i.status]}: `),
+              h("strong", {}, i.name),
+              i.partition ? h("span", { class: "ident" }, ` ${i.partition}`) : null,
+            ),
+            h("span", { class: "check-message" }, i.message),
+          ),
+        ),
+      );
+      const broken = r.items.filter((i) => i.status === "problems");
+      const repairable = broken.filter((i) => i.partition !== null || r.diskRepairable);
+      if (broken.length === 0) {
+        const checked = r.items.some((i) => i.status === "ok");
+        dialog.setBody(
+          h("p", { class: checked ? "result ok" : "result" }, checked ? "No problems found." : "macOS can't check this."),
+          list,
+          report(r.items),
+        );
         dialog.setButtons([{ label: "Close", kind: "primary", autofocus: true }]);
         return;
       }
       const error = h("p", { class: "form-error", role: "alert" });
+      const canQueue = opts.canRepair && repairable.length > 0;
       dialog.setBody(
-        h("p", { class: "result bad" }, "macOS reported problems, or could not finish the check."),
+        h("p", { class: "result bad" }, broken.length === 1 ? "Problems were found." : `Problems were found in ${broken.length} places.`),
+        list,
         h(
           "p",
           {},
-          opts.canRepair
+          canQueue
             ? "You can queue a repair. It runs when you press Apply."
-            : "A repair can't be queued for this disk right now.",
+            : "A repair can't be queued for this right now.",
         ),
-        output(r.output, r.command),
+        report(r.items),
         error,
       );
       dialog.setButtons([
         { label: "Close", autofocus: true },
-        ...(opts.canRepair
+        ...(canQueue
           ? [
               {
                 label: "Queue Repair",
                 kind: "primary" as const,
                 action: async () => {
-                  const err = await opts.repair();
-                  error.textContent = err ?? "";
-                  return err ? false : undefined;
+                  for (const i of repairable) {
+                    const err = await opts.repair(i.partition);
+                    if (err) {
+                      error.textContent = err;
+                      return false;
+                    }
+                  }
+                  return undefined;
                 },
               },
             ]
@@ -602,7 +644,9 @@ const SVG = "http://www.w3.org/2000/svg";
 
 /** Done: green disc with a white check. Failed: red disc with a white X.
  *  Running: spinner. Waiting (and skipped): grey ring. */
-function statusIcon(state: StepState): SVGSVGElement {
+type IconState = StepState | "notChecked";
+
+function statusIcon(state: IconState): SVGSVGElement {
   const svg = document.createElementNS(SVG, "svg");
   svg.setAttribute("viewBox", "0 0 20 20");
   svg.setAttribute("aria-hidden", "true");
@@ -625,6 +669,11 @@ function statusIcon(state: StepState): SVGSVGElement {
     case "running":
       add("circle", { cx: "10", cy: "10", r: "8", fill: "none", stroke: "var(--status-wait)", "stroke-width": "2.4", opacity: "0.35" });
       add("path", { d: "M10 2a8 8 0 0 1 8 8", fill: "none", stroke: "var(--accent)", "stroke-width": "2.4", "stroke-linecap": "round", class: "spin" });
+      break;
+    case "notChecked":
+      // Neutral, never a failure: grey ring with a dash.
+      add("circle", { cx: "10", cy: "10", r: "8.6", fill: "none", stroke: "var(--status-wait)", "stroke-width": "1.8" });
+      add("path", { d: "M6.5 10h7", fill: "none", stroke: "var(--status-wait)", "stroke-width": "2", "stroke-linecap": "round" });
       break;
     default:
       add("circle", { cx: "10", cy: "10", r: "8.6", fill: "none", stroke: "var(--status-wait)", "stroke-width": "1.8" });

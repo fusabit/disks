@@ -1,0 +1,189 @@
+use super::*;
+use crate::model::{Location, Partition, PartitionScheme};
+use crate::safety::Protection;
+
+// Real diskutil output, captured on MBR test images.
+const VERIFY_DISK_MBR: &str = "Started partition map verification on disk5\n\
+Unable to verify this whole disk: The target disk is too small for this operation (-69771)\n";
+const VERIFY_DISK_69773: &str =
+    "Error: -69773: The partition map needs to be GPT for this operation (-69773)\n";
+const VERIFY_EXFAT_OK: &str = "Started file system verification on disk5s2 (TWO)\n\
+Verifying file system\n\
+Volume was successfully unmounted\n\
+Performing fsck_exfat -n -x /dev/rdisk5s2\n\
+The volume TWO appears to be OK\n\
+File system check exit code is 0\n\
+Restoring the original state found as unmounted\n\
+Finished file system verification on disk5s2 (TWO)\n";
+const VERIFY_LINUX: &str =
+    "Error starting file system verification for disk5s2: Unrecognized file system (-69846)\n";
+const VERIFY_BROKEN: &str = "Started file system verification on disk5s1 (ONE)\n\
+Performing fsck_msdos -n /dev/rdisk5s1\n\
+** Phase 1 - Preparing FAT\n\
+FAT[0] is incorrect\n\
+Invalid FAT entry, needs to be repaired\n\
+File system check exit code is 8\n\
+Error: -69845: File system verify or repair failed\n";
+
+#[test]
+fn verify_disk_unsupported_codes_are_not_failures() {
+    assert_eq!(disk_status(false, VERIFY_DISK_MBR), CheckStatus::NotChecked);
+    assert_eq!(
+        disk_status(false, VERIFY_DISK_69773),
+        CheckStatus::NotChecked
+    );
+    assert_eq!(
+        disk_status(true, "Finished partition map verification on disk5"),
+        CheckStatus::Ok
+    );
+    assert_eq!(
+        disk_status(false, "Problems were found with the partition map which might prevent booting\nError: -69766: The partition map needs to be repaired"),
+        CheckStatus::Problems
+    );
+}
+
+#[test]
+fn verify_volume_results() {
+    assert_eq!(volume_status(true, VERIFY_EXFAT_OK), CheckStatus::Ok);
+    assert_eq!(volume_status(false, VERIFY_LINUX), CheckStatus::NotChecked);
+    assert_eq!(volume_status(false, VERIFY_BROKEN), CheckStatus::Problems);
+}
+
+#[test]
+fn messages_are_plain_and_neutral_for_unsupported() {
+    assert_eq!(
+        message_for(CheckStatus::Ok, VERIFY_EXFAT_OK),
+        "No problems found."
+    );
+    assert_eq!(
+        message_for(CheckStatus::NotChecked, VERIFY_LINUX),
+        "Not checked: macOS can't verify this file system"
+    );
+    let m = message_for(CheckStatus::Problems, VERIFY_BROKEN);
+    assert!(m.starts_with("macOS reported problems: "), "{m}");
+    assert!(m.contains("-69845"), "{m}");
+    assert!(message_for(CheckStatus::Problems, "").contains("could not finish"));
+}
+
+#[test]
+fn linux_file_systems_are_not_sent_to_verify_volume() {
+    for fs in [
+        FsKind::Ext4,
+        FsKind::LinuxSwap,
+        FsKind::Btrfs,
+        FsKind::Unknown,
+    ] {
+        assert!(!macos_can_verify(fs), "{fs:?}");
+    }
+    for fs in [
+        FsKind::Fat32,
+        FsKind::Exfat,
+        FsKind::HfsPlus,
+        FsKind::Apfs,
+        FsKind::Ntfs,
+    ] {
+        assert!(macos_can_verify(fs), "{fs:?}");
+    }
+}
+
+fn mbr(entries: &[(u8, u8, u32, u32)]) -> Vec<u8> {
+    let mut s = vec![0u8; 512];
+    s[510] = 0x55;
+    s[511] = 0xAA;
+    for (i, (flag, ty, start, n)) in entries.iter().enumerate() {
+        let e = &mut s[446 + i * 16..446 + (i + 1) * 16];
+        e[0] = *flag;
+        e[4] = *ty;
+        e[8..12].copy_from_slice(&start.to_le_bytes());
+        e[12..16].copy_from_slice(&n.to_le_bytes());
+    }
+    s
+}
+
+#[test]
+fn a_good_mbr_has_no_problems() {
+    let s = mbr(&[(0, 0x0C, 2048, 600_000), (0x80, 0x07, 602_112, 600_000)]);
+    assert!(mbr_problems(&s, 2_097_152).is_empty());
+    // A protective MBR of a GPT disk is fine too.
+    assert!(mbr_problems(&mbr(&[(0, 0xEE, 1, u32::MAX)]), 2_097_152).is_empty());
+}
+
+#[test]
+fn mbr_structure_problems_are_found() {
+    let mut s = mbr(&[]);
+    s[511] = 0;
+    assert!(mbr_problems(&s, 1000)[0].contains("signature"));
+
+    let overlap = mbr(&[(0, 0x0C, 2048, 10_000), (0, 0x07, 5000, 10_000)]);
+    assert_eq!(
+        mbr_problems(&overlap, 1 << 21),
+        vec!["Entries 1 and 2 overlap."]
+    );
+
+    let past_end = mbr(&[(0, 0x0C, 2048, 10_000)]);
+    assert!(mbr_problems(&past_end, 5000)[0].contains("past the end"));
+
+    let bad_flag = mbr(&[(0x12, 0x0C, 2048, 100)]);
+    assert!(mbr_problems(&bad_flag, 1 << 21)[0].contains("boot flag"));
+
+    assert!(mbr_problems(&[0u8; 100], 1000)[0].contains("could not be read"));
+}
+
+fn disk(parts: &[(u64, u64)]) -> Disk {
+    Disk {
+        id: "disk5".into(),
+        device_node: "/dev/disk5".into(),
+        size: 1_000_000,
+        media_name: None,
+        scheme: PartitionScheme::Mbr,
+        bus: None,
+        location: Location::External,
+        is_virtual: true,
+        image_path: None,
+        removable: false,
+        ejectable: true,
+        block_size: Some(512),
+        partitions: parts
+            .iter()
+            .enumerate()
+            .map(|(i, (o, s))| Partition {
+                id: format!("disk5s{}", i + 1),
+                offset: Some(*o),
+                size: *s,
+                type_name: None,
+                filesystem: None,
+                fs: FsKind::Fat32,
+                display_name: "X".into(),
+                volume_name: None,
+                mount_point: None,
+                free_space: None,
+                apfs_container: None,
+                resize_limits: None,
+            })
+            .collect(),
+        protection: Protection::default(),
+    }
+}
+
+#[test]
+fn layout_problems_find_overlaps_and_overruns() {
+    assert!(layout_problems(&disk(&[(1000, 1000), (2000, 1000)])).is_empty());
+    assert_eq!(
+        layout_problems(&disk(&[(1000, 2000), (2000, 1000)])),
+        vec!["disk5s1 and disk5s2 overlap."]
+    );
+    assert_eq!(
+        layout_problems(&disk(&[(900_000, 200_000)])),
+        vec!["disk5s1 reaches past the end of the disk."]
+    );
+}
+
+#[test]
+fn table_item_summarises_structure_checks() {
+    let ok = table_item(&[], "MBR structure");
+    assert_eq!(ok.status, CheckStatus::Ok);
+    assert_eq!(ok.message, "No problems found. (MBR structure)");
+    let bad = table_item(&["Entries 1 and 2 overlap.".into()], "MBR structure");
+    assert_eq!(bad.status, CheckStatus::Problems);
+    assert_eq!(bad.message, "Entries 1 and 2 overlap.");
+}

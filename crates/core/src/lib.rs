@@ -3,6 +3,7 @@
 //! This crate is pure logic. It never calls the operating system, so all of
 //! it can be unit-tested anywhere. `core` decides, `disk-io` executes.
 
+pub mod check;
 pub mod commands;
 pub mod fs_kind;
 pub mod model;

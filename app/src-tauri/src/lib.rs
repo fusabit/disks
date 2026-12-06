@@ -11,9 +11,9 @@ mod menu;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use fusabit_core::commands;
 use fusabit_core::ops::{self, Operation, Plan, Policy};
 use fusabit_core::Inventory;
+use fusabit_core::{check, commands};
 use fusabit_disk_io::tool::{self as diskio, ToolError};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -104,9 +104,91 @@ fn plan_operations(state: State<'_, AppState>, ops: Vec<Operation>) -> Result<Pl
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CheckResult {
-    ok: bool,
-    command: String,
-    output: String,
+    /// One line per thing checked: the partition table, then each
+    /// partition when the disk could not be verified as a whole.
+    items: Vec<check::CheckItem>,
+    /// Whether a repair of the whole disk's partition map can be queued
+    /// (only where `diskutil verifyDisk` itself ran and found problems).
+    disk_repairable: bool,
+}
+
+/// Runs one read-only verify command and reads its result.
+fn verify_item(
+    d: &fusabit_core::Disk,
+    partition: Option<&fusabit_core::Partition>,
+) -> check::CheckItem {
+    let cmd = commands::verify(d, partition.map(|p| p.id.as_str()));
+    let (status, message, output) = match diskio::run(&cmd, d, policy()) {
+        Ok(out) => {
+            let text = out.text();
+            let status = if partition.is_some() {
+                check::volume_status(out.success, &text)
+            } else {
+                check::disk_status(out.success, &text)
+            };
+            (status, check::message_for(status, &text), text)
+        }
+        Err(ToolError::NeedsAdmin { output, .. }) => (
+            check::CheckStatus::NotChecked,
+            "Not checked: macOS needs administrator rights for this check.".into(),
+            output,
+        ),
+        Err(e) => (
+            check::CheckStatus::NotChecked,
+            format!("Not checked: {e}"),
+            String::new(),
+        ),
+    };
+    check::CheckItem {
+        name: partition.map_or("Partition table".into(), |p| p.display_name.clone()),
+        partition: partition.map(|p| p.id.clone()),
+        status,
+        message,
+        command: Some(cmd.display()),
+        output,
+    }
+}
+
+/// A partition macOS has no checker for (shown neutral, never as a failure).
+fn not_checked(p: &fusabit_core::Partition) -> check::CheckItem {
+    check::CheckItem {
+        name: p.display_name.clone(),
+        partition: Some(p.id.clone()),
+        status: check::CheckStatus::NotChecked,
+        message: check::NOT_CHECKED_FS.into(),
+        command: None,
+        output: String::new(),
+    }
+}
+
+/// Where `verifyDisk` can't run (MBR disks): our own structure check of
+/// the table, then `verifyVolume` on every partition macOS can verify.
+fn check_each_partition(
+    d: &fusabit_core::Disk,
+    verify_disk: check::CheckItem,
+) -> Vec<check::CheckItem> {
+    let mut problems = check::layout_problems(d);
+    let mut checked = "layout".to_string();
+    #[cfg(unix)]
+    if d.scheme == fusabit_core::PartitionScheme::Mbr {
+        if let Ok(sector0) = fusabit_disk_io::raw::read_first_block(d) {
+            let block = d.block_size.filter(|&b| b >= 512).unwrap_or(512);
+            problems.extend(check::mbr_problems(&sector0, d.size / block));
+            checked = "MBR structure and layout".into();
+        }
+    }
+    let mut table = check::table_item(&problems, &format!("checked by Fusabit Disks: {checked}"));
+    table.command = verify_disk.command;
+    table.output = verify_disk.output;
+    let mut items = vec![table];
+    for p in &d.partitions {
+        if check::macos_can_verify(p.fs) {
+            items.push(verify_item(d, Some(p)));
+        } else {
+            items.push(not_checked(p));
+        }
+    }
+    items
 }
 
 /// Check a disk or partition for errors. Read-only, so it runs at once.
@@ -119,12 +201,33 @@ async fn check_for_errors(disk: String, partition: Option<String>) -> Result<Che
             .iter()
             .find(|d| d.id == disk)
             .ok_or_else(|| format!("{disk} is no longer connected."))?;
-        let cmd = commands::verify(d, partition.as_deref());
-        let out = diskio::run(&cmd, d, policy()).map_err(|e| e.to_string())?;
+        if let Some(id) = partition {
+            let p = d
+                .partitions
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| format!("{id} is no longer there. Refresh and try again."))?;
+            let item = if check::macos_can_verify(p.fs) {
+                verify_item(d, Some(p))
+            } else {
+                not_checked(p)
+            };
+            return Ok(CheckResult {
+                items: vec![item],
+                disk_repairable: false,
+            });
+        }
+        let whole = verify_item(d, None);
+        if whole.status == check::CheckStatus::NotChecked {
+            return Ok(CheckResult {
+                items: check_each_partition(d, whole),
+                disk_repairable: false,
+            });
+        }
+        let disk_repairable = whole.status == check::CheckStatus::Problems;
         Ok(CheckResult {
-            ok: out.success,
-            command: cmd.display(),
-            output: out.text(),
+            items: vec![whole],
+            disk_repairable,
         })
     })
     .await

@@ -156,10 +156,21 @@ export interface Plan {
   confirmations: { disk: string; name: string }[];
 }
 
-export interface CheckResult {
-  ok: boolean;
-  command: string;
+export type CheckStatus = "ok" | "problems" | "notChecked";
+
+export interface CheckItem {
+  /** "Partition table" or the partition's name. */
+  name: string;
+  partition: string | null;
+  status: CheckStatus;
+  message: string;
+  command: string | null;
   output: string;
+}
+
+export interface CheckResult {
+  items: CheckItem[];
+  diskRepairable: boolean;
 }
 
 export interface ApplyReport {

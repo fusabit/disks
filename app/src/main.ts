@@ -649,7 +649,8 @@ function check(d: Disk, partition: string | null): void {
     disk: d,
     partition,
     canRepair: !lockReason(d),
-    repair: () => enqueue({ kind: "repair", disk: d.id, partition, offset: part?.offset }),
+    repair: (p) =>
+      enqueue({ kind: "repair", disk: d.id, partition: p, offset: d.partitions.find((x) => x.id === p)?.offset }),
   });
 }
 

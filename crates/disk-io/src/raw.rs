@@ -135,7 +135,9 @@ pub fn write_table(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolErr
             let primary = read(1, b)?;
             let loc = gpt_locate(&primary, b).map_err(failed)?;
             if loc.backup_lba >= disk.size / b {
-                return Err(failed("the backup GPT header is beyond the end of the disk".into()));
+                return Err(failed(
+                    "the backup GPT header is beyond the end of the disk".into(),
+                ));
             }
             let entries = read(loc.entries_lba, loc.entries_len)?;
             let backup = read(loc.backup_lba, b)?;
@@ -178,4 +180,23 @@ pub fn write_table(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolErr
         ),
         stderr: String::new(),
     })
+}
+
+/// Reads the first block of a whole disk (where the MBR lives), read-only,
+/// for the partition-table structure check. Never writes.
+pub fn read_first_block(disk: &Disk) -> std::io::Result<Vec<u8>> {
+    let id = disk.id.as_str();
+    let whole_disk = id
+        .strip_prefix("disk")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+    if !whole_disk {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{id} is not a whole disk"),
+        ));
+    }
+    let f = File::open(format!("/dev/r{id}"))?;
+    let mut buf = vec![0u8; block(disk).max(512) as usize];
+    f.read_exact_at(&mut buf, 0)?;
+    Ok(buf)
 }
