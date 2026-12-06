@@ -97,6 +97,8 @@ const FS_OPTIONS: { value: NewFs; label: string; help: string }[] = [
   { value: "exfat", label: "exFAT", help: "Mac, Windows and Linux; files of any size." },
   { value: "fat32", label: "FAT32", help: "Works almost everywhere; files under 4 GB. Name: up to 11 capital letters." },
   { value: "hfsPlus", label: "HFS+", help: "Older Macs (Mac OS Extended, journaled). Name: up to 255 characters." },
+  { value: "ext4", label: "ext4", help: "Linux. macOS can't open it without extra software. Name: up to 16 characters." },
+  { value: "ntfs", label: "NTFS", help: "Windows. macOS can read it but not write to it. Name: up to 32 characters." },
 ];
 
 /** Colour class key of a new file system. */
@@ -123,7 +125,7 @@ export function newPartitionDialog(opts: {
   const { disk: d, free } = opts;
   let fs: NewFs = "exfat";
   const maxFor = (f: NewFs) => Math.max(0, Math.min(Math.floor((free.size - MIB) / MIB) * MIB, f === "fat32" ? 2 * 1024 ** 4 : Infinity));
-  const minFor = (f: NewFs) => ({ apfs: 64, fat32: 40, exfat: 8, hfsPlus: 16 })[f] * MIB;
+  const minFor = (f: NewFs) => ({ apfs: 64, fat32: 40, exfat: 8, hfsPlus: 16, ext4: 16, ntfs: 16 })[f] * MIB;
   let size = maxFor(fs);
   let name = "Untitled";
   let valid = false;
@@ -325,7 +327,7 @@ export function formatDialog(opts: {
   submit: Submit<Operation>;
 }): void {
   const { disk: d, part } = opts;
-  const current: Partial<Record<FsKey, NewFs>> = { apfs: "apfs", exfat: "exfat", fat32: "fat32", hfsplus: "hfsPlus" };
+  const current: Partial<Record<FsKey, NewFs>> = { apfs: "apfs", exfat: "exfat", fat32: "fat32", hfsplus: "hfsPlus", ext4: "ext4", ntfs: "ntfs" };
   let fs: NewFs = current[part.fs.key] ?? "exfat";
   if (fs === "apfs" && d.scheme.kind === "mbr") fs = "exfat";
   let name = part.volumeName ?? "Untitled";

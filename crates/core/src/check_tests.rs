@@ -42,6 +42,21 @@ fn verify_disk_unsupported_codes_are_not_failures() {
     );
 }
 
+const E2FSCK_BROKEN: &str = "e2fsck 1.47.4 (6-Mar-2025)\n\
+Pass 1: Checking inodes, blocks, and sizes\n\
+Pass 5: Checking group summary information\n\
+Free blocks count wrong (59134, counted=59133).\n\
+Fix? no\n\
+\n\
+LINUX: ********** WARNING: Filesystem still has errors **********\n";
+
+#[test]
+fn e2fsck_results() {
+    assert_eq!(volume_status(false, E2FSCK_BROKEN), CheckStatus::Problems);
+    let m = message_for(CheckStatus::Problems, E2FSCK_BROKEN);
+    assert!(m.contains("still has errors"), "{m}");
+}
+
 #[test]
 fn verify_volume_results() {
     assert_eq!(volume_status(true, VERIFY_EXFAT_OK), CheckStatus::Ok);
@@ -60,29 +75,29 @@ fn messages_are_plain_and_neutral_for_unsupported() {
         "Not checked: macOS can't verify this file system"
     );
     let m = message_for(CheckStatus::Problems, VERIFY_BROKEN);
-    assert!(m.starts_with("macOS reported problems: "), "{m}");
+    assert!(m.starts_with("Problems found: "), "{m}");
     assert!(m.contains("-69845"), "{m}");
     assert!(message_for(CheckStatus::Problems, "").contains("could not finish"));
 }
 
 #[test]
-fn linux_file_systems_are_not_sent_to_verify_volume() {
+fn file_systems_nothing_can_check_are_skipped() {
     for fs in [
-        FsKind::Ext4,
         FsKind::LinuxSwap,
         FsKind::Btrfs,
+        FsKind::Xfs,
         FsKind::Unknown,
     ] {
-        assert!(!macos_can_verify(fs), "{fs:?}");
+        assert!(!can_verify(fs), "{fs:?}");
     }
     for fs in [
         FsKind::Fat32,
         FsKind::Exfat,
-        FsKind::HfsPlus,
         FsKind::Apfs,
         FsKind::Ntfs,
+        FsKind::Ext4,
     ] {
-        assert!(macos_can_verify(fs), "{fs:?}");
+        assert!(can_verify(fs), "{fs:?}");
     }
 }
 

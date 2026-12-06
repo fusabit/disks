@@ -24,29 +24,85 @@
 //!   deleteContainer <container> <name>` turns it into an HFS+ volume first;
 //! - `resizeVolume` resizes HFS+; APFS uses `apfs resizeContainer`; exFAT
 //!   and FAT32 can't be resized by diskutil.
+//!
+//! ext4 and NTFS use the tools bundled in the app ([`FsTool`]; built by
+//! `scripts/build-fs-tools.sh`), run on the raw partition device
+//! (`/dev/rdiskNsM`), with the whole disk unmounted. Their partition
+//! entries (type, size) are written by our own table writer, since
+//! diskutil does not know these file systems:
+//! - create: table `add`, then `mke2fs` / `mkntfs`;
+//! - format: table `edit` (type), then `mke2fs` / `mkntfs`;
+//! - grow: table `edit` (size), then `e2fsck -f -y` + `resize2fs`, or
+//!   `ntfsresize`; shrink: the file system first, then the table entry;
+//! - check: `e2fsck -f -n`, `ntfsfix -n` (read-only, on the raw device);
+//! - repair: `e2fsck -f -y`, `ntfsfix`.
 
 use crate::model::Disk;
 use crate::ops::{DiskPreview, NewFs, Operation, RegionContent, SimScheme, TableScheme, MIN_FREE};
 use crate::table::EntryKind;
 use crate::units::MIB;
 
+/// File-system tools bundled inside the app (`Contents/Helpers/fs-tools/`),
+/// never taken from `PATH`, Homebrew or MacPorts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsTool {
+    Mke2fs,
+    E2fsck,
+    Resize2fs,
+    Tune2fs,
+    Mkntfs,
+    Ntfsresize,
+    Ntfsfix,
+    Ntfslabel,
+}
+
+impl FsTool {
+    pub const ALL: [FsTool; 8] = [
+        FsTool::Mke2fs,
+        FsTool::E2fsck,
+        FsTool::Resize2fs,
+        FsTool::Tune2fs,
+        FsTool::Mkntfs,
+        FsTool::Ntfsresize,
+        FsTool::Ntfsfix,
+        FsTool::Ntfslabel,
+    ];
+
+    /// The executable's file name in the bundle.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            FsTool::Mke2fs => "mke2fs",
+            FsTool::E2fsck => "e2fsck",
+            FsTool::Resize2fs => "resize2fs",
+            FsTool::Tune2fs => "tune2fs",
+            FsTool::Mkntfs => "mkntfs",
+            FsTool::Ntfsresize => "ntfsresize",
+            FsTool::Ntfsfix => "ntfsfix",
+            FsTool::Ntfslabel => "ntfslabel",
+        }
+    }
+}
+
 /// What runs a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Program {
     Diskutil,
     /// Our own partition-table writer inside `disk-io` (no external
-    /// program): `add <disk> <GPT|MBR> <start> <size> <kind> <name>`, with
-    /// start and size in bytes. See [`crate::table`].
+    /// program), with start and size in bytes (see [`crate::table`]):
+    /// `add <disk> <GPT|MBR> <start> <size> <kind> <name>` and
+    /// `edit <disk> <GPT|MBR> <start> <new size|-> <kind|->`.
     PartitionTable,
+    /// A tool bundled in the app; `disk-io` finds it inside the bundle.
+    Bundled(FsTool),
 }
 
 impl Program {
-    /// Absolute path: never looked up in `PATH`. `None` for in-process
-    /// programs.
+    /// Absolute path of a system tool: never looked up in `PATH`. `None`
+    /// for in-process and bundled programs (`disk-io` resolves those).
     pub fn path(self) -> Option<&'static str> {
         match self {
             Program::Diskutil => Some("/usr/sbin/diskutil"),
-            Program::PartitionTable => None,
+            Program::PartitionTable | Program::Bundled(_) => None,
         }
     }
 
@@ -55,6 +111,7 @@ impl Program {
         match self {
             Program::Diskutil => "diskutil",
             Program::PartitionTable => "fusabit-write-table",
+            Program::Bundled(t) => t.file_name(),
         }
     }
 }
@@ -74,6 +131,8 @@ pub struct ToolCommand {
     /// A failure is reported but does not stop the queue (e.g. mounting
     /// the volumes again afterwards).
     pub optional: bool,
+    /// Exit codes that mean success (e2fsck: 1 = errors were corrected).
+    pub ok_exit: &'static [i32],
 }
 
 /// Placeholder for a partition that an earlier, not yet executed step
@@ -81,6 +140,30 @@ pub struct ToolCommand {
 pub const PLACEHOLDER_PREFIX: &str = "<";
 
 const OFFSET_PLACEHOLDER: &str = "<partition at byte ";
+
+/// e2fsprogs get the raw partition device, e.g. `/dev/rdisk5s2`. The
+/// ntfs-3g tools that write (and `ntfsresize -i`) get the block device
+/// (`/dev/disk5s2`), because they use pieces smaller than a sector, which
+/// a raw device refuses; read-only checks use the raw device, which macOS
+/// does not keep busy while the volume is mounted.
+pub const DEVICE_PREFIX: &str = "/dev/r";
+
+fn device(id: &str) -> String {
+    format!("{DEVICE_PREFIX}{id}")
+}
+
+fn block_device(id: &str) -> String {
+    format!("/dev/{id}")
+}
+
+/// The identifier (or placeholder) inside a device path argument.
+pub fn device_target(arg: &str) -> Option<&str> {
+    let rest = arg.strip_prefix("/dev/")?;
+    Some(match rest.strip_prefix('r') {
+        Some(r) if r.starts_with("disk") || r.starts_with(PLACEHOLDER_PREFIX) => r,
+        _ => rest,
+    })
+}
 
 /// Stands for "the partition that starts at `offset`", resolved at Apply
 /// time after a rescan (identifiers change when the table changes).
@@ -97,6 +180,14 @@ impl ToolCommand {
             disk: disk.to_string(),
             writes,
             optional: false,
+            ok_exit: &[0],
+        }
+    }
+
+    fn bundled(disk: &str, tool: FsTool, writes: bool, args: &[&str]) -> ToolCommand {
+        ToolCommand {
+            program: Program::Bundled(tool),
+            ..ToolCommand::new(disk, writes, args)
         }
     }
 
@@ -113,15 +204,28 @@ impl ToolCommand {
     }
 
     /// The offset of an "at byte" placeholder in the arguments, if any:
-    /// `(argument index, offset)`.
+    /// `(argument index, offset)`. The placeholder is the whole argument,
+    /// or follows `/dev/r` in a device path.
     pub fn offset_placeholder(&self) -> Option<(usize, u64)> {
         self.args.iter().enumerate().find_map(|(i, a)| {
-            a.strip_prefix(OFFSET_PLACEHOLDER)?
+            device_target(a)
+                .unwrap_or(a)
+                .strip_prefix(OFFSET_PLACEHOLDER)?
                 .strip_suffix('>')?
                 .parse()
                 .ok()
                 .map(|o| (i, o))
         })
+    }
+
+    /// Replaces the "at byte" placeholder with the partition's identifier.
+    pub fn resolve_placeholder(&mut self, offset: u64, id: &str) {
+        let ph = offset_placeholder(offset);
+        for a in &mut self.args {
+            if a.contains(&ph) {
+                *a = a.replace(&ph, id);
+            }
+        }
     }
 
     /// Shell-style rendering for dry runs and logs, e.g.
@@ -143,7 +247,11 @@ impl ToolCommand {
 
     /// True if an argument still refers to a not-yet-created partition.
     pub fn has_placeholder(&self) -> bool {
-        self.args.iter().any(|a| a.starts_with(PLACEHOLDER_PREFIX))
+        self.args.iter().any(|a| {
+            device_target(a)
+                .unwrap_or(a)
+                .starts_with(PLACEHOLDER_PREFIX)
+        })
     }
 }
 
@@ -153,7 +261,11 @@ fn shell_quote(s: &str) -> String {
             .all(|c| c.is_ascii_alphanumeric() || "-_./%".contains(c))
         && !s.starts_with(PLACEHOLDER_PREFIX);
     // Placeholders are shown as they are; they are never executed.
-    if plain || s.starts_with(PLACEHOLDER_PREFIX) {
+    if plain
+        || device_target(s)
+            .unwrap_or(s)
+            .starts_with(PLACEHOLDER_PREFIX)
+    {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', r"'\''"))
@@ -166,6 +278,8 @@ fn personality(fs: NewFs) -> &'static str {
         NewFs::Exfat => "ExFAT",
         NewFs::Fat32 => "FAT32",
         NewFs::HfsPlus => "JHFS+",
+        // Never passed to diskutil (see `make_fs`); a neutral placeholder.
+        NewFs::Ext4 | NewFs::Ntfs => "free",
     }
 }
 
@@ -175,7 +289,98 @@ fn entry_kind(fs: NewFs) -> EntryKind {
         NewFs::Exfat => EntryKind::BasicData,
         NewFs::Fat32 => EntryKind::Fat32,
         NewFs::HfsPlus => EntryKind::HfsPlus,
+        NewFs::Ext4 => EntryKind::Linux,
+        NewFs::Ntfs => EntryKind::BasicData,
     }
+}
+
+/// Makes an ext4 or NTFS file system on partition `target` (an
+/// identifier, or a placeholder for one) that starts at byte `start`.
+fn make_fs(id: &str, fs: NewFs, name: &str, target: &str, start: u64, block: u64) -> ToolCommand {
+    match fs {
+        NewFs::Ntfs => {
+            let (sector, hidden) = (block.to_string(), (start / block).to_string());
+            let dev = block_device(target);
+            ToolCommand::bundled(
+                id,
+                FsTool::Mkntfs,
+                true,
+                // -Q quick (no zeroing); -F because mkntfs does not
+                // recognise macOS device nodes; -s/-p because it can't ask
+                // macOS for the sector size and start.
+                &[
+                    "-Q", "-F", "-s", &sector, "-p", &hidden, "-H", "255", "-S", "63", "-L", name,
+                    &dev,
+                ],
+            )
+        }
+        _ => ToolCommand::bundled(
+            id,
+            FsTool::Mke2fs,
+            true,
+            &["-F", "-q", "-t", "ext4", "-L", name, &device(target)],
+        ),
+    }
+}
+
+/// Block size used for table entries.
+fn block_of(d: &Disk) -> u64 {
+    d.block_size.filter(|&b| b >= 512).unwrap_or(512)
+}
+
+/// `edit` table command: new size and/or kind of the entry at `start`.
+fn table_edit(
+    d: &Disk,
+    scheme: &str,
+    start: u64,
+    size: Option<u64>,
+    kind: Option<EntryKind>,
+) -> ToolCommand {
+    let (start, size) = (
+        start.to_string(),
+        size.map_or("-".to_string(), |s| s.to_string()),
+    );
+    ToolCommand::table(
+        &d.id,
+        &[
+            "edit",
+            &d.id,
+            scheme,
+            &start,
+            &size,
+            kind.map_or("-", |k| k.arg()),
+        ],
+    )
+}
+
+fn disk_scheme(d: &Disk) -> Result<&'static str, String> {
+    match d.scheme {
+        crate::model::PartitionScheme::Gpt => Ok("GPT"),
+        crate::model::PartitionScheme::Mbr => Ok("MBR"),
+        _ => Err(format!("{} has no GPT or MBR partition table", d.id)),
+    }
+}
+
+fn partition_offset(d: &Disk, partition: &str) -> Result<u64, String> {
+    d.partitions
+        .iter()
+        .find(|p| p.id == partition)
+        .and_then(|p| p.offset)
+        .ok_or_else(|| format!("macOS did not report where {partition} starts."))
+}
+
+fn fs_of(d: &Disk, partition: &str) -> crate::FsKind {
+    d.partitions
+        .iter()
+        .find(|p| p.id == partition)
+        .map_or(crate::FsKind::Unknown, |p| p.fs)
+}
+
+fn is_ext(fs: crate::FsKind) -> bool {
+    matches!(
+        fs,
+        crate::FsKind::Ext2 | crate::FsKind::Ext3 | crate::FsKind::Ext4
+    )
 }
 
 fn scheme_arg(s: SimScheme) -> Option<&'static str> {
@@ -257,7 +462,7 @@ pub fn for_operation(
                 .iter()
                 .any(|r| !matches!(r.content, RegionContent::Free));
 
-            if !has_partitions {
+            if !has_partitions && !fs.bundled() {
                 // Empty table: (re)write it with the new partition.
                 let rest = region.size.saturating_sub(*size);
                 let size_arg = bytes(*size);
@@ -280,10 +485,14 @@ pub fn for_operation(
             }
 
             let anchor = match idx.checked_sub(1).map(|i| &before.regions[i].content) {
-                Some(RegionContent::Existing { partition }) if before.scheme == SimScheme::Gpt => {
+                Some(RegionContent::Existing { partition })
+                    if before.scheme == SimScheme::Gpt && !fs.bundled() =>
+                {
                     partition.clone()
                 }
-                Some(RegionContent::New { step, .. }) if before.scheme == SimScheme::Gpt => {
+                Some(RegionContent::New { step, .. })
+                    if before.scheme == SimScheme::Gpt && !fs.bundled() =>
+                {
                     format!(
                         "{PLACEHOLDER_PREFIX}partition created by step {}>",
                         step + 1
@@ -301,6 +510,15 @@ pub fn for_operation(
                     }
                     let (start_arg, len_arg) = (start.to_string(), len.to_string());
                     let target = offset_placeholder(start);
+                    let make = if fs.bundled() {
+                        make_fs(id, *fs, &name, &target, start, block)
+                    } else {
+                        ToolCommand::new(
+                            id,
+                            true,
+                            &["eraseVolume", personality(*fs), &name, &target],
+                        )
+                    };
                     return Ok(vec![
                         ToolCommand::new(id, true, &["unmountDisk", id]),
                         ToolCommand::table(
@@ -315,11 +533,7 @@ pub fn for_operation(
                                 &name,
                             ],
                         ),
-                        ToolCommand::new(
-                            id,
-                            true,
-                            &["eraseVolume", personality(*fs), &name, &target],
-                        ),
+                        make,
                         ToolCommand::new(id, true, &["mountDisk", id]).optional(),
                     ]);
                 }
@@ -353,6 +567,33 @@ pub fn for_operation(
             ..
         } => {
             let name = fs.normalise_name(name)?;
+            if fs.bundled() {
+                // ext4 / NTFS: set the partition type, then make the file
+                // system with the bundled tool, with the disk unmounted.
+                let start = partition_offset(d, partition)?;
+                let mut cmds = Vec::new();
+                if let Some(container) = container_of(d, partition) {
+                    cmds.push(ToolCommand::new(
+                        id,
+                        true,
+                        &["apfs", "deleteContainer", container, &name],
+                    ));
+                }
+                cmds.extend([
+                    ToolCommand::new(id, true, &["unmountDisk", id]),
+                    table_edit(d, disk_scheme(d)?, start, None, Some(entry_kind(*fs))),
+                    make_fs(
+                        id,
+                        *fs,
+                        &name,
+                        &offset_placeholder(start),
+                        start,
+                        block_of(d),
+                    ),
+                    ToolCommand::new(id, true, &["mountDisk", id]).optional(),
+                ]);
+                return Ok(cmds);
+            }
             match container_of(d, partition) {
                 // An APFS physical store: deleting the container leaves an
                 // HFS+ volume with the new name, which is then erased as
@@ -382,6 +623,81 @@ pub fn for_operation(
 
         Operation::ResizePartition {
             partition, size, ..
+        } if is_ext(fs_of(d, partition)) || fs_of(d, partition) == crate::FsKind::Ntfs => {
+            let p = d
+                .partitions
+                .iter()
+                .find(|p| p.id == *partition)
+                .ok_or_else(|| format!("{partition} is not on this disk."))?;
+            let start = p
+                .offset
+                .ok_or_else(|| format!("macOS did not report where {partition} starts."))?;
+            let block = block_of(d);
+            let size = *size / block * block;
+            let scheme = disk_scheme(d)?;
+            let unmount = ToolCommand::new(id, true, &["unmountDisk", id]);
+            let table = table_edit(d, scheme, start, Some(size), None);
+            let mount = ToolCommand::new(id, true, &["mountDisk", id]).optional();
+            let ext = is_ext(p.fs);
+            let fsck = |dev: &str| ToolCommand {
+                ok_exit: &[0, 1],
+                ..ToolCommand::bundled(id, FsTool::E2fsck, true, &["-f", "-y", dev])
+            };
+            let ntfs_resize = |dev: &str, to: Option<u64>| {
+                let to = to.map(|b| b.to_string());
+                let mut args = vec!["-P"];
+                if let Some(b) = &to {
+                    args.extend(["-s", b.as_str()]);
+                }
+                args.push(dev);
+                let mut c = ToolCommand::bundled(id, FsTool::Ntfsresize, true, &args);
+                // "Are you sure you want to proceed (y/[n])?" The user
+                // already confirmed in our dialog.
+                c.stdin = Some("y\n".into());
+                c
+            };
+            if size > p.size {
+                // Grow: the entry first, then the file system fills it.
+                let dev = if ext {
+                    device(&offset_placeholder(start))
+                } else {
+                    block_device(&offset_placeholder(start))
+                };
+                let mut cmds = vec![unmount, table];
+                if ext {
+                    cmds.push(fsck(&dev));
+                    cmds.push(ToolCommand::bundled(id, FsTool::Resize2fs, true, &[&dev]));
+                } else {
+                    cmds.push(ntfs_resize(&dev, None));
+                }
+                cmds.push(mount);
+                Ok(cmds)
+            } else {
+                // Shrink: the file system first, then the entry.
+                let dev = if ext {
+                    device(partition)
+                } else {
+                    block_device(partition)
+                };
+                let mut cmds = vec![unmount];
+                if ext {
+                    let kib = format!("{}K", size / 1024);
+                    cmds.push(fsck(&dev));
+                    cmds.push(ToolCommand::bundled(
+                        id,
+                        FsTool::Resize2fs,
+                        true,
+                        &[&dev, &kib],
+                    ));
+                } else {
+                    cmds.push(ntfs_resize(&dev, Some(size)));
+                }
+                cmds.extend([table, mount]);
+                Ok(cmds)
+            }
+        }
+        Operation::ResizePartition {
+            partition, size, ..
         } => Ok(vec![match container_of(d, partition) {
             Some(_) => ToolCommand::new(
                 id,
@@ -391,6 +707,20 @@ pub fn for_operation(
             None => ToolCommand::new(id, true, &["resizeVolume", partition, &bytes(*size)]),
         }]),
 
+        Operation::Repair {
+            partition: Some(p), ..
+        } if is_ext(fs_of(d, p)) => Ok(vec![ToolCommand {
+            ok_exit: &[0, 1],
+            ..ToolCommand::bundled(id, FsTool::E2fsck, true, &["-f", "-y", &device(p)])
+        }]),
+        Operation::Repair {
+            partition: Some(p), ..
+        } if fs_of(d, p) == crate::FsKind::Ntfs => Ok(vec![
+            // macOS mounts NTFS read-only; it must be unmounted to fix it.
+            ToolCommand::new(id, true, &["unmount", p]).optional(),
+            ToolCommand::bundled(id, FsTool::Ntfsfix, true, &[&block_device(p)]),
+            ToolCommand::new(id, true, &["mount", p]).optional(),
+        ]),
         Operation::Repair {
             partition: Some(p), ..
         } => {
@@ -413,12 +743,52 @@ pub fn for_operation(
 /// (its partition map). Runs immediately; never queued.
 pub fn verify(d: &Disk, partition: Option<&str>) -> ToolCommand {
     match partition {
+        Some(p) if is_ext(fs_of(d, p)) => {
+            ToolCommand::bundled(&d.id, FsTool::E2fsck, false, &["-f", "-n", &device(p)])
+        }
+        Some(p) if fs_of(d, p) == crate::FsKind::Ntfs => {
+            // Raw device: macOS keeps the block device of a mounted
+            // (read-only) NTFS volume busy.
+            ToolCommand::bundled(&d.id, FsTool::Ntfsfix, false, &["-n", &device(p)])
+        }
         Some(p) => {
             let target = container_of(d, p).unwrap_or(p);
             ToolCommand::new(&d.id, false, &["verifyVolume", target])
         }
         None => ToolCommand::new(&d.id, false, &["verifyDisk", &d.id]),
     }
+}
+
+/// Read-only queries that tell how far an ext or NTFS file system can
+/// shrink (and how much of it is in use). `None` for other file systems.
+/// `ntfsresize -i` needs the block device, so it only works while macOS
+/// has not mounted the volume; when it has, the space in use comes from
+/// macOS instead (see `disk-io`'s probe).
+pub fn fs_limits(d: &Disk, partition: &str) -> Option<ToolCommand> {
+    let fs = fs_of(d, partition);
+    let dev = device(partition);
+    if is_ext(fs) {
+        Some(ToolCommand::bundled(
+            &d.id,
+            FsTool::Resize2fs,
+            false,
+            &["-P", &dev],
+        ))
+    } else if fs == crate::FsKind::Ntfs {
+        Some(ToolCommand::bundled(
+            &d.id,
+            FsTool::Ntfsresize,
+            false,
+            &["-i", "-P", &block_device(partition)],
+        ))
+    } else {
+        None
+    }
+}
+
+/// Read-only: the NTFS volume label (`ntfslabel <device>` prints it).
+pub fn ntfs_label(d: &Disk, partition: &str) -> ToolCommand {
+    ToolCommand::bundled(&d.id, FsTool::Ntfslabel, false, &[&device(partition)])
 }
 
 #[cfg(test)]

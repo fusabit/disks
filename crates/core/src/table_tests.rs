@@ -269,3 +269,67 @@ fn entry_kinds_round_trip_as_arguments() {
     }
     assert_eq!(EntryKind::from_arg("ntfs?"), None);
 }
+
+// ---------------------------------------------------------------- edits
+
+#[test]
+fn mbr_edit_changes_type_and_size_in_place() {
+    let before = mbr(&[(0x0C, 2048, 600_000), (0x07, 602_112, 400_000)]);
+    let typed = mbr_edit(&before, DISK, 602_112, None, Some(EntryKind::Linux)).unwrap();
+    assert_eq!(mbr_entry(&typed, 1), (0x83, 602_112, 400_000));
+    assert_eq!(mbr_entry(&typed, 0), (0x0C, 2048, 600_000));
+    let grown = mbr_edit(&before, DISK, 602_112, Some(900_000), None).unwrap();
+    assert_eq!(mbr_entry(&grown, 1), (0x07, 602_112, 900_000));
+    // Only the size field changed.
+    assert_eq!(grown[..474], before[..474]);
+    assert_eq!(grown[478..], before[478..]);
+}
+
+#[test]
+fn mbr_edit_refuses_overlaps_and_unknown_starts() {
+    let before = mbr(&[(0x0C, 2048, 600_000), (0x07, 602_112, 400_000)]);
+    assert!(mbr_edit(&before, DISK, 2048, Some(700_000), None)
+        .unwrap_err()
+        .contains("overlap"));
+    assert!(mbr_edit(&before, DISK, 4096, None, Some(EntryKind::Linux))
+        .unwrap_err()
+        .contains("no partition"));
+    assert!(mbr_edit(&before, 1_000_000, 602_112, Some(500_000), None)
+        .unwrap_err()
+        .contains("does not fit"));
+    assert!(mbr_edit(&before, DISK, 2048, None, Some(EntryKind::Apfs)).is_err());
+}
+
+#[test]
+fn gpt_edit_changes_type_and_end_in_both_copies() {
+    let g = gpt(DISK, &[(2048, 409_599), (409_600, 819_199)]);
+    let up = gpt_edit(
+        &g.primary,
+        &g.entries,
+        &g.backup,
+        409_600,
+        Some(1_228_799),
+        Some(EntryKind::Linux),
+    )
+    .unwrap();
+    let e = &up.entries[128..256];
+    assert_eq!(e[0..16], EntryKind::Linux.gpt_type());
+    assert_eq!(u64_at(e, 32), 409_600, "start unchanged");
+    assert_eq!(u64_at(e, 40), 1_228_799);
+    assert_eq!(e[16..32], g.entries[128 + 16..128 + 32], "unique GUID kept");
+    assert_eq!(up.entries[..128], g.entries[..128], "other entry untouched");
+    assert!(header_ok(&up.primary_header, &up.entries));
+    assert!(header_ok(&up.backup_header, &up.entries));
+}
+
+#[test]
+fn gpt_edit_refuses_overlaps_and_the_reserved_area() {
+    let g = gpt(DISK, &[(2048, 409_599), (409_600, 819_199)]);
+    let edit = |first, last| gpt_edit(&g.primary, &g.entries, &g.backup, first, Some(last), None);
+    assert!(edit(2048, 500_000).unwrap_err().contains("overlap"));
+    assert!(edit(409_600, DISK - 2).unwrap_err().contains("usable"));
+    assert!(edit(409_600, 409_599).is_err());
+    assert!(edit(12_345, 500_000).unwrap_err().contains("no partition"));
+    assert!(edit(409_600, 300_000).is_err());
+    assert!(edit(2048, 300_000).is_ok(), "shrinking is fine");
+}

@@ -1,5 +1,5 @@
-//! Our own partition-table writer: adds one entry to a GPT or MBR table
-//! where `diskutil` can't (see `fusabit_core::table`). The only code in
+//! Our own partition-table writer: adds or changes one entry in a GPT or
+//! MBR table where `diskutil` can't (see `fusabit_core::table`). The only code in
 //! Fusabit Disks that writes to a raw device node.
 //!
 //! The caller (`tool::run`) has already checked the command against the
@@ -11,25 +11,41 @@ use std::io::Read;
 use std::os::unix::fs::FileExt;
 
 use fusabit_core::commands::ToolCommand;
-use fusabit_core::table::{gpt_add, gpt_locate, mbr_add, EntryKind};
+use fusabit_core::probe::PROBE_LEN;
+use fusabit_core::table::{gpt_add, gpt_edit, gpt_locate, mbr_add, mbr_edit, EntryKind};
 use fusabit_core::{Disk, PartitionScheme};
 
 use crate::tool::{ToolError, ToolOutput};
 
-/// Parsed `add <disk> <GPT|MBR> <start> <size> <kind> <name>`.
+/// A parsed table command.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct AddEntry<'a> {
-    pub scheme: &'a str,
-    pub start: u64,
-    pub size: u64,
-    pub kind: EntryKind,
-    pub name: &'a str,
+pub(crate) enum TableOp<'a> {
+    /// `add <disk> <GPT|MBR> <start> <size> <kind> <name>`
+    Add {
+        start: u64,
+        size: u64,
+        kind: EntryKind,
+        name: &'a str,
+    },
+    /// `edit <disk> <GPT|MBR> <start> <new size|-> <kind|->`
+    Edit {
+        start: u64,
+        size: Option<u64>,
+        kind: Option<EntryKind>,
+    },
 }
 
-pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<AddEntry<'a>, String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TableCmd<'a> {
+    pub scheme: &'a str,
+    pub op: TableOp<'a>,
+}
+
+pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<TableCmd<'a>, String> {
     let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
-    let ["add", target, scheme, start, size, kind, name] = a[..] else {
-        return Err(format!("unexpected table command: {}", cmd.display()));
+    let (verb, target, scheme, rest) = match a[..] {
+        [verb @ ("add" | "edit"), target, scheme, ref rest @ ..] => (verb, target, scheme, rest),
+        _ => return Err(format!("unexpected table command: {}", cmd.display())),
     };
     if target != disk.id {
         return Err(format!("table command is for {target}, not {}", disk.id));
@@ -43,22 +59,47 @@ pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<AddEntry<'a
         return Err(format!("{} has a {expected} table, not {scheme}", disk.id));
     }
     let num = |s: &str| s.parse::<u64>().map_err(|_| format!("bad number {s:?}"));
-    let (start, size) = (num(start)?, num(size)?);
+    let kind_of = |k: &str| EntryKind::from_arg(k).ok_or_else(|| format!("unknown kind {k:?}"));
     let block = block(disk);
-    if start == 0 || size == 0 || start % block != 0 || size % block != 0 {
-        return Err("the new partition is not aligned to the disk's blocks".into());
-    }
-    if !matches!(start.checked_add(size), Some(end) if end <= disk.size) {
-        return Err("the new partition does not fit on the disk".into());
-    }
-    let kind = EntryKind::from_arg(kind).ok_or_else(|| format!("unknown kind {kind:?}"))?;
-    Ok(AddEntry {
-        scheme,
-        start,
-        size,
-        kind,
-        name,
-    })
+    let check = |start: u64, size: u64| {
+        if start == 0 || size == 0 || start % block != 0 || size % block != 0 {
+            return Err("the partition is not aligned to the disk's blocks".to_string());
+        }
+        if !matches!(start.checked_add(size), Some(end) if end <= disk.size) {
+            return Err("the partition does not fit on the disk".to_string());
+        }
+        Ok(())
+    };
+    let op = match (verb, rest) {
+        ("add", [start, size, kind, name]) => {
+            let (start, size) = (num(start)?, num(size)?);
+            check(start, size)?;
+            TableOp::Add {
+                start,
+                size,
+                kind: kind_of(kind)?,
+                name,
+            }
+        }
+        ("edit", [start, size, kind]) => {
+            let start = num(start)?;
+            let size = match *size {
+                "-" => None,
+                s => Some(num(s)?),
+            };
+            check(start, size.unwrap_or(block))?;
+            let kind = match *kind {
+                "-" => None,
+                k => Some(kind_of(k)?),
+            };
+            if size.is_none() && kind.is_none() {
+                return Err("the table edit changes nothing".into());
+            }
+            TableOp::Edit { start, size, kind }
+        }
+        _ => return Err(format!("unexpected table command: {}", cmd.display())),
+    };
+    Ok(TableCmd { scheme, op })
 }
 
 fn block(disk: &Disk) -> u64 {
@@ -97,9 +138,9 @@ fn random_guid() -> Result<[u8; 16], std::io::Error> {
     Ok(g)
 }
 
-/// Adds the entry described by `cmd` to the table on `disk`.
+/// Adds or changes the entry described by `cmd` in the table on `disk`.
 pub fn write_table(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolError> {
-    let entry = parse(cmd, disk).map_err(ToolError::Refused)?;
+    let parsed = parse(cmd, disk).map_err(ToolError::Refused)?;
     let b = block(disk);
     let node = format!("/dev/r{}", disk.id);
     let f = OpenOptions::new()
@@ -122,16 +163,27 @@ pub fn write_table(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolErr
         output: why,
     };
 
-    let (first, sectors) = (entry.start / b, entry.size / b);
-    match entry.scheme {
-        "MBR" => {
+    let done = match (parsed.scheme, &parsed.op) {
+        ("MBR", op) => {
             let mut sector0 = read(0, b)?;
-            let new = mbr_add(&sector0[..512], disk.size / b, first, sectors, entry.kind)
-                .map_err(failed)?;
+            let new = match *op {
+                TableOp::Add {
+                    start, size, kind, ..
+                } => mbr_add(&sector0[..512], disk.size / b, start / b, size / b, kind),
+                TableOp::Edit { start, size, kind } => mbr_edit(
+                    &sector0[..512],
+                    disk.size / b,
+                    start / b,
+                    size.map(|s| s / b),
+                    kind,
+                ),
+            }
+            .map_err(failed)?;
             sector0[..512].copy_from_slice(&new);
             write(0, &sector0)?;
+            describe(&parsed, disk)
         }
-        _ => {
+        (_, op) => {
             let primary = read(1, b)?;
             let loc = gpt_locate(&primary, b).map_err(failed)?;
             if loc.backup_lba >= disk.size / b {
@@ -141,17 +193,38 @@ pub fn write_table(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolErr
             }
             let entries = read(loc.entries_lba, loc.entries_len)?;
             let backup = read(loc.backup_lba, b)?;
-            let unique = random_guid().map_err(|e| io_error(e, "random GUID", cmd))?;
-            let up = gpt_add(
-                &primary,
-                &entries,
-                &backup,
-                first,
-                first + sectors - 1,
-                entry.kind,
-                unique,
-                entry.name,
-            )
+            let up = match *op {
+                TableOp::Add {
+                    start,
+                    size,
+                    kind,
+                    name,
+                } => {
+                    let unique = random_guid().map_err(|e| io_error(e, "random GUID", cmd))?;
+                    let first = start / b;
+                    gpt_add(
+                        &primary,
+                        &entries,
+                        &backup,
+                        first,
+                        first + size / b - 1,
+                        kind,
+                        unique,
+                        name,
+                    )
+                }
+                TableOp::Edit { start, size, kind } => {
+                    let first = start / b;
+                    gpt_edit(
+                        &primary,
+                        &entries,
+                        &backup,
+                        first,
+                        size.map(|s| first + s / b - 1),
+                        kind,
+                    )
+                }
+            }
             .map_err(failed)?;
             // Backup copy first, so the primary stays valid until the last
             // write.
@@ -159,8 +232,9 @@ pub fn write_table(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolErr
             write(up.backup_lba, &up.backup_header)?;
             write(up.entries_lba, &up.entries)?;
             write(1, &up.primary_header)?;
+            describe(&parsed, disk)
         }
-    }
+    };
     // Writes to a raw device node are not cached, and macOS answers fsync
     // on one with ENOTTY; anything else is a real error.
     if let Err(e) = f.sync_all() {
@@ -170,16 +244,50 @@ pub fn write_table(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolErr
     }
     Ok(ToolOutput {
         success: true,
-        stdout: format!(
-            "Added a {} entry at byte {} ({} bytes) to the {} table of {}",
-            entry.kind.arg(),
-            entry.start,
-            entry.size,
-            entry.scheme,
-            disk.id
-        ),
+        code: Some(0),
+        stdout: done,
         stderr: String::new(),
     })
+}
+
+fn describe(t: &TableCmd, disk: &Disk) -> String {
+    match t.op {
+        TableOp::Add {
+            start, size, kind, ..
+        } => format!(
+            "Added a {} entry at byte {start} ({size} bytes) to the {} table of {}",
+            kind.arg(),
+            t.scheme,
+            disk.id
+        ),
+        TableOp::Edit { start, size, kind } => format!(
+            "Changed the entry at byte {start} in the {} table of {}:{}{}",
+            t.scheme,
+            disk.id,
+            size.map_or(String::new(), |s| format!(" size {s} bytes")),
+            kind.map_or(String::new(), |k| format!(" type {}", k.arg())),
+        ),
+    }
+}
+
+/// Reads the first [`PROBE_LEN`] bytes of a partition, read-only, to
+/// recognise ext and NTFS file systems. Never writes.
+pub fn read_partition_start(disk: &Disk, partition: &str) -> std::io::Result<Vec<u8>> {
+    let ok = partition
+        .strip_prefix(disk.id.as_str())
+        .and_then(|r| r.strip_prefix('s'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+        && disk.partitions.iter().any(|p| p.id == partition);
+    if !ok {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{partition} is not a partition of {}", disk.id),
+        ));
+    }
+    let f = File::open(format!("/dev/r{partition}"))?;
+    let mut buf = vec![0u8; PROBE_LEN];
+    f.read_exact_at(&mut buf, 0)?;
+    Ok(buf)
 }
 
 /// Reads the first block of a whole disk (where the MBR lives), read-only,

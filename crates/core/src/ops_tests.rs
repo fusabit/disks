@@ -758,3 +758,66 @@ fn operations_have_a_stable_json_shape() {
             .unwrap();
     assert_eq!(t, new_table(TableScheme::Mbr));
 }
+
+#[test]
+fn ext4_and_ntfs_names_follow_their_limits() {
+    assert_eq!(
+        NewFs::Ext4.normalise_name("linux-data").unwrap(),
+        "linux-data"
+    );
+    assert!(NewFs::Ext4
+        .normalise_name("seventeen-chars-x")
+        .unwrap_err()
+        .contains("16 bytes"));
+    assert!(
+        NewFs::Ext4.normalise_name("ÄÄÄÄÄÄÄÄÄ").is_err(),
+        "9 × 2 bytes"
+    );
+    assert_eq!(
+        NewFs::Ntfs.normalise_name("Windows Data").unwrap(),
+        "Windows Data"
+    );
+    assert!(NewFs::Ntfs
+        .normalise_name(&"x".repeat(33))
+        .unwrap_err()
+        .contains("32"));
+    assert!(NewFs::Ntfs.normalise_name("a*b").is_err());
+    assert!(NewFs::Ext4.bundled() && NewFs::Ntfs.bundled() && !NewFs::Exfat.bundled());
+}
+
+#[test]
+fn ext4_and_ntfs_can_be_resized_with_known_limits() {
+    for fs in [FsKind::Ext4, FsKind::Ntfs] {
+        let mut d = test_image();
+        d.partitions[2].fs = fs;
+        d.partitions[2].resize_limits = None;
+        let p = plan(
+            &inv(vec![d.clone()]),
+            &[resize("disk5s3", 300 * MIB)],
+            RELEASE,
+        );
+        assert!(err(&p).contains("space in use"), "{}", err(&p));
+        d.partitions[2].resize_limits = Some(ResizeLimits {
+            min: 50 * MIB,
+            max: 0,
+        });
+        let p = plan(&inv(vec![d]), &[resize("disk5s3", 300 * MIB)], RELEASE);
+        assert!(p.error.is_none(), "{fs:?}: {:?}", p.error);
+    }
+}
+
+#[test]
+fn ext4_and_ntfs_partitions_can_be_created_on_mbr() {
+    let mut d = test_image();
+    d.scheme = PartitionScheme::Mbr;
+    d.partitions.remove(0);
+    let off = trailing_free_offset();
+    for fs in [NewFs::Ext4, NewFs::Ntfs] {
+        let p = plan(
+            &inv(vec![d.clone()]),
+            &[create(off, 200 * MIB, fs, "LIN")],
+            RELEASE,
+        );
+        assert!(p.error.is_none(), "{fs:?}: {:?}", p.error);
+    }
+}

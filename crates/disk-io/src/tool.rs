@@ -1,6 +1,7 @@
-//! Runs the commands `core` generates (`diskutil`, and our own table
-//! writer in [`crate::raw`]). This is the only place in Fusabit Disks that
-//! starts a program which changes a disk.
+//! Runs the commands `core` generates (`diskutil`, the file-system tools
+//! bundled in the app, and our own table writer in [`crate::raw`]). This
+//! is the only place in Fusabit Disks that starts a program which changes
+//! a disk.
 //!
 //! Every command is checked again here, independently of `core`:
 //! - only known subcommands, with the expected read/write kind;
@@ -8,12 +9,15 @@
 //! - writes are refused on protected disks;
 //! - writes to physical disks are refused when the policy says images only
 //!   (`FUSABIT_IMAGES_ONLY=1`);
-//! - nothing runs that still refers to a not-yet-created partition.
+//! - nothing runs that still refers to a not-yet-created partition;
+//! - bundled tools run only from inside the app bundle (never `PATH`), on
+//!   exactly one raw partition device of the target disk, never on a
+//!   whole disk.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use fusabit_core::commands::{Program, ToolCommand};
+use fusabit_core::commands::{device_target, FsTool, Program, ToolCommand};
 use fusabit_core::ops::Policy;
 use fusabit_core::Disk;
 
@@ -21,6 +25,8 @@ use fusabit_core::Disk;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutput {
     pub success: bool,
+    /// Exit code, when the program exited normally.
+    pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -67,7 +73,7 @@ impl std::fmt::Display for ToolError {
                  (the privileged helper is still to come). Nothing was changed.\n{command}\n{output}"
             ),
             ToolError::Failed { command, output } => write!(f, "{command} failed:\n{output}"),
-            ToolError::Io(e) => write!(f, "could not start diskutil: {e}"),
+            ToolError::Io(e) => write!(f, "could not start the tool: {e}"),
         }
     }
 }
@@ -79,18 +85,64 @@ impl std::error::Error for ToolError {}
 /// and must pass the same checks.
 fn subcommand_writes(program: Program, args: &[String]) -> Option<bool> {
     let first = args.first()?.as_str();
-    if program == Program::PartitionTable {
-        return (first == "add").then_some(true);
+    match program {
+        Program::PartitionTable => return matches!(first, "add" | "edit").then_some(true),
+        Program::Bundled(tool) => return bundled_writes(tool, args),
+        Program::Diskutil => {}
     }
     Some(match first {
         "verifyVolume" | "verifyDisk" => false,
         "eraseDisk" | "partitionDisk" | "addPartition" | "eraseVolume" | "repairVolume"
-        | "repairDisk" | "resizeVolume" | "unmountDisk" | "mountDisk" => true,
+        | "repairDisk" | "resizeVolume" | "unmountDisk" | "mountDisk" | "unmount" | "mount" => true,
         "apfs" => match args.get(1).map(String::as_str) {
             Some("deleteContainer" | "resizeContainer") => true,
             _ => return None,
         },
         _ => return None,
+    })
+}
+
+/// Whether a bundled tool's arguments read or write, by the flags that
+/// select its read-only modes.
+fn bundled_writes(tool: FsTool, args: &[String]) -> Option<bool> {
+    let has = |f: &str| args.iter().any(|a| a == f);
+    Some(match tool {
+        FsTool::Mke2fs | FsTool::Mkntfs | FsTool::Tune2fs => true,
+        FsTool::E2fsck if has("-n") && !has("-y") && !has("-p") => false,
+        FsTool::E2fsck if has("-y") && !has("-n") => true,
+        FsTool::E2fsck => return None,
+        FsTool::Resize2fs => !has("-P"),
+        FsTool::Ntfsresize => !(has("-i") || has("--info") || has("-n") || has("--no-action")),
+        FsTool::Ntfsfix => !has("-n"),
+        // `ntfslabel <device>` prints the label; with a new label it writes.
+        FsTool::Ntfslabel => args.len() > 1,
+    })
+}
+
+/// Where the bundled tools are: `Contents/Helpers/fs-tools/` next to the
+/// app's executable (`Contents/MacOS/`). Development builds that run
+/// outside a bundle (`tauri dev`, tests) use `target/fs-tools/bin/` from
+/// `scripts/build-fs-tools.sh`. Never `PATH`, Homebrew or MacPorts.
+pub fn bundled_tool_path(tool: FsTool) -> Result<std::path::PathBuf, ToolError> {
+    let exe = std::env::current_exe().map_err(ToolError::Io)?;
+    let mut candidates = Vec::new();
+    if let Some(macos) = exe.parent() {
+        candidates.push(macos.join("../Helpers/fs-tools").join(tool.file_name()));
+    }
+    if cfg!(debug_assertions) {
+        candidates.push(
+            std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../target/fs-tools/bin"
+            ))
+            .join(tool.file_name()),
+        );
+    }
+    candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        ToolError::Refused(format!(
+            "{} is missing from the app bundle (run scripts/build-fs-tools.sh and rebuild)",
+            tool.file_name()
+        ))
     })
 }
 
@@ -140,9 +192,25 @@ pub fn check(cmd: &ToolCommand, disk: &Disk, policy: Policy) -> Result<(), ToolE
         Some(_) => {}
     }
     for a in &cmd.args {
-        let id = a.strip_prefix("/dev/").unwrap_or(a);
+        let id = device_target(a).unwrap_or(a);
         if is_device_id(id) && !belongs_to(disk, id) {
             return refuse(format!("{id} is not part of {}", disk.id));
+        }
+    }
+    if let Program::Bundled(tool) = cmd.program {
+        // Exactly one device: a raw partition of this disk, never the
+        // whole disk (that would overwrite the partition table).
+        let devices: Vec<&String> = cmd.args.iter().filter(|a| a.starts_with("/dev/")).collect();
+        let [dev] = devices[..] else {
+            return refuse(format!("{} needs exactly one device", tool.file_name()));
+        };
+        let part = device_target(dev).unwrap_or("");
+        let is_partition = disk.partitions.iter().any(|p| p.id == part);
+        if !is_partition {
+            return refuse(format!("{dev} is not a partition of {}", disk.id));
+        }
+        if cmd.args.iter().any(|a| a.contains('\0')) {
+            return refuse("unexpected argument".into());
         }
     }
     if cmd.writes {
@@ -178,15 +246,27 @@ fn needs_admin(text: &str) -> bool {
 /// error.
 pub fn run(cmd: &ToolCommand, disk: &Disk, policy: Policy) -> Result<ToolOutput, ToolError> {
     check(cmd, disk, policy)?;
-    let Some(path) = cmd.program.path() else {
-        #[cfg(unix)]
-        return crate::raw::write_table(cmd, disk);
-        #[cfg(not(unix))]
-        return Err(ToolError::Refused(
-            "table writes are not supported here yet".into(),
-        ));
+    let path = match cmd.program {
+        Program::Diskutil => std::path::PathBuf::from(cmd.program.path().unwrap_or_default()),
+        Program::Bundled(tool) => bundled_tool_path(tool)?,
+        Program::PartitionTable => {
+            #[cfg(unix)]
+            return crate::raw::write_table(cmd, disk);
+            #[cfg(not(unix))]
+            return Err(ToolError::Refused(
+                "table writes are not supported here yet".into(),
+            ));
+        }
     };
-    let mut child = Command::new(path)
+    let mut command = Command::new(&path);
+    if matches!(cmd.program, Program::Bundled(_)) {
+        // No inherited search path, config or locale for the bundled tools.
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("LANG", "C");
+    }
+    let mut child = command
         .args(&cmd.args)
         .stdin(if cmd.stdin.is_some() {
             Stdio::piped()
@@ -201,8 +281,10 @@ pub fn run(cmd: &ToolCommand, disk: &Disk, policy: Policy) -> Result<ToolOutput,
         stdin.write_all(input.as_bytes()).map_err(ToolError::Io)?;
     }
     let out = child.wait_with_output().map_err(ToolError::Io)?;
+    let code = out.status.code();
     let output = ToolOutput {
-        success: out.status.success(),
+        success: code.is_some_and(|c| cmd.ok_exit.contains(&c)),
+        code,
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     };
@@ -282,6 +364,7 @@ mod tests {
             disk: "disk5".into(),
             writes,
             optional: false,
+            ok_exit: &[0],
         }
     }
 
@@ -499,6 +582,97 @@ mod tests {
         );
         assert!(p(&["add", "disk5", "GPT", "1048576", "1048576", "zfs", "X"]).is_err());
         assert!(p(&["add", "disk6", "GPT", "1048576", "1048576", "basic", "X"]).is_err());
+    }
+
+    fn bundled(tool: FsTool, writes: bool, args: &[&str]) -> ToolCommand {
+        ToolCommand {
+            program: Program::Bundled(tool),
+            ..cmd(writes, args)
+        }
+    }
+
+    fn with_ext4() -> Disk {
+        let mut d = image();
+        let mut p = d.partitions[0].clone();
+        p.id = "disk5s2".into();
+        p.apfs_container = None;
+        p.fs = fusabit_core::FsKind::Ext4;
+        d.partitions.push(p);
+        d
+    }
+
+    #[test]
+    fn bundled_tools_run_on_one_partition_of_the_disk() {
+        let d = with_ext4();
+        let ok = |t, w, a: &[&str]| check(&bundled(t, w, a), &d, DEV).unwrap();
+        ok(
+            FsTool::Mke2fs,
+            true,
+            &["-F", "-q", "-t", "ext4", "-L", "X", "/dev/rdisk5s2"],
+        );
+        ok(FsTool::E2fsck, false, &["-f", "-n", "/dev/rdisk5s2"]);
+        ok(FsTool::Resize2fs, false, &["-P", "/dev/rdisk5s2"]);
+        ok(FsTool::Ntfsresize, false, &["-i", "-P", "/dev/rdisk5s2"]);
+        ok(FsTool::Ntfslabel, false, &["/dev/rdisk5s2"]);
+        // Never the whole disk, another disk, or no / two devices.
+        let whole = bundled(FsTool::Mke2fs, true, &["-F", "/dev/rdisk5"]);
+        assert!(refused(check(&whole, &d, DEV)).contains("not a partition"));
+        let other = bundled(FsTool::Mkntfs, true, &["-F", "/dev/rdisk4s1"]);
+        assert_eq!(
+            refused(check(&other, &d, DEV)),
+            "disk4s1 is not part of disk5"
+        );
+        assert!(check(&bundled(FsTool::Mke2fs, true, &["-F"]), &d, DEV).is_err());
+        let two = bundled(FsTool::Mke2fs, true, &["/dev/rdisk5s1", "/dev/rdisk5s2"]);
+        assert!(check(&two, &d, DEV).is_err());
+    }
+
+    #[test]
+    fn bundled_tools_read_or_write_by_their_flags() {
+        let d = with_ext4();
+        let bad = |t, w, a: &[&str]| assert!(check(&bundled(t, w, a), &d, DEV).is_err(), "{a:?}");
+        // A write disguised as a read is refused, and the other way round.
+        bad(FsTool::E2fsck, false, &["-f", "-y", "/dev/rdisk5s2"]);
+        bad(FsTool::E2fsck, false, &["-f", "/dev/rdisk5s2"]);
+        bad(FsTool::Resize2fs, false, &["/dev/rdisk5s2"]);
+        bad(FsTool::Ntfslabel, false, &["/dev/rdisk5s2", "NEW"]);
+        bad(FsTool::Ntfsfix, false, &["/dev/rdisk5s2"]);
+        bad(FsTool::Ntfsfix, true, &["-n", "/dev/rdisk5s2"]);
+        // Writes on a physical disk are refused in images-only mode.
+        let mut usb = with_ext4();
+        usb.is_virtual = false;
+        usb.bus = Some("USB".into());
+        let mk = bundled(FsTool::Mke2fs, true, &["-F", "/dev/rdisk5s2"]);
+        assert!(refused(check(&mk, &usb, DEV)).contains("FUSABIT_IMAGES_ONLY"));
+        check(&mk, &usb, RELEASE).unwrap();
+    }
+
+    #[test]
+    fn table_edits_are_validated() {
+        let mut d = image();
+        d.size = 2_147_483_648;
+        let p = |args: &[&str]| crate::raw::parse(&table(args), &d).map(|_| ());
+        p(&["edit", "disk5", "GPT", "1048576", "-", "linux"]).unwrap();
+        p(&["edit", "disk5", "GPT", "1048576", "2097152", "-"]).unwrap();
+        assert!(p(&["edit", "disk5", "GPT", "1048576", "-", "-"])
+            .unwrap_err()
+            .contains("nothing"));
+        assert!(p(&["edit", "disk5", "GPT", "1048576", "3000", "-"]).is_err());
+        assert!(p(&["edit", "disk5", "GPT", "1048576", "4294967296", "-"])
+            .unwrap_err()
+            .contains("does not fit"));
+        assert!(p(&["edit", "disk5", "GPT", "1048576", "-"]).is_err());
+        let edit = table(&["edit", "disk5", "GPT", "1048576", "-", "linux"]);
+        check(&edit, &d, DEV).unwrap();
+    }
+
+    #[test]
+    fn bundled_tools_are_never_taken_from_path() {
+        // Resolved inside the bundle or the build output, by absolute path.
+        if let Ok(p) = bundled_tool_path(FsTool::Mke2fs) {
+            assert!(p.is_absolute());
+            assert!(p.to_string_lossy().contains("fs-tools"));
+        }
     }
 
     #[test]

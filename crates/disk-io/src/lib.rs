@@ -8,8 +8,11 @@
 //! the only way this program starts a tool that changes a disk, and by our
 //! own partition-table writer ([`raw`]) for table changes `diskutil` can't
 //! make. Discovery uses read-only `diskutil` queries in the `platform`
-//! crate and never opens a device.
+//! crate and never opens a device; recognising ext and NTFS partitions
+//! (reading their first bytes) happens here, in [`probe`].
 
+#[cfg(unix)]
+pub mod probe;
 #[cfg(unix)]
 pub mod raw;
 pub mod tool;

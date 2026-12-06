@@ -56,7 +56,10 @@ async fn blocking<T: Send + 'static>(
 
 #[cfg(target_os = "macos")]
 fn discover() -> Result<Inventory, String> {
-    fusabit_platform::discover().map_err(|e| e.to_string())
+    let mut inv = fusabit_platform::discover().map_err(|e| e.to_string())?;
+    // ext and NTFS: names, space in use and resize limits (read-only).
+    fusabit_disk_io::probe::enrich(&mut inv);
+    Ok(inv)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -182,7 +185,7 @@ fn check_each_partition(
     table.output = verify_disk.output;
     let mut items = vec![table];
     for p in &d.partitions {
-        if check::macos_can_verify(p.fs) {
+        if check::can_verify(p.fs) {
             items.push(verify_item(d, Some(p)));
         } else {
             items.push(not_checked(p));
@@ -207,7 +210,7 @@ async fn check_for_errors(disk: String, partition: Option<String>) -> Result<Che
                 .iter()
                 .find(|p| p.id == id)
                 .ok_or_else(|| format!("{id} is no longer there. Refresh and try again."))?;
-            let item = if check::macos_can_verify(p.fs) {
+            let item = if check::can_verify(p.fs) {
                 verify_item(d, Some(p))
             } else {
                 not_checked(p)
@@ -349,12 +352,12 @@ fn apply(
             let cmds =
                 commands::for_operation(&op, &disk, &ops::current_layout(&disk)).map_err(refuse)?;
             for mut cmd in cmds {
-                if let Some((arg, offset)) = cmd.offset_placeholder() {
+                if let Some((_, offset)) = cmd.offset_placeholder() {
                     // A partition an earlier command of this step created:
                     // wait for macOS to list it, then use its identifier.
                     let (fresh, id) = wait_for_partition(&disk.id, offset).map_err(refuse)?;
                     disk = fresh;
-                    cmd.args[arg] = id;
+                    cmd.resolve_placeholder(offset, &id);
                 }
                 report.commands.push(cmd.display());
                 match diskio::run(&cmd, &disk, policy) {

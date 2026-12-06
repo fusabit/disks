@@ -74,18 +74,12 @@ pub fn volume_status(success: bool, output: &str) -> CheckStatus {
     disk_status(success, output)
 }
 
-/// File systems macOS has no checker for; `verifyVolume` is not even run.
-pub fn macos_can_verify(fs: FsKind) -> bool {
+/// False for file systems neither macOS nor our bundled tools can check
+/// (ext2/3/4 use `e2fsck`, NTFS `ntfsfix`; see `commands::verify`).
+pub fn can_verify(fs: FsKind) -> bool {
     !matches!(
         fs,
-        FsKind::Ext2
-            | FsKind::Ext3
-            | FsKind::Ext4
-            | FsKind::Btrfs
-            | FsKind::Xfs
-            | FsKind::LinuxSwap
-            | FsKind::Unallocated
-            | FsKind::Unknown
+        FsKind::Btrfs | FsKind::Xfs | FsKind::LinuxSwap | FsKind::Unallocated | FsKind::Unknown
     )
 }
 
@@ -194,8 +188,8 @@ pub fn message_for(status: CheckStatus, output: &str) -> String {
         CheckStatus::Ok => NO_PROBLEMS.into(),
         CheckStatus::NotChecked => NOT_CHECKED_FS.into(),
         CheckStatus::Problems => last_error_line(output)
-            .map(|l| format!("macOS reported problems: {l}"))
-            .unwrap_or_else(|| "macOS reported problems, or could not finish the check.".into()),
+            .map(|l| format!("Problems found: {l}"))
+            .unwrap_or_else(|| "Problems found, or the check could not finish.".into()),
     }
 }
 

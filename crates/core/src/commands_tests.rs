@@ -183,3 +183,234 @@ fn mount_after_a_table_write_is_optional() {
     assert!(cmds.iter().all(|c| c.writes));
     assert!(cmds[3].optional && !cmds[0].optional && !cmds[2].optional);
 }
+
+// ---------------------------------------------------------- ext4 / NTFS
+
+fn shown(cmds: &[ToolCommand]) -> Vec<String> {
+    cmds.iter().map(ToolCommand::display).collect()
+}
+
+/// The test disk with its exFAT partition turned into `fs`.
+fn disk_with(fs: FsKind) -> Disk {
+    let mut d = disk();
+    d.partitions[1].fs = fs;
+    d
+}
+
+#[test]
+fn create_ext4_and_ntfs_writes_the_entry_then_makes_the_file_system() {
+    let d = disk();
+    let before = current_layout(&d);
+    let free = 600_020_480 + 500_000_000;
+    let create = |fs, name: &str| Operation::CreatePartition {
+        disk: "disk5".into(),
+        offset: free,
+        size: 300 * MIB,
+        fs,
+        name: name.into(),
+    };
+    let start = free.div_ceil(MIB) * MIB;
+    let ext = for_operation(&create(NewFs::Ext4, "LINUX"), &d, &before).unwrap();
+    assert_eq!(
+        shown(&ext),
+        vec![
+            "diskutil unmountDisk disk5".to_string(),
+            format!(
+                "fusabit-write-table add disk5 GPT {start} {} linux LINUX",
+                300 * MIB
+            ),
+            format!("mke2fs -F -q -t ext4 -L LINUX /dev/r<partition at byte {start}>"),
+            "diskutil mountDisk disk5".to_string(),
+        ]
+    );
+    assert_eq!(ext[2].program, Program::Bundled(FsTool::Mke2fs));
+    assert_eq!(ext[2].offset_placeholder(), Some((6, start)));
+    assert_eq!(device_target("/dev/rdisk5s2"), Some("disk5s2"));
+    assert_eq!(device_target("/dev/disk5s2"), Some("disk5s2"));
+    assert_eq!(
+        device_target("/dev/<partition at byte 5>"),
+        Some("<partition at byte 5>")
+    );
+    assert_eq!(device_target("disk5s2"), None);
+
+    let ntfs = for_operation(&create(NewFs::Ntfs, "WIN"), &d, &before).unwrap();
+    assert_eq!(ntfs[1].args[5], "basic");
+    assert_eq!(
+        ntfs[2].display(),
+        format!(
+            "mkntfs -Q -F -s 512 -p {} -H 255 -S 63 -L WIN /dev/<partition at byte {start}>",
+            start / 512
+        )
+    );
+}
+
+#[test]
+fn resolving_a_device_placeholder_keeps_the_device_prefix() {
+    let mut c = ToolCommand::bundled(
+        "disk5",
+        FsTool::Mke2fs,
+        true,
+        &["-L", "X", &device(&offset_placeholder(1_048_576))],
+    );
+    assert!(c.has_placeholder());
+    c.resolve_placeholder(1_048_576, "disk5s3");
+    assert_eq!(c.args[2], "/dev/rdisk5s3");
+    assert!(!c.has_placeholder());
+}
+
+#[test]
+fn format_as_ext4_sets_the_linux_type_first() {
+    let d = disk();
+    let op = Operation::FormatPartition {
+        disk: "disk5".into(),
+        partition: "disk5s2".into(),
+        offset: None,
+        fs: NewFs::Ext4,
+        name: "DATA".into(),
+    };
+    assert_eq!(
+        shown(&for_operation(&op, &d, &current_layout(&d)).unwrap()),
+        vec![
+            "diskutil unmountDisk disk5",
+            "fusabit-write-table edit disk5 GPT 600020480 - linux",
+            "mke2fs -F -q -t ext4 -L DATA /dev/r<partition at byte 600020480>",
+            "diskutil mountDisk disk5",
+        ]
+    );
+    // An APFS store loses its container first.
+    let apfs = Operation::FormatPartition {
+        disk: "disk5".into(),
+        partition: "disk5s1".into(),
+        offset: None,
+        fs: NewFs::Ntfs,
+        name: "WIN".into(),
+    };
+    let cmds = for_operation(&apfs, &d, &current_layout(&d)).unwrap();
+    assert_eq!(cmds[0].display(), "diskutil apfs deleteContainer disk6 WIN");
+    assert_eq!(
+        cmds[2].display(),
+        "fusabit-write-table edit disk5 GPT 20480 - basic"
+    );
+}
+
+fn resize_cmds(fs: FsKind, size: u64) -> Vec<String> {
+    let d = disk_with(fs);
+    let op = Operation::ResizePartition {
+        disk: "disk5".into(),
+        partition: "disk5s2".into(),
+        offset: None,
+        size,
+    };
+    shown(&for_operation(&op, &d, &current_layout(&d)).unwrap())
+}
+
+#[test]
+fn growing_ext4_moves_the_entry_then_fills_it() {
+    assert_eq!(
+        resize_cmds(FsKind::Ext4, 600 * MIB),
+        vec![
+            "diskutil unmountDisk disk5".to_string(),
+            format!(
+                "fusabit-write-table edit disk5 GPT 600020480 {} -",
+                600 * MIB
+            ),
+            "e2fsck -f -y /dev/r<partition at byte 600020480>".to_string(),
+            "resize2fs /dev/r<partition at byte 600020480>".to_string(),
+            "diskutil mountDisk disk5".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn shrinking_ext4_shrinks_the_file_system_first() {
+    assert_eq!(
+        resize_cmds(FsKind::Ext4, 300 * MIB),
+        vec![
+            "diskutil unmountDisk disk5".to_string(),
+            "e2fsck -f -y /dev/rdisk5s2".to_string(),
+            "resize2fs /dev/rdisk5s2 307200K".to_string(),
+            format!(
+                "fusabit-write-table edit disk5 GPT 600020480 {} -",
+                300 * MIB
+            ),
+            "diskutil mountDisk disk5".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn ntfs_resize_answers_the_prompt_in_both_directions() {
+    let grow = resize_cmds(FsKind::Ntfs, 600 * MIB);
+    assert_eq!(
+        grow[2],
+        "printf 'y\\n' | ntfsresize -P /dev/<partition at byte 600020480>"
+    );
+    let shrink = resize_cmds(FsKind::Ntfs, 300 * MIB);
+    assert_eq!(
+        shrink[1],
+        format!(
+            "printf 'y\\n' | ntfsresize -P -s {} /dev/disk5s2",
+            300 * MIB
+        )
+    );
+    assert!(shrink[2].starts_with("fusabit-write-table edit"));
+}
+
+#[test]
+fn e2fsck_counts_corrected_errors_as_success() {
+    let d = disk_with(FsKind::Ext4);
+    let repair = Operation::Repair {
+        disk: "disk5".into(),
+        partition: Some("disk5s2".into()),
+        offset: None,
+    };
+    let cmds = for_operation(&repair, &d, &current_layout(&d)).unwrap();
+    assert_eq!(cmds[0].display(), "e2fsck -f -y /dev/rdisk5s2");
+    assert_eq!(cmds[0].ok_exit, &[0, 1]);
+}
+
+#[test]
+fn ntfs_repair_unmounts_around_ntfsfix() {
+    let d = disk_with(FsKind::Ntfs);
+    let repair = Operation::Repair {
+        disk: "disk5".into(),
+        partition: Some("disk5s2".into()),
+        offset: None,
+    };
+    let cmds = for_operation(&repair, &d, &current_layout(&d)).unwrap();
+    assert_eq!(
+        shown(&cmds),
+        vec![
+            "diskutil unmount disk5s2",
+            "ntfsfix /dev/disk5s2",
+            "diskutil mount disk5s2"
+        ]
+    );
+    assert!(cmds[0].optional && !cmds[1].optional && cmds[2].optional);
+}
+
+#[test]
+fn checks_and_limits_of_ext4_and_ntfs_are_read_only() {
+    let ext = disk_with(FsKind::Ext4);
+    let c = verify(&ext, Some("disk5s2"));
+    assert_eq!(c.display(), "e2fsck -f -n /dev/rdisk5s2");
+    assert!(!c.writes);
+    let l = fs_limits(&ext, "disk5s2").unwrap();
+    assert_eq!(l.display(), "resize2fs -P /dev/rdisk5s2");
+    assert!(!l.writes);
+
+    let ntfs = disk_with(FsKind::Ntfs);
+    assert_eq!(
+        verify(&ntfs, Some("disk5s2")).display(),
+        "ntfsfix -n /dev/rdisk5s2"
+    );
+    assert_eq!(
+        fs_limits(&ntfs, "disk5s2").unwrap().display(),
+        "ntfsresize -i -P /dev/disk5s2"
+    );
+    assert_eq!(
+        ntfs_label(&ntfs, "disk5s2").display(),
+        "ntfslabel /dev/rdisk5s2"
+    );
+    assert!(fs_limits(&disk(), "disk5s2").is_none());
+}

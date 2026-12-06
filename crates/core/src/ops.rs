@@ -39,6 +39,10 @@ pub enum NewFs {
     Exfat,
     Fat32,
     HfsPlus,
+    /// Made with the bundled e2fsprogs (`mke2fs`).
+    Ext4,
+    /// Made with the bundled ntfs-3g tools (`mkntfs`).
+    Ntfs,
 }
 
 impl NewFs {
@@ -48,7 +52,14 @@ impl NewFs {
             NewFs::Exfat => FsKind::Exfat,
             NewFs::Fat32 => FsKind::Fat32,
             NewFs::HfsPlus => FsKind::HfsPlus,
+            NewFs::Ext4 => FsKind::Ext4,
+            NewFs::Ntfs => FsKind::Ntfs,
         }
+    }
+
+    /// True for the file systems our bundled tools make (not diskutil).
+    pub fn bundled(self) -> bool {
+        matches!(self, NewFs::Ext4 | NewFs::Ntfs)
     }
 
     /// Smallest partition we offer for this file system.
@@ -58,6 +69,8 @@ impl NewFs {
             NewFs::Exfat => 8 * MIB,
             NewFs::Fat32 => 40 * MIB,
             NewFs::HfsPlus => 16 * MIB,
+            NewFs::Ext4 => 16 * MIB,
+            NewFs::Ntfs => 16 * MIB,
         }
     }
 
@@ -100,6 +113,16 @@ impl NewFs {
             }
             NewFs::Apfs | NewFs::HfsPlus if name.chars().count() > 255 => {
                 Err("The name can have at most 255 characters.".into())
+            }
+            // ext labels are 16 bytes of UTF-8.
+            NewFs::Ext4 if name.len() > 16 => {
+                Err("ext4 names can have at most 16 bytes (16 plain letters or digits).".into())
+            }
+            NewFs::Ntfs if name.encode_utf16().count() > 32 => {
+                Err("NTFS names can have at most 32 characters.".into())
+            }
+            NewFs::Ntfs if name.chars().any(|c| "\\*?\"<>|".contains(c)) => {
+                Err("NTFS names can't contain \\ * ? \" < > or |.".into())
             }
             _ => Ok(name.to_string()),
         }
@@ -543,6 +566,8 @@ pub fn safe_minimum(os_minimum: u64) -> u64 {
 fn resize_unsupported(fs: FsKind) -> Option<String> {
     match fs {
         FsKind::Apfs | FsKind::HfsPlus => None,
+        // With the bundled resize2fs and ntfsresize.
+        FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 | FsKind::Ntfs => None,
         FsKind::Exfat | FsKind::Fat32 | FsKind::Fat16 | FsKind::Fat12 => Some(format!(
             "{} partitions can't be resized yet: macOS's diskutil does not support it.",
             fs.label()
@@ -589,9 +614,12 @@ fn resize_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(u64, u64, u64)
             _ => {}
         }
     }
-    let limits = p.resize_limits.ok_or(
-        "macOS did not report how far this partition can be resized. Rescan and try again.",
-    )?;
+    let limits = p.resize_limits.ok_or(match p.fs {
+        FsKind::Apfs | FsKind::HfsPlus => {
+            "macOS did not report how far this partition can be resized. Rescan and try again."
+        }
+        _ => "The space in use on this partition could not be read, so it can't be resized safely. Rescan and try again.",
+    })?;
     let current = sim.regions[idx].size;
     let min = safe_minimum(limits.min).min(current);
     let following = match sim.regions.get(idx + 1) {

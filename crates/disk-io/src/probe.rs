@@ -1,0 +1,83 @@
+//! Recognises ext2/3/4 and NTFS partitions that macOS can't name, by
+//! reading their first bytes, and asks the bundled tools (read-only) for
+//! the label, the space in use and how far they can shrink.
+//!
+//! Only partitions of unprotected disks are probed; nothing is written.
+//! Partitions that can't be read (a physical disk without administrator
+//! rights) keep what macOS reported.
+
+use fusabit_core::commands;
+use fusabit_core::ops::Policy;
+use fusabit_core::probe::{self, parse_ext};
+use fusabit_core::{partition_display_name, Disk, FsKind, Inventory, Partition};
+
+use crate::raw::read_partition_start;
+use crate::tool;
+
+fn worth_probing(p: &Partition) -> bool {
+    p.apfs_container.is_none()
+        && !matches!(p.fs, FsKind::EfiSystem | FsKind::Recovery | FsKind::Apfs)
+        && (p.filesystem.is_none()
+            || matches!(
+                p.fs,
+                FsKind::Ntfs | FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4
+            ))
+}
+
+/// Runs a read-only bundled tool query and returns its output.
+fn query(cmd: Option<commands::ToolCommand>, disk: &Disk) -> Option<String> {
+    let cmd = cmd?;
+    debug_assert!(!cmd.writes);
+    let out = tool::run(&cmd, disk, Policy::from_images_only(Some("1"))).ok()?;
+    out.success.then(|| out.text())
+}
+
+pub fn enrich(inv: &mut Inventory) {
+    for d in &mut inv.disks {
+        if d.protection.is_protected {
+            continue;
+        }
+        for i in 0..d.partitions.len() {
+            if !worth_probing(&d.partitions[i]) {
+                continue;
+            }
+            let Ok(start) = read_partition_start(d, &d.partitions[i].id) else {
+                continue;
+            };
+            if let Some(info) = parse_ext(&start) {
+                d.partitions[i].fs = info.kind;
+                let id = d.partitions[i].id.clone();
+                let min = query(commands::fs_limits(d, &id), d)
+                    .and_then(|o| probe::resize2fs_minimum(&o, info.block_size));
+                let p = &mut d.partitions[i];
+                p.volume_name = info.label.clone().or(p.volume_name.take());
+                p.free_space = p.free_space.or(Some(info.free()));
+                p.resize_limits = min.map(|m| probe::limits(m, p.size));
+            } else if probe::is_ntfs(&start) {
+                d.partitions[i].fs = FsKind::Ntfs;
+                let id = d.partitions[i].id.clone();
+                let label = query(Some(commands::ntfs_label(d, &id)), d)
+                    .and_then(|o| probe::parse_ntfs_label(&o));
+                let size = d.partitions[i].size;
+                let minimum = match d.partitions[i].free_space {
+                    // Mounted by macOS (read-only): it reports the free
+                    // space, and keeps the block device busy.
+                    Some(free) => Some(size.saturating_sub(free)),
+                    None => query(commands::fs_limits(d, &id), d)
+                        .and_then(|o| probe::parse_ntfsresize_info(&o))
+                        .map(|info| info.minimum),
+                };
+                let p = &mut d.partitions[i];
+                p.volume_name = p.volume_name.take().or(label);
+                if let Some(min) = minimum {
+                    p.free_space = p.free_space.or(Some(size.saturating_sub(min)));
+                    p.resize_limits = Some(probe::limits(min, size));
+                }
+            } else {
+                continue;
+            }
+            let p = &mut d.partitions[i];
+            p.display_name = partition_display_name(p.volume_name.as_deref(), p.fs, false);
+        }
+    }
+}

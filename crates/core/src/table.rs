@@ -8,14 +8,16 @@
 //! it was; both GPT copies (primary and backup) and their checksums are
 //! updated together.
 
-/// What the new partition will hold; decides the partition type.
+/// What a partition holds; decides its partition type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
-    /// exFAT, FAT32 and NTFS: "basic data" (GPT), 0x07 or 0x0C (MBR).
+    /// exFAT and NTFS: "basic data" (GPT), 0x07 (MBR).
     BasicData,
     Fat32,
     Apfs,
     HfsPlus,
+    /// ext2/3/4: "Linux filesystem" (GPT), 0x83 (MBR).
+    Linux,
 }
 
 impl EntryKind {
@@ -25,6 +27,7 @@ impl EntryKind {
             EntryKind::Fat32 => "fat32",
             EntryKind::Apfs => "apfs",
             EntryKind::HfsPlus => "hfsplus",
+            EntryKind::Linux => "linux",
         }
     }
 
@@ -34,6 +37,7 @@ impl EntryKind {
             "fat32" => EntryKind::Fat32,
             "apfs" => EntryKind::Apfs,
             "hfsplus" => EntryKind::HfsPlus,
+            "linux" => EntryKind::Linux,
             _ => return None,
         })
     }
@@ -43,6 +47,7 @@ impl EntryKind {
             EntryKind::BasicData | EntryKind::Fat32 => "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7",
             EntryKind::Apfs => "7C3457EF-0000-11AA-AA11-00306543ECAC",
             EntryKind::HfsPlus => "48465300-0000-11AA-AA11-00306543ECAC",
+            EntryKind::Linux => "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
         })
         .expect("valid constant GUID")
     }
@@ -52,6 +57,7 @@ impl EntryKind {
             EntryKind::BasicData => Some(0x07),
             EntryKind::Fat32 => Some(0x0C),
             EntryKind::HfsPlus => Some(0xAF),
+            EntryKind::Linux => Some(0x83),
             // APFS needs GPT (macOS refuses it on MBR).
             EntryKind::Apfs => None,
         }
@@ -150,6 +156,56 @@ pub fn mbr_add(
     e[4] = type_byte;
     e[5..8].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
     e[8..12].copy_from_slice(&(start as u32).to_le_bytes());
+    e[12..16].copy_from_slice(&(sectors as u32).to_le_bytes());
+    Ok(out)
+}
+
+/// Changes the entry that starts at block `start`: its size (the start
+/// stays) and/or its type. Returns the new sector 0.
+pub fn mbr_edit(
+    sector0: &[u8],
+    disk_sectors: u64,
+    start: u64,
+    new_sectors: Option<u64>,
+    kind: Option<EntryKind>,
+) -> Result<Vec<u8>, String> {
+    if sector0.len() < 512 || sector0[510] != 0x55 || sector0[511] != 0xAA {
+        return Err("the disk has no valid MBR".into());
+    }
+    let mut slot = None;
+    let mut others = Vec::new();
+    for i in 0..4 {
+        let e = &sector0[MBR_TABLE + i * 16..MBR_TABLE + (i + 1) * 16];
+        let (ty, s, n) = (e[4], u32_at(e, 8) as u64, u32_at(e, 12) as u64);
+        if ty == 0 && n == 0 {
+            continue;
+        }
+        if ty == 0xEE {
+            return Err("this is a GPT disk (protective MBR)".into());
+        }
+        if s == start && slot.is_none() {
+            slot = Some((i, n));
+        } else {
+            others.push((s, n));
+        }
+    }
+    let (slot, current) = slot.ok_or("no partition starts at that position")?;
+    let sectors = new_sectors.unwrap_or(current);
+    if sectors == 0 {
+        return Err("invalid partition size".into());
+    }
+    let end = start + sectors;
+    if end > disk_sectors || end > u32::MAX as u64 + 1 {
+        return Err("the partition does not fit on the disk (MBR is limited to 2 TiB)".into());
+    }
+    if others.iter().any(|&(s, n)| start < s + n && s < end) {
+        return Err("the partition would overlap another one".into());
+    }
+    let mut out = sector0.to_vec();
+    let e = &mut out[MBR_TABLE + slot * 16..MBR_TABLE + (slot + 1) * 16];
+    if let Some(k) = kind {
+        e[4] = k.mbr_type().ok_or("APFS needs a GPT partition table.")?;
+    }
     e[12..16].copy_from_slice(&(sectors as u32).to_le_bytes());
     Ok(out)
 }
@@ -261,6 +317,77 @@ pub fn gpt_add(
     }
     let entries_crc = crc32(&new_entries[..used]);
 
+    let finish = |hdr: &[u8]| -> Vec<u8> {
+        let mut out = hdr.to_vec();
+        out[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        out[16..20].fill(0);
+        let crc = crc32(&out[..size]);
+        out[16..20].copy_from_slice(&crc.to_le_bytes());
+        out
+    };
+    Ok(GptUpdate {
+        primary_header: finish(h),
+        entries: new_entries,
+        entries_lba: u64_at(h, 72),
+        backup_header: finish(backup_header),
+        backup_lba: u64_at(h, 32),
+        backup_entries_lba: u64_at(backup_header, 72),
+    })
+}
+
+/// Changes the entry whose first block is `first`: its last block (the
+/// start stays) and/or its type. Both copies and checksums are updated.
+pub fn gpt_edit(
+    primary_header: &[u8],
+    entries: &[u8],
+    backup_header: &[u8],
+    first: u64,
+    new_last: Option<u64>,
+    kind: Option<EntryKind>,
+) -> Result<GptUpdate, String> {
+    let h = primary_header;
+    let size = u32_at(h, 12) as usize;
+    let count = u32_at(h, 80) as usize;
+    let esize = u32_at(h, 84) as usize;
+    let used = count * esize;
+    if entries.len() < used {
+        return Err("short GPT entry array".into());
+    }
+    if crc32(&entries[..used]) != u32_at(h, 88) {
+        return Err("the GPT entry checksum is wrong; repair the disk first".into());
+    }
+    if backup_header.len() < size || &backup_header[0..8] != b"EFI PART" {
+        return Err("the backup GPT header is missing; repair the disk first".into());
+    }
+    let mut slot = None;
+    let mut others = Vec::new();
+    for i in 0..count {
+        let e = &entries[i * esize..(i + 1) * esize];
+        if e[0..16].iter().all(|&b| b == 0) {
+            continue;
+        }
+        let (s, l) = (u64_at(e, 32), u64_at(e, 40));
+        if s == first && slot.is_none() {
+            slot = Some((i, l));
+        } else {
+            others.push((s, l));
+        }
+    }
+    let (slot, current_last) = slot.ok_or("no partition starts at that position")?;
+    let last = new_last.unwrap_or(current_last);
+    if last < first || last > u64_at(h, 48) {
+        return Err("the partition would end outside the usable area of the disk".into());
+    }
+    if others.iter().any(|&(s, l)| first <= l && s <= last) {
+        return Err("the partition would overlap another one".into());
+    }
+    let mut new_entries = entries.to_vec();
+    let e = &mut new_entries[slot * esize..(slot + 1) * esize];
+    if let Some(k) = kind {
+        e[0..16].copy_from_slice(&k.gpt_type());
+    }
+    e[40..48].copy_from_slice(&last.to_le_bytes());
+    let entries_crc = crc32(&new_entries[..used]);
     let finish = |hdr: &[u8]| -> Vec<u8> {
         let mut out = hdr.to_vec();
         out[88..92].copy_from_slice(&entries_crc.to_le_bytes());

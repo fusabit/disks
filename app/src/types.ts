@@ -95,7 +95,7 @@ export interface Inventory {
 // ---- operation queue (mirrors fusabit-core::ops) ----
 
 export type TableScheme = "gpt" | "mbr";
-export type NewFs = "apfs" | "exfat" | "fat32" | "hfsPlus";
+export type NewFs = "apfs" | "exfat" | "fat32" | "hfsPlus" | "ext4" | "ntfs";
 
 /** `offset` = where the target partition starts (Apply finds it by that). */
 export type Operation =
