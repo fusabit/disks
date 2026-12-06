@@ -174,7 +174,9 @@ impl Running {
         match self {
             Running::Process(child, _) => !matches!(child.try_wait(), Ok(None)),
             #[cfg(target_os = "macos")]
-            Running::Authorized(rx) => !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            Running::Authorized(rx) => {
+                !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+            }
         }
     }
 
@@ -182,8 +184,13 @@ impl Running {
     fn finish(self) -> (String, String) {
         match self {
             Running::Process(mut child, stderr) => {
-                let status = child.wait().map_or("unknown status".into(), |s| s.to_string());
-                (status, stderr.and_then(|t| t.join().ok()).unwrap_or_default())
+                let status = child
+                    .wait()
+                    .map_or("unknown status".into(), |s| s.to_string());
+                (
+                    status,
+                    stderr.and_then(|t| t.join().ok()).unwrap_or_default(),
+                )
             }
             #[cfg(target_os = "macos")]
             Running::Authorized(_) => ("started with administrator rights".into(), String::new()),
@@ -191,7 +198,13 @@ impl Running {
     }
 }
 
-fn spawn(launch: Launch, helper: &Path, request: &Path, events: &Path, prompt: &str) -> Result<Running, Outcome> {
+fn spawn(
+    launch: Launch,
+    helper: &Path,
+    request: &Path,
+    events: &Path,
+    prompt: &str,
+) -> Result<Running, Outcome> {
     let mut child = command(launch, helper, request, events, prompt)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -214,7 +227,13 @@ fn spawn(launch: Launch, helper: &Path, request: &Path, events: &Path, prompt: &
 /// for administrator rights is the system authorization prompt of the app
 /// itself (Touch ID or password); only if macOS can't do that here, the
 /// `osascript` prompt. `Err` is the final outcome when nothing was started.
-fn start(launch: Launch, helper: &Path, request: &Path, events: &Path, prompt: &str) -> Result<Running, Outcome> {
+fn start(
+    launch: Launch,
+    helper: &Path,
+    request: &Path,
+    events: &Path,
+    prompt: &str,
+) -> Result<Running, Outcome> {
     if launch == Launch::Direct {
         return spawn(launch, helper, request, events, prompt);
     }
@@ -282,7 +301,10 @@ pub fn run(
             break;
         }
         // Started as root but never reported anything: it could not run.
-        if matches!(running, Running::Authorized(_)) && !started.get() && began.elapsed() > Duration::from_secs(120) {
+        if matches!(running, Running::Authorized(_))
+            && !started.get()
+            && began.elapsed() > Duration::from_secs(120)
+        {
             return Outcome::Failed("The helper did not start. Nothing was changed.".into());
         }
         std::thread::sleep(Duration::from_millis(100));

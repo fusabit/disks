@@ -199,8 +199,12 @@ pub fn run_as_admin(tool: &Path, args: &[&Path], prompt: &str) -> Started {
     let auth = match ask(tool, prompt, true) {
         Ok(Asked::Granted(a)) => a,
         Ok(Asked::Cancelled) => return Started::Cancelled,
-        Ok(Asked::Denied(s)) => return Started::Denied(format!("macOS did not authorize the change (status {s})")),
-        Err(s) => return Started::Unavailable(format!("Authorization Services failed (status {s})")),
+        Ok(Asked::Denied(s)) => {
+            return Started::Denied(format!("macOS did not authorize the change (status {s})"))
+        }
+        Err(s) => {
+            return Started::Unavailable(format!("Authorization Services failed (status {s})"))
+        }
     };
 
     let Ok(tool_c) = CString::new(tool.to_string_lossy().into_owned()) else {
@@ -227,13 +231,19 @@ pub fn run_as_admin(tool: &Path, args: &[&Path], prompt: &str) -> Started {
     // SAFETY: created above; the tool no longer needs the reference.
     unsafe { AuthorizationFree(auth, 0) };
     if status != 0 {
-        return Started::Unavailable(format!("AuthorizationExecuteWithPrivileges failed (status {status})"));
+        return Started::Unavailable(format!(
+            "AuthorizationExecuteWithPrivileges failed (status {status})"
+        ));
     }
     // The tool's stdout is this pipe; it closes when the tool exits.
     let (tx, rx) = channel();
     // SAFETY: `pipe` is a valid FILE* when the call succeeded. The duplicate
     // keeps the descriptor open for the thread below.
-    let fd = if pipe.is_null() { -1 } else { unsafe { fileno(pipe) } };
+    let fd = if pipe.is_null() {
+        -1
+    } else {
+        unsafe { fileno(pipe) }
+    };
     if fd < 0 {
         // No pipe to wait on: the caller sees the end in the events file.
         std::mem::forget(tx);

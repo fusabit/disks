@@ -813,8 +813,12 @@ fn ext4_and_ntfs_partitions_can_be_created_on_mbr() {
 /// on disk images (macOS 26), name by name.
 #[test]
 fn names_follow_what_diskutil_accepts() {
-    let ok = |fs: NewFs, n: &str| fs.normalise_name(n).unwrap_or_else(|e| panic!("{n:?}: {e}"));
-    let bad = |fs: NewFs, n: &str| assert!(fs.normalise_name(n).is_err(), "{n:?} should be refused");
+    let ok = |fs: NewFs, n: &str| {
+        fs.normalise_name(n)
+            .unwrap_or_else(|e| panic!("{n:?}: {e}"))
+    };
+    let bad =
+        |fs: NewFs, n: &str| assert!(fs.normalise_name(n).is_err(), "{n:?} should be refused");
 
     // exFAT: 11 characters and 23 UTF-8 bytes; case kept; no : / * ? \ " < > |
     assert_eq!(ok(NewFs::Exfat, "ABCDEFGHIJK"), "ABCDEFGHIJK");
@@ -831,14 +835,32 @@ fn names_follow_what_diskutil_accepts() {
     // FAT32: upper case, 11 characters, ASCII only, no . , ; [ ] = + and the
     // exFAT set (diskutil accepts = and + but stores "NO NAME").
     assert_eq!(ok(NewFs::Fat32, "helper"), "HELPER");
-    assert_eq!(ok(NewFs::Fat32, "a!#$%&'()-@^_`{}~"[..11].trim()), "A!#$%&'()-@");
+    assert_eq!(
+        ok(NewFs::Fat32, "a!#$%&'()-@^_`{}~"[..11].trim()),
+        "A!#$%&'()-@"
+    );
     assert_eq!(ok(NewFs::Fat32, "a b"), "A B");
-    for n in ["abcdefghijkl", "a.b", "a,b", "a;b", "a[b]", "a=b", "a+b", "é", "日本", "a:b", "a|b"] {
+    for n in [
+        "abcdefghijkl",
+        "a.b",
+        "a,b",
+        "a;b",
+        "a[b]",
+        "a=b",
+        "a+b",
+        "é",
+        "日本",
+        "a:b",
+        "a|b",
+    ] {
         bad(NewFs::Fat32, n);
     }
 
     // HFS+: 255 characters, no : or /.
-    assert_eq!(ok(NewFs::HfsPlus, "Helper exFAT *?\"<>|"), "Helper exFAT *?\"<>|");
+    assert_eq!(
+        ok(NewFs::HfsPlus, "Helper exFAT *?\"<>|"),
+        "Helper exFAT *?\"<>|"
+    );
     ok(NewFs::HfsPlus, &"A".repeat(255));
     bad(NewFs::HfsPlus, &"A".repeat(256));
     bad(NewFs::HfsPlus, "a:b");
@@ -850,7 +872,14 @@ fn names_follow_what_diskutil_accepts() {
     bad(NewFs::Apfs, &"日".repeat(256));
 
     // Never a leading hyphen or control characters, in any file system.
-    for fs in [NewFs::Apfs, NewFs::Exfat, NewFs::Fat32, NewFs::HfsPlus, NewFs::Ext4, NewFs::Ntfs] {
+    for fs in [
+        NewFs::Apfs,
+        NewFs::Exfat,
+        NewFs::Fat32,
+        NewFs::HfsPlus,
+        NewFs::Ext4,
+        NewFs::Ntfs,
+    ] {
         bad(fs, "-x");
         bad(fs, "a\tb");
     }
@@ -880,15 +909,33 @@ fn empty_names_show_in_the_summary_and_the_commands() {
     // diskutil needs a name: the default is used and shown.
     let exfat = p(NewFs::Exfat, "");
     assert_eq!(exfat.error, None);
-    assert!(exfat.steps[0].summary.contains("create exFAT partition Untitled,"), "{}", exfat.steps[0].summary);
-    assert!(exfat.steps[0].commands[0].contains("ExFAT Untitled"), "{:?}", exfat.steps[0].commands);
+    assert!(
+        exfat.steps[0]
+            .summary
+            .contains("create exFAT partition Untitled,"),
+        "{}",
+        exfat.steps[0].summary
+    );
+    assert!(
+        exfat.steps[0].commands[0].contains("ExFAT Untitled"),
+        "{:?}",
+        exfat.steps[0].commands
+    );
     let fat = p(NewFs::Fat32, "");
-    assert!(fat.steps[0].commands[0].contains("UNTITLED"), "{:?}", fat.steps[0].commands);
+    assert!(
+        fat.steps[0].commands[0].contains("UNTITLED"),
+        "{:?}",
+        fat.steps[0].commands
+    );
     // The bundled tools get no label at all.
     for (fs, tool) in [(NewFs::Ext4, "mke2fs"), (NewFs::Ntfs, "mkntfs")] {
         let q = p(fs, "");
         assert_eq!(q.error, None);
-        assert!(q.steps[0].summary.contains("(no name)"), "{}", q.steps[0].summary);
+        assert!(
+            q.steps[0].summary.contains("(no name)"),
+            "{}",
+            q.steps[0].summary
+        );
         let cmds = q.steps[0].commands.join("\n");
         assert!(cmds.contains(tool) && !cmds.contains("-L"), "{cmds}");
     }
@@ -899,5 +946,9 @@ fn empty_names_show_in_the_summary_and_the_commands() {
         "disk5: format partition Test exFAT as exFAT, named “Untitled” (all data on it will be erased)"
     );
     let f = plan(&i, &[format("disk5s2", NewFs::Ntfs, "")], DEV);
-    assert!(f.steps[0].summary.contains("as NTFS, no name"), "{}", f.steps[0].summary);
+    assert!(
+        f.steps[0].summary.contains("as NTFS, no name"),
+        "{}",
+        f.steps[0].summary
+    );
 }

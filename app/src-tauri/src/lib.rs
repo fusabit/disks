@@ -112,8 +112,6 @@ fn plan_operations(state: State<'_, AppState>, ops: Vec<Operation>) -> Result<Pl
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct NameCheck {
     /// Why diskutil (or the bundled tool) would refuse the name.
     error: Option<String>,
@@ -137,6 +135,8 @@ fn check_name(fs: ops::NewFs, name: String) -> NameCheck {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CheckResult {
     /// One line per thing checked: the partition table, then each
     /// partition when the disk could not be verified as a whole.
@@ -455,6 +455,48 @@ fn open_about(app: &AppHandle) {
         .build();
 }
 
+/// Prints where this app finds its helper and its file-system tools, and
+/// returns 0 when every one is inside the app bundle that holds this
+/// executable (`Contents/`), never somewhere else (not the repository, not
+/// `PATH`). Touches no disk.
+pub fn self_check() -> i32 {
+    let contents = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.canonicalize().ok())
+        .and_then(|e| e.parent().and_then(|m| m.parent()).map(|c| c.to_path_buf()));
+    let inside = |p: &std::path::Path| {
+        contents
+            .as_ref()
+            .is_some_and(|c| p.canonicalize().is_ok_and(|p| p.starts_with(c)))
+    };
+    let mut ok = contents.as_ref().is_some_and(|c| c.ends_with("Contents"));
+    println!(
+        "app: {}",
+        contents
+            .as_ref()
+            .map_or("?".into(), |c| c.display().to_string())
+    );
+    let mut report = |what: &str, found: Result<std::path::PathBuf, String>| match found {
+        Ok(p) if inside(&p) => println!("ok      {what}: {}", p.display()),
+        Ok(p) => {
+            ok = false;
+            println!("OUTSIDE {what}: {}", p.display());
+        }
+        Err(e) => {
+            ok = false;
+            println!("MISSING {what}: {e}");
+        }
+    };
+    report("fusabit-helper", helper_client::helper_path());
+    for tool in fusabit_core::commands::FsTool::ALL {
+        report(
+            tool.file_name(),
+            diskio::bundled_tool_path(tool).map_err(|e| e.to_string()),
+        );
+    }
+    i32::from(!ok)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     timing("process start");
@@ -478,6 +520,7 @@ pub fn run() {
             list_disks_quick,
             list_disks,
             plan_operations,
+            check_name,
             check_for_errors,
             apply_operations,
             app_info,
@@ -487,4 +530,3 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running Fusabit Disks");
 }
-            check_name,
