@@ -11,22 +11,50 @@
 //!   deleting it;
 //! - `eraseVolume free` deletes a partition; an APFS partition is deleted
 //!   with `apfs deleteContainer`;
-//! - APFS is only allowed on GPT.
+//! - APFS is only allowed on GPT;
+//! - `addPartition` can't add to a non-empty MBR disk, nor fill free space
+//!   before the first partition. There we add the table entry ourselves
+//!   (`crate::table`, written by `disk-io` while the disk is unmounted),
+//!   then format the new partition with `eraseVolume`;
+//! - macOS renumbers partition identifiers after such a change (and after
+//!   `eraseVolume`), so later commands refer to the new partition by where
+//!   it starts (see [`offset_placeholder`]); Apply resolves it after a
+//!   rescan;
+//! - an APFS physical store can't be erased with `eraseVolume`; `apfs
+//!   deleteContainer <container> <name>` turns it into an HFS+ volume first;
+//! - `resizeVolume` resizes HFS+; APFS uses `apfs resizeContainer`; exFAT
+//!   and FAT32 can't be resized by diskutil.
 
 use crate::model::Disk;
 use crate::ops::{DiskPreview, NewFs, Operation, RegionContent, SimScheme, TableScheme, MIN_FREE};
+use crate::table::EntryKind;
+use crate::units::MIB;
 
-/// Only `diskutil` for now. External file-system tools come later.
+/// What runs a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Program {
     Diskutil,
+    /// Our own partition-table writer inside `disk-io` (no external
+    /// program): `add <disk> <GPT|MBR> <start> <size> <kind> <name>`, with
+    /// start and size in bytes. See [`crate::table`].
+    PartitionTable,
 }
 
 impl Program {
-    /// Absolute path: never looked up in `PATH`.
-    pub fn path(self) -> &'static str {
+    /// Absolute path: never looked up in `PATH`. `None` for in-process
+    /// programs.
+    pub fn path(self) -> Option<&'static str> {
         match self {
-            Program::Diskutil => "/usr/sbin/diskutil",
+            Program::Diskutil => Some("/usr/sbin/diskutil"),
+            Program::PartitionTable => None,
+        }
+    }
+
+    /// Name shown in dry runs and logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Program::Diskutil => "diskutil",
+            Program::PartitionTable => "fusabit-write-table",
         }
     }
 }
@@ -43,11 +71,22 @@ pub struct ToolCommand {
     pub disk: String,
     /// False for read-only checks.
     pub writes: bool,
+    /// A failure is reported but does not stop the queue (e.g. mounting
+    /// the volumes again afterwards).
+    pub optional: bool,
 }
 
 /// Placeholder for a partition that an earlier, not yet executed step
 /// creates. Only appears in dry-run output; never executed.
 pub const PLACEHOLDER_PREFIX: &str = "<";
+
+const OFFSET_PLACEHOLDER: &str = "<partition at byte ";
+
+/// Stands for "the partition that starts at `offset`", resolved at Apply
+/// time after a rescan (identifiers change when the table changes).
+pub fn offset_placeholder(offset: u64) -> String {
+    format!("{OFFSET_PLACEHOLDER}{offset}>")
+}
 
 impl ToolCommand {
     fn new(disk: &str, writes: bool, args: &[&str]) -> ToolCommand {
@@ -57,13 +96,38 @@ impl ToolCommand {
             stdin: None,
             disk: disk.to_string(),
             writes,
+            optional: false,
         }
+    }
+
+    fn table(disk: &str, args: &[&str]) -> ToolCommand {
+        ToolCommand {
+            program: Program::PartitionTable,
+            ..ToolCommand::new(disk, true, args)
+        }
+    }
+
+    fn optional(mut self) -> ToolCommand {
+        self.optional = true;
+        self
+    }
+
+    /// The offset of an "at byte" placeholder in the arguments, if any:
+    /// `(argument index, offset)`.
+    pub fn offset_placeholder(&self) -> Option<(usize, u64)> {
+        self.args.iter().enumerate().find_map(|(i, a)| {
+            a.strip_prefix(OFFSET_PLACEHOLDER)?
+                .strip_suffix('>')?
+                .parse()
+                .ok()
+                .map(|o| (i, o))
+        })
     }
 
     /// Shell-style rendering for dry runs and logs, e.g.
     /// `diskutil addPartition disk5s2 ExFAT 'My Data' 500000000B`.
     pub fn display(&self) -> String {
-        let mut out = String::from("diskutil");
+        let mut out = String::from(self.program.name());
         for a in &self.args {
             out.push(' ');
             out.push_str(&shell_quote(a));
@@ -101,6 +165,16 @@ fn personality(fs: NewFs) -> &'static str {
         NewFs::Apfs => "APFS",
         NewFs::Exfat => "ExFAT",
         NewFs::Fat32 => "FAT32",
+        NewFs::HfsPlus => "JHFS+",
+    }
+}
+
+fn entry_kind(fs: NewFs) -> EntryKind {
+    match fs {
+        NewFs::Apfs => EntryKind::Apfs,
+        NewFs::Exfat => EntryKind::BasicData,
+        NewFs::Fat32 => EntryKind::Fat32,
+        NewFs::HfsPlus => EntryKind::HfsPlus,
     }
 }
 
@@ -206,14 +280,45 @@ pub fn for_operation(
             }
 
             let anchor = match idx.checked_sub(1).map(|i| &before.regions[i].content) {
-                Some(RegionContent::Existing { partition }) => partition.clone(),
-                Some(RegionContent::New { step, .. }) => {
+                Some(RegionContent::Existing { partition }) if before.scheme == SimScheme::Gpt => {
+                    partition.clone()
+                }
+                Some(RegionContent::New { step, .. }) if before.scheme == SimScheme::Gpt => {
                     format!(
                         "{PLACEHOLDER_PREFIX}partition created by step {}>",
                         step + 1
                     )
                 }
-                _ => return Err("free space before the first partition can't be used yet".into()),
+                // MBR with partitions, or space before the first partition:
+                // write the table entry ourselves, then format it.
+                _ => {
+                    let block = d.block_size.filter(|&b| b >= 512).unwrap_or(512);
+                    let start = region.offset.div_ceil(MIB) * MIB;
+                    let end = (start + *size).min(region.offset + region.size);
+                    let len = end.saturating_sub(start) / block * block;
+                    if len == 0 {
+                        return Err("no room for the partition after alignment".into());
+                    }
+                    let (start_arg, len_arg) = (start.to_string(), len.to_string());
+                    let target = offset_placeholder(start);
+                    return Ok(vec![
+                        ToolCommand::new(id, true, &["unmountDisk", id]),
+                        ToolCommand::table(
+                            id,
+                            &[
+                                "add",
+                                id,
+                                scheme,
+                                &start_arg,
+                                &len_arg,
+                                entry_kind(*fs).arg(),
+                                &name,
+                            ],
+                        ),
+                        ToolCommand::new(id, true, &["eraseVolume", personality(*fs), &name, &target]),
+                        ToolCommand::new(id, true, &["mountDisk", id]).optional(),
+                    ]);
+                }
             };
             Ok(vec![ToolCommand::new(
                 id,
@@ -236,6 +341,48 @@ pub fn for_operation(
                 None => ToolCommand::new(id, true, &["eraseVolume", "free", "none", partition]),
             }])
         }
+
+        Operation::FormatPartition {
+            partition, fs, name, ..
+        } => {
+            let name = fs.normalise_name(name)?;
+            match container_of(d, partition) {
+                // An APFS physical store: deleting the container leaves an
+                // HFS+ volume with the new name, which is then erased as
+                // the chosen file system (it keeps its identifier).
+                Some(container) => {
+                    let mut cmds = vec![ToolCommand::new(
+                        id,
+                        true,
+                        &["apfs", "deleteContainer", container, &name],
+                    )];
+                    if *fs != NewFs::HfsPlus {
+                        cmds.push(ToolCommand::new(
+                            id,
+                            true,
+                            &["eraseVolume", personality(*fs), &name, partition],
+                        ));
+                    }
+                    Ok(cmds)
+                }
+                None => Ok(vec![ToolCommand::new(
+                    id,
+                    true,
+                    &["eraseVolume", personality(*fs), &name, partition],
+                )]),
+            }
+        }
+
+        Operation::ResizePartition {
+            partition, size, ..
+        } => Ok(vec![match container_of(d, partition) {
+            Some(_) => ToolCommand::new(
+                id,
+                true,
+                &["apfs", "resizeContainer", partition, &bytes(*size)],
+            ),
+            None => ToolCommand::new(id, true, &["resizeVolume", partition, &bytes(*size)]),
+        }]),
 
         Operation::Repair {
             partition: Some(p), ..

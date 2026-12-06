@@ -104,6 +104,18 @@ pub struct Partition {
     pub free_space: Option<u64>,
     /// Set when this partition is the physical store of an APFS container.
     pub apfs_container: Option<ApfsContainer>,
+    /// Resize limits reported by the OS, for file systems it can resize.
+    pub resize_limits: Option<ResizeLimits>,
+}
+
+/// What the OS says about resizing a partition, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResizeLimits {
+    /// Smallest size the file system can shrink to (its used space).
+    pub min: u64,
+    /// Largest size the partition map allows (into following free space).
+    pub max: u64,
 }
 
 /// An APFS container and the volumes inside it.
@@ -186,6 +198,7 @@ mod tests {
             mount_point: mount.map(Into::into),
             free_space: None,
             apfs_container: None,
+            resize_limits: None,
         }
     }
 

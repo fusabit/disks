@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{ApfsContainer, Location};
+use crate::model::{ApfsContainer, Location, ResizeLimits};
 use crate::safety::{assess, Protection};
 use crate::units::MIB;
 
@@ -24,6 +24,7 @@ fn part(id: &str, offset: u64, size: u64, fs: FsKind, name: &str) -> Partition {
         mount_point: None,
         free_space: None,
         apfs_container: None,
+        resize_limits: None,
     }
 }
 
@@ -114,7 +115,37 @@ fn delete(p: &str) -> Operation {
     Operation::DeletePartition {
         disk: "disk5".into(),
         partition: p.into(),
+        offset: None,
     }
+}
+
+fn format(p: &str, fs: NewFs, name: &str) -> Operation {
+    Operation::FormatPartition {
+        disk: "disk5".into(),
+        partition: p.into(),
+        offset: None,
+        fs,
+        name: name.into(),
+    }
+}
+
+fn resize(p: &str, size: u64) -> Operation {
+    Operation::ResizePartition {
+        disk: "disk5".into(),
+        partition: p.into(),
+        offset: None,
+        size,
+    }
+}
+
+/// The test image with resize limits as macOS reports them.
+fn image_with_limits() -> Disk {
+    let mut d = test_image();
+    d.partitions[0].resize_limits = Some(ResizeLimits {
+        min: 34_393_292,
+        max: 600_813_568,
+    });
+    d
 }
 
 fn new_table(scheme: TableScheme) -> Operation {
@@ -231,7 +262,7 @@ fn create_after_a_queued_create_refers_to_that_step() {
 }
 
 #[test]
-fn free_space_before_the_first_partition_is_refused_for_now() {
+fn free_space_before_the_first_partition_is_written_directly() {
     let i = inv(vec![test_image()]);
     let plan = plan(
         &i,
@@ -241,12 +272,17 @@ fn free_space_before_the_first_partition_is_refused_for_now() {
         ],
         DEV,
     );
+    assert_eq!(plan.error, None);
+    assert_eq!(plan.steps[1].summary, "disk5: create exFAT partition X, 100 MB");
     assert_eq!(
-        err(&plan),
-        "Free space before the first partition can't be used yet."
+        plan.steps[1].commands,
+        vec![
+            "diskutil unmountDisk disk5",
+            "fusabit-write-table add disk5 GPT 1048576 99999744 basic X",
+            "diskutil eraseVolume ExFAT X <partition at byte 1048576>",
+            "diskutil mountDisk disk5",
+        ]
     );
-    assert_eq!(plan.error.as_ref().unwrap().step, 1);
-    assert_eq!(plan.steps.len(), 1, "the valid first step is kept");
 }
 
 #[test]
@@ -333,10 +369,250 @@ fn new_mbr_table_erases_everything_and_limits_what_follows() {
         two.steps[1].commands,
         vec!["diskutil partitionDisk disk5 2 MBR FAT32 A 300000000B free none R"]
     );
+    assert_eq!(two.error, None, "MBR partitions can go next to others");
     assert_eq!(
-        err(&two),
-        "On MBR disks a partition can only be added while the disk is empty (for now)."
+        two.steps[2].commands[1],
+        "fusabit-write-table add disk5 MBR 300941312 299999744 fat32 B"
     );
+}
+
+#[test]
+fn mbr_disks_hold_at_most_four_partitions() {
+    let i = inv(vec![test_image()]);
+    let mut ops = vec![new_table(TableScheme::Mbr)];
+    for n in 0..4u64 {
+        ops.push(create(512 + n * 200_000_000, 100_000_000, NewFs::Exfat, "P"));
+    }
+    let four = plan(&i, &ops, DEV);
+    assert_eq!(four.error, None);
+    assert_eq!(four.previews[0].new_partition_blocked.as_deref(), Some(MBR_FULL));
+    ops.push(create(900_000_000, 100_000_000, NewFs::Exfat, "P"));
+    assert_eq!(err(&plan(&i, &ops, DEV)), MBR_FULL);
+    assert_eq!(plan(&i, &[], DEV).previews[0].new_partition_blocked, None);
+}
+
+#[test]
+fn format_is_queued_with_a_warning_summary() {
+    let i = inv(vec![test_image()]);
+    let p = plan(&i, &[format("disk5s2", NewFs::Exfat, "Data")], DEV);
+    assert_eq!(p.error, None);
+    assert_eq!(
+        p.steps[0].summary,
+        "disk5: format partition Test exFAT as exFAT (all data on it will be erased)"
+    );
+    assert_eq!(
+        p.steps[0].commands,
+        vec!["diskutil eraseVolume ExFAT Data disk5s2"]
+    );
+    assert_eq!(
+        p.previews[0].formats,
+        vec![FormatPreview {
+            partition: "disk5s2".into(),
+            fs: FsKind::Exfat,
+            name: "Data".into()
+        }]
+    );
+}
+
+#[test]
+fn formatting_apfs_deletes_the_container_first() {
+    let i = inv(vec![test_image()]);
+    let p = plan(&i, &[format("disk5s1", NewFs::Fat32, "new")], DEV);
+    assert_eq!(
+        p.steps[0].commands,
+        vec![
+            "diskutil apfs deleteContainer disk6 NEW",
+            "diskutil eraseVolume FAT32 NEW disk5s1"
+        ]
+    );
+    let hfs = plan(&i, &[format("disk5s1", NewFs::HfsPlus, "Mac")], DEV);
+    assert_eq!(
+        hfs.steps[0].commands,
+        vec!["diskutil apfs deleteContainer disk6 Mac"]
+    );
+}
+
+#[test]
+fn format_rules_are_checked() {
+    let i = inv(vec![test_image()]);
+    let e = |ops: &[Operation]| err(&plan(&i, ops, DEV)).to_string();
+    assert_eq!(
+        e(&[format("disk5s2", NewFs::Fat32, "far too long")]),
+        "FAT32 names can have at most 11 characters."
+    );
+    assert_eq!(
+        e(&[format("disk5s2", NewFs::Exfat, "sixteen chars xx")]),
+        "exFAT names can have at most 15 characters."
+    );
+    assert_eq!(
+        e(&[delete("disk5s2"), format("disk5s2", NewFs::Exfat, "A")]),
+        "This partition is removed by an earlier change."
+    );
+    // APFS is refused on MBR disks.
+    let mut mbr = test_image();
+    mbr.scheme = PartitionScheme::Mbr;
+    let i = inv(vec![mbr]);
+    assert_eq!(
+        err(&plan(&i, &[format("disk5s2", NewFs::Apfs, "A")], DEV)),
+        "APFS needs a GPT partition table."
+    );
+}
+
+#[test]
+fn format_refuses_fat32_on_huge_partitions_and_efi() {
+    let mut d = test_image();
+    d.size = 8 * 1024 * 1024 * MIB;
+    d.partitions[2].size = 3 * 1024 * 1024 * MIB;
+    d.partitions[1].fs = FsKind::EfiSystem;
+    let i = inv(vec![d]);
+    assert_eq!(
+        err(&plan(&i, &[format("disk5s3", NewFs::Fat32, "A")], DEV)),
+        "FAT32 partitions can be at most 2.2 TB; this one has 3.3 TB."
+    );
+    assert_eq!(
+        err(&plan(&i, &[format("disk5s2", NewFs::Exfat, "A")], DEV)),
+        "EFI System partitions can't be formatted here."
+    );
+}
+
+#[test]
+fn safe_minimum_adds_headroom() {
+    assert_eq!(safe_minimum(0), 32 * MIB);
+    assert_eq!(safe_minimum(34_393_292), 65 * MIB);
+    assert_eq!(safe_minimum(1000 * MIB), 1100 * MIB);
+}
+
+#[test]
+fn resize_range_comes_from_limits_and_free_space() {
+    let i = inv(vec![image_with_limits()]);
+    let p = plan(&i, &[], DEV);
+    let info = &p.previews[0].resize;
+    assert_eq!(info[0].partition, "disk5s1");
+    assert_eq!(info[0].reason, None);
+    assert_eq!(info[0].min, 65 * MIB);
+    assert_eq!(info[0].max, 600_813_568, "no free space after it");
+    assert_eq!(
+        info[1].reason.as_deref(),
+        Some("exFAT partitions can't be resized yet: macOS's diskutil does not support it.")
+    );
+    assert_eq!(
+        info[2].reason.as_deref(),
+        Some("FAT32 partitions can't be resized yet: macOS's diskutil does not support it.")
+    );
+
+    // Deleting the next partition makes room to grow.
+    let p = plan(&i, &[delete("disk5s2")], DEV);
+    assert_eq!(
+        p.previews[0].resize[0].max,
+        600_813_568 + max_new_partition_size(499_122_176)
+    );
+}
+
+#[test]
+fn shrink_and_grow_apfs() {
+    let i = inv(vec![image_with_limits()]);
+    let shrink = plan(&i, &[resize("disk5s1", 300_000_000)], DEV);
+    assert_eq!(shrink.error, None);
+    assert_eq!(
+        shrink.steps[0].summary,
+        "disk5: shrink partition APFS container from 601 MB to 300 MB"
+    );
+    assert_eq!(
+        shrink.steps[0].commands,
+        vec!["diskutil apfs resizeContainer disk5s1 300000000B"]
+    );
+    assert_eq!(
+        free_regions(&shrink.previews[0])[0],
+        (20_480 + 300_000_000, 600_813_568 - 300_000_000)
+    );
+    assert_eq!(shrink.previews[0].resized, vec!["disk5s1"]);
+
+    // Grow back into the space just freed.
+    let grow = plan(
+        &i,
+        &[resize("disk5s1", 300_000_000), resize("disk5s1", 500_000_000)],
+        DEV,
+    );
+    assert_eq!(grow.error, None);
+    assert_eq!(
+        grow.steps[1].summary,
+        "disk5: grow partition APFS container from 300 MB to 500 MB"
+    );
+}
+
+#[test]
+fn resize_limits_are_enforced() {
+    let i = inv(vec![image_with_limits()]);
+    let e = |ops: &[Operation]| err(&plan(&i, ops, DEV)).to_string();
+    assert_eq!(
+        e(&[resize("disk5s1", 40 * MIB)]),
+        "The smallest safe size is 68.2 MB (the space in use plus a safety margin)."
+    );
+    assert_eq!(
+        e(&[resize("disk5s1", 700_000_000)]),
+        "There is no free space right after this partition to grow into."
+    );
+    assert_eq!(
+        e(&[resize("disk5s1", 600_813_568)]),
+        "The partition already has this size."
+    );
+    assert_eq!(
+        e(&[resize("disk5s2", 300_000_000)]),
+        "exFAT partitions can't be resized yet: macOS's diskutil does not support it."
+    );
+    assert_eq!(
+        e(&[format("disk5s1", NewFs::Apfs, "A"), resize("disk5s1", 300_000_000)]),
+        "This partition is queued for formatting. Apply that first, then resize it."
+    );
+    // Without limits from macOS nothing is resized.
+    let i = inv(vec![test_image()]);
+    assert_eq!(
+        err(&plan(&i, &[resize("disk5s1", 300_000_000)], DEV)),
+        "macOS did not report how far this partition can be resized. Rescan and try again."
+    );
+}
+
+#[test]
+fn hfs_plus_resizes_with_resize_volume() {
+    let mut d = image_with_limits();
+    d.partitions[0].apfs_container = None;
+    d.partitions[0].fs = FsKind::HfsPlus;
+    let i = inv(vec![d]);
+    let p = plan(&i, &[resize("disk5s1", 300_000_000)], DEV);
+    assert_eq!(
+        p.steps[0].commands,
+        vec!["diskutil resizeVolume disk5s1 300000000B"]
+    );
+}
+
+#[test]
+fn rebind_finds_partitions_by_where_they_start() {
+    let mut d = test_image();
+    let mut op = delete("disk5s2");
+    op.pin_offset(&d);
+    assert!(matches!(op, Operation::DeletePartition { offset: Some(600_834_048), .. }));
+
+    // macOS renumbered the partitions; the start is still the same.
+    d.partitions[1].id = "disk5s7".into();
+    op.rebind(&d).unwrap();
+    assert!(matches!(&op, Operation::DeletePartition { partition, .. } if partition == "disk5s7"));
+
+    // Reformatting moved the start of the first partition to 1 MiB.
+    let mut f = format("disk5s1", NewFs::Exfat, "A");
+    f.pin_offset(&test_image());
+    d.partitions[0].id = "disk5s4".into();
+    d.partitions[0].offset = Some(MIB);
+    f.rebind(&d).unwrap();
+    assert!(matches!(&f, Operation::FormatPartition { partition, .. } if partition == "disk5s4"));
+
+    // Gone: an error, never another partition.
+    d.partitions.remove(0);
+    let err = f.rebind(&d).unwrap_err();
+    assert!(err.contains("can't be found"), "{err}");
+
+    // Operations on whole disks are left alone.
+    let mut t = new_table(TableScheme::Gpt);
+    t.rebind(&d).unwrap();
 }
 
 #[test]
@@ -371,6 +647,7 @@ fn cannot_delete_twice_or_repair_what_is_gone() {
     let repair = Operation::Repair {
         disk: "disk5".into(),
         partition: Some("disk5s2".into()),
+        offset: None,
     };
     assert_eq!(
         err(&plan(&i, &[delete("disk5s2"), repair.clone()], DEV)),

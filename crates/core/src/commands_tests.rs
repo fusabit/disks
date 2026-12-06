@@ -17,6 +17,7 @@ fn disk() -> Disk {
         mount_point: None,
         free_space: None,
         apfs_container: None,
+        resize_limits: None,
     };
     let mut apfs = p("disk5s1", 20_480, 600_000_000, "APFS container");
     apfs.apfs_container = Some(ApfsContainer {
@@ -59,7 +60,8 @@ fn display_quotes_only_what_needs_it() {
 
 #[test]
 fn absolute_program_path() {
-    assert_eq!(Program::Diskutil.path(), "/usr/sbin/diskutil");
+    assert_eq!(Program::Diskutil.path(), Some("/usr/sbin/diskutil"));
+    assert_eq!(Program::PartitionTable.path(), None);
 }
 
 #[test]
@@ -69,6 +71,7 @@ fn repair_disk_answers_the_prompt() {
         &Operation::Repair {
             disk: "disk5".into(),
             partition: None,
+            offset: None,
         },
         &d,
         &current_layout(&d),
@@ -89,6 +92,7 @@ fn repairing_apfs_targets_the_container() {
     let op = Operation::Repair {
         disk: "disk5".into(),
         partition: Some("disk5s1".into()),
+        offset: None,
     };
     let cmds = for_operation(&op, &d, &current_layout(&d)).unwrap();
     assert_eq!(cmds[0].args, ["repairVolume", "disk6"]);
@@ -144,4 +148,34 @@ fn whole_free_region_on_empty_table_uses_rest_of_disk() {
         cmds[0].args,
         ["partitionDisk", "disk5", "1", "GPT", "ExFAT", "ALL", "R"]
     );
+}
+
+#[test]
+fn offset_placeholders_round_trip() {
+    let d = disk();
+    let cmd = ToolCommand::new("disk5", true, &["eraseVolume", "ExFAT", "X", &offset_placeholder(1_048_576)]);
+    assert_eq!(cmd.offset_placeholder(), Some((3, 1_048_576)));
+    assert!(cmd.has_placeholder());
+    assert_eq!(verify(&d, None).offset_placeholder(), None);
+}
+
+#[test]
+fn mount_after_a_table_write_is_optional() {
+    let mut d = disk();
+    d.partitions.remove(0);
+    let before = current_layout(&d);
+    let op = Operation::CreatePartition {
+        disk: "disk5".into(),
+        offset: 17_408,
+        size: 100_000_000,
+        fs: NewFs::HfsPlus,
+        name: "Mac".into(),
+    };
+    let cmds = for_operation(&op, &d, &before).unwrap();
+    assert_eq!(cmds.len(), 4);
+    assert_eq!(cmds[1].program, Program::PartitionTable);
+    assert_eq!(cmds[1].args[5], "hfsplus");
+    assert_eq!(cmds[2].args[1], "JHFS+");
+    assert!(cmds.iter().all(|c| c.writes));
+    assert!(cmds[3].optional && !cmds[0].optional && !cmds[2].optional);
 }

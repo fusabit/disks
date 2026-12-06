@@ -38,6 +38,7 @@ pub enum NewFs {
     Apfs,
     Exfat,
     Fat32,
+    HfsPlus,
 }
 
 impl NewFs {
@@ -46,6 +47,7 @@ impl NewFs {
             NewFs::Apfs => FsKind::Apfs,
             NewFs::Exfat => FsKind::Exfat,
             NewFs::Fat32 => FsKind::Fat32,
+            NewFs::HfsPlus => FsKind::HfsPlus,
         }
     }
 
@@ -55,6 +57,7 @@ impl NewFs {
             NewFs::Apfs => 64 * MIB,
             NewFs::Exfat => 8 * MIB,
             NewFs::Fat32 => 40 * MIB,
+            NewFs::HfsPlus => 16 * MIB,
         }
     }
 
@@ -95,7 +98,9 @@ impl NewFs {
             NewFs::Exfat if name.chars().count() > 15 => {
                 Err("exFAT names can have at most 15 characters.".into())
             }
-            NewFs::Apfs if name.len() > 255 => Err("The name is too long.".into()),
+            NewFs::Apfs | NewFs::HfsPlus if name.chars().count() > 255 => {
+                Err("The name can have at most 255 characters.".into())
+            }
             _ => Ok(name.to_string()),
         }
     }
@@ -122,15 +127,39 @@ pub enum Operation {
         fs: NewFs,
         name: String,
     },
+    /// `offset` (where the partition starts) is how Apply finds the
+    /// partition again: macOS renumbers identifiers when the table changes.
+    /// Optional for callers; Apply fills it in from its first scan.
     DeletePartition {
         disk: String,
         partition: String,
+        #[serde(default)]
+        offset: Option<u64>,
     },
     /// Repair a partition's file system, or the disk's partition map when
     /// `partition` is `None`. Offered after a check found errors.
     Repair {
         disk: String,
         partition: Option<String>,
+        #[serde(default)]
+        offset: Option<u64>,
+    },
+    /// Erase a partition with a new file system and name.
+    FormatPartition {
+        disk: String,
+        partition: String,
+        #[serde(default)]
+        offset: Option<u64>,
+        fs: NewFs,
+        name: String,
+    },
+    /// Grow or shrink a partition; its start stays where it is.
+    ResizePartition {
+        disk: String,
+        partition: String,
+        #[serde(default)]
+        offset: Option<u64>,
+        size: u64,
     },
 }
 
@@ -140,8 +169,67 @@ impl Operation {
             Operation::NewPartitionTable { disk, .. }
             | Operation::CreatePartition { disk, .. }
             | Operation::DeletePartition { disk, .. }
-            | Operation::Repair { disk, .. } => disk,
+            | Operation::Repair { disk, .. }
+            | Operation::FormatPartition { disk, .. }
+            | Operation::ResizePartition { disk, .. } => disk,
         }
+    }
+
+    /// The existing partition this operation acts on, with its start.
+    fn target_mut(&mut self) -> Option<(&mut String, &mut Option<u64>)> {
+        match self {
+            Operation::DeletePartition {
+                partition, offset, ..
+            }
+            | Operation::FormatPartition {
+                partition, offset, ..
+            }
+            | Operation::ResizePartition {
+                partition, offset, ..
+            } => Some((partition, offset)),
+            Operation::Repair {
+                partition: Some(partition),
+                offset,
+                ..
+            } => Some((partition, offset)),
+            _ => None,
+        }
+    }
+
+    /// Records where the target partition starts, if not known yet.
+    /// Called on every queued operation when Apply begins.
+    pub fn pin_offset(&mut self, d: &Disk) {
+        if let Some((id, offset)) = self.target_mut() {
+            if offset.is_none() {
+                *offset = d.partitions.iter().find(|p| p.id == *id).and_then(|p| p.offset);
+            }
+        }
+    }
+
+    /// Before each step at Apply time: finds the target partition again by
+    /// where it starts, since macOS renumbers identifiers when a table
+    /// changes (and reformatting may move the start to the next MiB).
+    pub fn rebind(&mut self, d: &Disk) -> Result<(), String> {
+        let Some((id, offset)) = self.target_mut() else {
+            return Ok(());
+        };
+        let Some(at) = *offset else {
+            return Ok(());
+        };
+        let found = d
+            .partitions
+            .iter()
+            .find(|p| p.offset.is_some_and(|o| at >= o && at < o + p.size))
+            .or_else(|| {
+                d.partitions
+                    .iter()
+                    .filter(|p| p.offset.is_some_and(|o| o >= at && o - at <= TOLERANCE))
+                    .min_by_key(|p| p.offset)
+            })
+            .ok_or_else(|| format!("The partition that was at {id} can't be found any more."))?;
+        *id = found.id.clone();
+        *offset = found.offset;
+        Ok(())
     }
 }
 
@@ -226,9 +314,39 @@ pub struct DiskPreview {
     pub deleted: Vec<String>,
     /// Queued repairs: partition ids, or the disk id for the whole disk.
     pub repairs: Vec<String>,
+    /// Existing partitions the queue reformats.
+    pub formats: Vec<FormatPreview>,
+    /// Existing partitions the queue resizes.
+    pub resized: Vec<String>,
+    /// How far each existing partition can be resized after the queue, or
+    /// why it can't.
+    pub resize: Vec<ResizeInfo>,
+    /// Why no partition can be added to this disk, e.g. a full MBR.
+    pub new_partition_blocked: Option<String>,
     /// False if the OS did not report partition positions; then the layout
     /// is approximate and new partitions can't be placed.
     pub offsets_known: bool,
+}
+
+/// A queued format: the partition keeps its place and size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormatPreview {
+    pub partition: String,
+    pub fs: FsKind,
+    pub name: String,
+}
+
+/// Resize range of a partition, in bytes. `reason` is set (and `min` =
+/// `max` = `current`) when it can't be resized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResizeInfo {
+    pub partition: String,
+    pub current: u64,
+    pub min: u64,
+    pub max: u64,
+    pub reason: Option<String>,
 }
 
 /// One validated step, ready to show in the queue and confirmation dialog.
@@ -351,6 +469,10 @@ pub fn current_layout(d: &Disk) -> DiskPreview {
         regions,
         deleted: Vec::new(),
         repairs: Vec::new(),
+        formats: Vec::new(),
+        resized: Vec::new(),
+        resize: Vec::new(),
+        new_partition_blocked: None,
         offsets_known,
     }
 }
@@ -397,6 +519,101 @@ impl DiskPreview {
         }
         out.retain(|r| !matches!(r.content, RegionContent::Free) || r.size >= MIN_FREE);
         self.regions = out;
+    }
+}
+
+/// Shown when an MBR disk has no free entry left.
+pub const MBR_FULL: &str =
+    "MBR disks can hold at most 4 partitions. Delete one first, or use a GPT partition table.";
+
+fn round_up_mib(n: u64) -> u64 {
+    n.div_ceil(MIB) * MIB
+}
+
+/// The smallest size we allow when shrinking: what the OS says is the
+/// minimum (its used space), plus 10% or at least 32 MiB of headroom.
+pub fn safe_minimum(os_minimum: u64) -> u64 {
+    round_up_mib(os_minimum + (os_minimum / 10).max(32 * MIB))
+}
+
+/// Why a partition with this file system can't be resized, if it can't.
+fn resize_unsupported(fs: FsKind) -> Option<String> {
+    match fs {
+        FsKind::Apfs | FsKind::HfsPlus => None,
+        FsKind::Exfat | FsKind::Fat32 | FsKind::Fat16 | FsKind::Fat12 => Some(format!(
+            "{} partitions can't be resized yet: macOS's diskutil does not support it.",
+            fs.label()
+        )),
+        FsKind::EfiSystem | FsKind::Recovery => {
+            Some(format!("{} partitions can't be resized.", fs.label()))
+        }
+        FsKind::Unknown | FsKind::Unallocated => {
+            Some("Partitions with an unknown file system can't be resized.".into())
+        }
+        _ => Some(format!("{} partitions can't be resized yet.", fs.label())),
+    }
+}
+
+/// (current, min, max) for resizing `id` in the simulated layout.
+fn resize_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(u64, u64, u64), String> {
+    let p = d
+        .partitions
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| format!("{id} is not on this disk."))?;
+    let idx = sim
+        .existing(id)
+        .ok_or("This partition is removed by an earlier change.")?;
+    if !matches!(sim.scheme, SimScheme::Gpt | SimScheme::Mbr) {
+        return Err("Only partitions in a GPT or MBR table can be resized.".into());
+    }
+    if sim.formats.iter().any(|f| f.partition == id) {
+        return Err("This partition is queued for formatting. Apply that first, then resize it.".into());
+    }
+    if let Some(reason) = resize_unsupported(p.fs) {
+        return Err(reason);
+    }
+    if p.fs == FsKind::Apfs {
+        match &p.apfs_container {
+            None => return Err("This partition can't be resized.".into()),
+            Some(c) if c.physical_stores.len() > 1 => {
+                return Err("APFS containers spread over several partitions can't be resized here.".into())
+            }
+            _ => {}
+        }
+    }
+    let limits = p.resize_limits.ok_or(
+        "macOS did not report how far this partition can be resized. Rescan and try again.",
+    )?;
+    let current = sim.regions[idx].size;
+    let min = safe_minimum(limits.min).min(current);
+    let following = match sim.regions.get(idx + 1) {
+        Some(r) if matches!(r.content, RegionContent::Free) => r.size,
+        _ => 0,
+    };
+    let max = current + max_new_partition_size(following);
+    Ok((current, min, max))
+}
+
+fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
+    match resize_range(d, sim, id) {
+        Ok((current, min, max)) => ResizeInfo {
+            partition: id.into(),
+            current,
+            min,
+            max,
+            reason: None,
+        },
+        Err(reason) => {
+            let current = sim.existing(id).map_or(0, |i| sim.regions[i].size);
+            ResizeInfo {
+                partition: id.into(),
+                current,
+                min: current,
+                max: current,
+                reason: Some(reason),
+            }
+        }
     }
 }
 
@@ -523,16 +740,8 @@ fn simulate(
             let idx = sim
                 .free_region_at(*offset)
                 .ok_or("There is no free space at that position.")?;
-            let empty = sim.partition_count() == 0;
-            match sim.scheme {
-                SimScheme::Mbr if !empty => return Err(
-                    "On MBR disks a partition can only be added while the disk is empty (for now)."
-                        .into(),
-                ),
-                SimScheme::Gpt if !empty && idx == 0 => {
-                    return Err("Free space before the first partition can't be used yet.".into())
-                }
-                _ => {}
+            if sim.scheme == SimScheme::Mbr && sim.partition_count() >= 4 {
+                return Err(MBR_FULL.into());
             }
             let region = sim.regions[idx].clone();
             let max = max_new_partition_size(region.size).min(fs.max_size());
@@ -588,12 +797,121 @@ fn simulate(
             sim.regions[idx].content = RegionContent::Free;
             sim.deleted.push(partition.clone());
             sim.repairs.retain(|r| r != partition);
+            sim.formats.retain(|f| f.partition != *partition);
+            sim.resized.retain(|r| r != partition);
             sim.tidy();
             Ok(format!(
                 "{}: delete partition {} ({})",
                 d.id,
                 partition_name(d, partition),
                 format_bytes(partition_size(d, partition))
+            ))
+        }
+
+        Operation::FormatPartition {
+            partition, fs, name, ..
+        } => {
+            if !matches!(sim.scheme, SimScheme::Gpt | SimScheme::Mbr) {
+                return Err("Only partitions in a GPT or MBR table can be formatted.".into());
+            }
+            let idx = sim.existing(partition).ok_or_else(|| {
+                if sim.deleted.contains(partition) {
+                    "This partition is removed by an earlier change.".to_string()
+                } else {
+                    format!("{partition} is not on this disk.")
+                }
+            })?;
+            let p = d.partitions.iter().find(|p| p.id == *partition);
+            if let Some(kind @ (FsKind::EfiSystem | FsKind::Recovery)) = p.map(|p| p.fs) {
+                return Err(format!("{} partitions can't be formatted here.", kind.label()));
+            }
+            let name = fs.normalise_name(name)?;
+            if *fs == NewFs::Apfs && sim.scheme != SimScheme::Gpt {
+                return Err("APFS needs a GPT partition table.".into());
+            }
+            let size = sim.regions[idx].size;
+            if size < fs.min_size() {
+                return Err(format!(
+                    "{} partitions must be at least {}; this one has {}.",
+                    fs.kind().label(),
+                    format_bytes(fs.min_size()),
+                    format_bytes(size)
+                ));
+            }
+            if size > fs.max_size() {
+                return Err(format!(
+                    "{} partitions can be at most {}; this one has {}.",
+                    fs.kind().label(),
+                    format_bytes(fs.max_size()),
+                    format_bytes(size)
+                ));
+            }
+            sim.formats.retain(|f| f.partition != *partition);
+            sim.formats.push(FormatPreview {
+                partition: partition.clone(),
+                fs: fs.kind(),
+                name: name.clone(),
+            });
+            sim.repairs.retain(|r| r != partition);
+            Ok(format!(
+                "{}: format partition {} as {} (all data on it will be erased)",
+                d.id,
+                partition_name(d, partition),
+                fs.kind().label()
+            ))
+        }
+
+        Operation::ResizePartition {
+            partition, size, ..
+        } => {
+            let (current, min, max) = resize_range(d, sim, partition)?;
+            if *size == current {
+                return Err("The partition already has this size.".into());
+            }
+            if *size < min {
+                return Err(format!(
+                    "The smallest safe size is {} (the space in use plus a safety margin).",
+                    format_bytes(min)
+                ));
+            }
+            if *size > max {
+                if max == current {
+                    return Err("There is no free space right after this partition to grow into.".into());
+                }
+                return Err(format!("At most {} fits here.", format_bytes(max)));
+            }
+            let idx = sim.existing(partition).expect("checked by resize_range");
+            let start = sim.regions[idx].offset;
+            let free_end = match sim.regions.get(idx + 1) {
+                Some(r) if matches!(r.content, RegionContent::Free) => {
+                    let end = r.offset + r.size;
+                    sim.regions.remove(idx + 1);
+                    end
+                }
+                _ => start + current,
+            };
+            sim.regions[idx].size = *size;
+            if free_end > start + size {
+                sim.regions.insert(
+                    idx + 1,
+                    Region {
+                        offset: start + size,
+                        size: free_end - start - size,
+                        content: RegionContent::Free,
+                    },
+                );
+            }
+            sim.tidy();
+            if !sim.resized.contains(partition) {
+                sim.resized.push(partition.clone());
+            }
+            Ok(format!(
+                "{}: {} partition {} from {} to {}",
+                d.id,
+                if *size > current { "grow" } else { "shrink" },
+                partition_name(d, partition),
+                format_bytes(current),
+                format_bytes(*size)
             ))
         }
 
@@ -664,6 +982,23 @@ pub fn plan(inv: &Inventory, ops: &[Operation], policy: Policy) -> Plan {
             Err(m) => {
                 error = fail(m);
                 break;
+            }
+        }
+    }
+
+    for preview in &mut previews {
+        if let Some(d) = inv.disks.iter().find(|d| d.id == preview.disk) {
+            let ids: Vec<String> = preview
+                .regions
+                .iter()
+                .filter_map(|r| match &r.content {
+                    RegionContent::Existing { partition } => Some(partition.clone()),
+                    _ => None,
+                })
+                .collect();
+            preview.resize = ids.iter().map(|id| resize_info(d, preview, id)).collect();
+            if preview.scheme == SimScheme::Mbr && preview.partition_count() >= 4 {
+                preview.new_partition_blocked = Some(MBR_FULL.into());
             }
         }
     }

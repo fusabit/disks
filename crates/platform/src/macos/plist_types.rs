@@ -185,3 +185,21 @@ pub fn parse_list(bytes: &[u8]) -> Result<DiskutilList, Error> {
 pub fn parse_info(bytes: &[u8]) -> Result<DiskutilInfo, Error> {
     Ok(plist::from_bytes(bytes)?)
 }
+
+/// `diskutil resizeVolume <id> limits -plist` and
+/// `diskutil apfs resizeContainer <id> limits -plist`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ResizeLimitsPlist {
+    #[serde(rename = "MinimumSizeNoGuard")]
+    pub minimum: u64,
+    #[serde(rename = "MaximumSize")]
+    pub maximum: u64,
+}
+
+pub fn parse_resize_limits(bytes: &[u8]) -> Result<fusabit_core::ResizeLimits, Error> {
+    let p: ResizeLimitsPlist = plist::from_bytes(bytes)?;
+    Ok(fusabit_core::ResizeLimits {
+        min: p.minimum,
+        max: p.maximum,
+    })
+}

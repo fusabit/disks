@@ -95,6 +95,7 @@ mod tests {
             mount_point: mount.map(Into::into),
             free_space: None,
             apfs_container: None,
+            resize_limits: None,
         }
     }
 

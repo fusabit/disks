@@ -5,10 +5,13 @@
 use std::collections::HashMap;
 use std::process::Command;
 
-use fusabit_core::Inventory;
+use fusabit_core::{FsKind, Inventory, ResizeLimits};
 
 use super::plist_types::DiskutilInfo;
-use super::{build_inventory, ids_needing_info, parse_hdiutil_info, parse_info, parse_list, Error};
+use super::{
+    build_inventory, ids_needing_info, parse_hdiutil_info, parse_info, parse_list,
+    parse_resize_limits, Error,
+};
 
 const DISKUTIL: &str = "/usr/sbin/diskutil";
 const HDIUTIL: &str = "/usr/bin/hdiutil";
@@ -19,6 +22,10 @@ enum ReadOnlyQuery<'a> {
     Info(&'a str),
     /// `hdiutil info`: which disk images are attached, and from which file.
     Images,
+    /// Resize limits of an APFS physical store (`apfs resizeContainer … limits`).
+    ApfsLimits(&'a str),
+    /// Resize limits of an HFS+ partition (`resizeVolume … limits`).
+    VolumeLimits(&'a str),
 }
 
 /// `disk<N>` optionally followed by `s<N>` groups, e.g. `disk4s2`,
@@ -42,6 +49,17 @@ fn run(query: ReadOnlyQuery<'_>) -> Result<Vec<u8>, Error> {
             (DISKUTIL, vec!["info", "-plist", id])
         }
         ReadOnlyQuery::Images => (HDIUTIL, vec!["info", "-plist"]),
+        ReadOnlyQuery::ApfsLimits(id) | ReadOnlyQuery::VolumeLimits(id) => {
+            if !is_valid_device_id(id) {
+                return Err(Error::InvalidDeviceId(id.to_string()));
+            }
+            match query {
+                ReadOnlyQuery::ApfsLimits(_) => {
+                    (DISKUTIL, vec!["apfs", "resizeContainer", id, "limits", "-plist"])
+                }
+                _ => (DISKUTIL, vec!["resizeVolume", id, "limits", "-plist"]),
+            }
+        }
     };
     let started = std::time::Instant::now();
     let out = Command::new(program).args(&args).output()?;
@@ -76,11 +94,64 @@ pub fn discover() -> Result<Inventory, Error> {
     let list = list?;
     let ids = ids_needing_info(&list);
     let infos = query_infos_in_parallel(&ids);
-    let inventory = build_inventory(&list, &infos, &images);
+    let mut inventory = build_inventory(&list, &infos, &images);
+    add_resize_limits(&mut inventory);
     if std::env::var_os("FUSABIT_TIMING").is_some() {
         eprintln!("fusabit: discovery took {:?}", started.elapsed());
     }
     Ok(inventory)
+}
+
+/// Asks macOS how far each resizable partition (APFS physical store,
+/// HFS+) on a changeable disk can be resized. Protected disks are skipped:
+/// they can't be changed anyway. Failures only lose the limits.
+fn add_resize_limits(inventory: &mut Inventory) {
+    let mut wanted: Vec<(String, bool)> = Vec::new();
+    for d in inventory.disks.iter().filter(|d| !d.protection.is_protected) {
+        for p in &d.partitions {
+            match p.fs {
+                FsKind::Apfs if p.apfs_container.is_some() => wanted.push((p.id.clone(), true)),
+                FsKind::HfsPlus => wanted.push((p.id.clone(), false)),
+                _ => {}
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return;
+    }
+    let limits: HashMap<String, ResizeLimits> = std::thread::scope(|scope| {
+        let workers: Vec<_> = wanted
+            .iter()
+            .take(32)
+            .map(|(id, apfs)| {
+                scope.spawn(move || {
+                    let q = if *apfs {
+                        ReadOnlyQuery::ApfsLimits(id)
+                    } else {
+                        ReadOnlyQuery::VolumeLimits(id)
+                    };
+                    match run(q).and_then(|b| parse_resize_limits(&b)) {
+                        Ok(l) => Some((id.clone(), l)),
+                        Err(e) => {
+                            eprintln!("fusabit: resize limits of {id}: {e}");
+                            None
+                        }
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .filter_map(|w| w.join().ok().flatten())
+            .collect()
+    });
+    for d in &mut inventory.disks {
+        for p in &mut d.partitions {
+            if let Some(l) = limits.get(&p.id) {
+                p.resize_limits = Some(*l);
+            }
+        }
+    }
 }
 
 /// Fast first look: `diskutil list` and `hdiutil info` only (tens of

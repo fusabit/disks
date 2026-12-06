@@ -125,6 +125,7 @@ fn new_partition(
         mount_point,
         free_space,
         apfs_container,
+        resize_limits: None,
     }
 }
 
