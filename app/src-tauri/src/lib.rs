@@ -197,6 +197,16 @@ fn apply(
         return Ok(report);
     }
 
+    // Remember where each target partition starts: identifiers change
+    // when a table changes, so every step finds its partition again by
+    // position after the rescan.
+    let mut ops = ops.to_vec();
+    for op in &mut ops {
+        if let Some(d) = inv.disks.iter().find(|d| d.id == op.disk()) {
+            op.pin_offset(d);
+        }
+    }
+
     let total = ops.len();
     let emit = |step: usize, state: &'static str| {
         let _ = app.emit(
@@ -210,26 +220,45 @@ fn apply(
         );
     };
     let mut current = inv;
-    for (i, op) in ops.iter().enumerate() {
+    for (i, queued) in ops.iter().enumerate() {
         emit(i, "running");
         if i > 0 {
             current = discover()?;
         }
         let result = (|| -> Result<(), ToolError> {
             let refuse = |m: String| ToolError::Refused(m);
-            let check = ops::plan(&current, std::slice::from_ref(op), policy);
+            let find = |inv: &Inventory, id: &str| {
+                inv.disks
+                    .iter()
+                    .find(|d| d.id == id)
+                    .cloned()
+                    .ok_or_else(|| refuse(format!("{id} is no longer connected")))
+            };
+            let mut disk = find(&current, queued.disk())?;
+            let mut op = queued.clone();
+            op.rebind(&disk).map_err(refuse)?;
+            let check = ops::plan(&current, std::slice::from_ref(&op), policy);
             if let Some(e) = check.error {
                 return Err(refuse(e.message));
             }
-            let d = current
-                .disks
-                .iter()
-                .find(|d| d.id == op.disk())
-                .ok_or_else(|| refuse(format!("{} is no longer connected", op.disk())))?;
-            let cmds = commands::for_operation(op, d, &ops::current_layout(d)).map_err(refuse)?;
-            for cmd in cmds {
+            let cmds =
+                commands::for_operation(&op, &disk, &ops::current_layout(&disk)).map_err(refuse)?;
+            for mut cmd in cmds {
+                if let Some((arg, offset)) = cmd.offset_placeholder() {
+                    // A partition an earlier command of this step created:
+                    // wait for macOS to list it, then use its identifier.
+                    let (fresh, id) = wait_for_partition(&disk.id, offset).map_err(refuse)?;
+                    disk = fresh;
+                    cmd.args[arg] = id;
+                }
                 report.commands.push(cmd.display());
-                diskio::run(&cmd, d, policy)?;
+                match diskio::run(&cmd, &disk, policy) {
+                    Ok(_) => {}
+                    Err(e) if cmd.optional => {
+                        eprintln!("fusabit: optional command failed: {e}");
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             Ok(())
         })();
@@ -247,6 +276,32 @@ fn apply(
         }
     }
     Ok(report)
+}
+
+/// Rescans until the partition starting at `offset` (within 1 MiB) is
+/// listed on `disk`, for up to about 10 seconds.
+fn wait_for_partition(disk: &str, offset: u64) -> Result<(fusabit_core::Disk, String), String> {
+    const MIB: u64 = 1024 * 1024;
+    for attempt in 0..20 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let inv = discover()?;
+        let Some(d) = inv.disks.into_iter().find(|d| d.id == disk) else {
+            continue;
+        };
+        let found = d
+            .partitions
+            .iter()
+            .find(|p| p.offset.is_some_and(|o| o >= offset && o - offset < MIB))
+            .map(|p| p.id.clone());
+        if let Some(id) = found {
+            return Ok((d, id));
+        }
+    }
+    Err(format!(
+        "macOS did not list the new partition on {disk} (at byte {offset}). Nothing more was changed; rescan to see the disk as it is."
+    ))
 }
 
 #[derive(Serialize)]

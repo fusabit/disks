@@ -4,12 +4,14 @@
 //! No other crate in the workspace may open `/dev/disk*`, `/dev/rdisk*`,
 //! `/dev/sd*`, `\\.\PhysicalDrive*` or similar.
 //!
-//! Today all changes are made by running `diskutil` (see [`tool`]), which
-//! is also the only way this program starts a tool that changes a disk.
-//! The [`Device`] trait is for our own raw reads and writes later (e.g. for
-//! partition tables `diskutil` can't edit). Discovery uses read-only
-//! `diskutil` queries in the `platform` crate and never opens a device.
+//! Changes are made by running `diskutil` (see [`tool`]), which is also
+//! the only way this program starts a tool that changes a disk, and by our
+//! own partition-table writer ([`raw`]) for table changes `diskutil` can't
+//! make. Discovery uses read-only `diskutil` queries in the `platform`
+//! crate and never opens a device.
 
+#[cfg(unix)]
+pub mod raw;
 pub mod tool;
 
 use std::fmt;

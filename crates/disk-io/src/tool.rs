@@ -1,8 +1,9 @@
-//! Runs the commands `core` generates (today: `diskutil`). This is the only
-//! place in Fusabit Disks that starts a program which changes a disk.
+//! Runs the commands `core` generates (`diskutil`, and our own table
+//! writer in [`crate::raw`]). This is the only place in Fusabit Disks that
+//! starts a program which changes a disk.
 //!
 //! Every command is checked again here, independently of `core`:
-//! - only known `diskutil` subcommands, with the expected read/write kind;
+//! - only known subcommands, with the expected read/write kind;
 //! - every device identifier in it must belong to the target disk;
 //! - writes are refused on protected disks;
 //! - writes to physical disks are refused unless the policy allows them
@@ -12,7 +13,7 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use fusabit_core::commands::ToolCommand;
+use fusabit_core::commands::{Program, ToolCommand};
 use fusabit_core::ops::Policy;
 use fusabit_core::Disk;
 
@@ -74,13 +75,21 @@ impl std::fmt::Display for ToolError {
 impl std::error::Error for ToolError {}
 
 /// Subcommands we ever run, and whether each one writes.
-fn subcommand_writes(args: &[String]) -> Option<bool> {
+/// Unmounting and mounting count as writes: they change the disk's state
+/// and must pass the same checks.
+fn subcommand_writes(program: Program, args: &[String]) -> Option<bool> {
     let first = args.first()?.as_str();
+    if program == Program::PartitionTable {
+        return (first == "add").then_some(true);
+    }
     Some(match first {
         "verifyVolume" | "verifyDisk" => false,
         "eraseDisk" | "partitionDisk" | "addPartition" | "eraseVolume" | "repairVolume"
-        | "repairDisk" => true,
-        "apfs" if args.get(1).map(String::as_str) == Some("deleteContainer") => true,
+        | "repairDisk" | "resizeVolume" | "unmountDisk" | "mountDisk" => true,
+        "apfs" => match args.get(1).map(String::as_str) {
+            Some("deleteContainer" | "resizeContainer") => true,
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -118,8 +127,13 @@ pub fn check(cmd: &ToolCommand, disk: &Disk, policy: Policy) -> Result<(), ToolE
     if cmd.has_placeholder() {
         return refuse("command still refers to a partition that does not exist yet".into());
     }
-    match subcommand_writes(&cmd.args) {
-        None => return refuse(format!("unknown diskutil command: {}", cmd.display())),
+    // resizeVolume and resizeContainer also have a read-only "limits" form;
+    // only the resize itself is ever run through here.
+    if cmd.args.iter().any(|a| a == "limits") {
+        return refuse(format!("unexpected command: {}", cmd.display()));
+    }
+    match subcommand_writes(cmd.program, &cmd.args) {
+        None => return refuse(format!("unknown command: {}", cmd.display())),
         Some(w) if w != cmd.writes => {
             return refuse(format!("unexpected read/write kind for {}", cmd.display()))
         }
@@ -164,7 +178,13 @@ fn needs_admin(text: &str) -> bool {
 /// error.
 pub fn run(cmd: &ToolCommand, disk: &Disk, policy: Policy) -> Result<ToolOutput, ToolError> {
     check(cmd, disk, policy)?;
-    let mut child = Command::new(cmd.program.path())
+    let Some(path) = cmd.program.path() else {
+        #[cfg(unix)]
+        return crate::raw::write_table(cmd, disk);
+        #[cfg(not(unix))]
+        return Err(ToolError::Refused("table writes are not supported here yet".into()));
+    };
+    let mut child = Command::new(path)
         .args(&cmd.args)
         .stdin(if cmd.stdin.is_some() {
             Stdio::piped()
@@ -224,6 +244,7 @@ mod tests {
             mount_point: None,
             free_space: None,
             apfs_container: None,
+            resize_limits: None,
         };
         p.apfs_container = Some(ApfsContainer {
             id: "disk6".into(),
@@ -258,6 +279,7 @@ mod tests {
             stdin: None,
             disk: "disk5".into(),
             writes,
+            optional: false,
         }
     }
 
@@ -319,14 +341,14 @@ mod tests {
         );
         assert!(
             refused(check(&cmd(true, &["secureErase", "0", "disk5"]), &d, DEV))
-                .starts_with("unknown diskutil command")
+                .starts_with("unknown command")
         );
         assert!(refused(check(
             &cmd(true, &["apfs", "deleteVolume", "disk6s1"]),
             &d,
             DEV
         ))
-        .starts_with("unknown diskutil command"));
+        .starts_with("unknown command"));
         let mut c = cmd(true, &["eraseVolume", "free", "none", "disk5s1"]);
         c.disk = "disk4".into();
         assert_eq!(
@@ -397,6 +419,61 @@ mod tests {
         let mut ram = image();
         ram.bus = Some("Virtual Interface".into());
         assert!(check(&w, &ram, DEV).is_err());
+    }
+
+    #[test]
+    fn allows_resizing_and_mounting_but_not_other_apfs_commands() {
+        let d = image();
+        check(&cmd(true, &["apfs", "resizeContainer", "disk5s1", "300000000B"]), &d, DEV).unwrap();
+        check(&cmd(true, &["resizeVolume", "disk5s1", "300000000B"]), &d, DEV).unwrap();
+        check(&cmd(true, &["unmountDisk", "disk5"]), &d, DEV).unwrap();
+        check(&cmd(true, &["mountDisk", "disk5"]), &d, DEV).unwrap();
+        assert!(check(&cmd(false, &["unmountDisk", "disk5"]), &d, DEV).is_err());
+        assert!(check(&cmd(true, &["resizeVolume", "disk5s1", "limits"]), &d, DEV).is_err());
+        assert!(check(&cmd(true, &["apfs", "addVolume", "disk6", "APFS", "x"]), &d, DEV).is_err());
+        assert!(check(&cmd(true, &["unmountDisk", "disk4"]), &d, DEV).is_err());
+    }
+
+    fn table(args: &[&str]) -> ToolCommand {
+        ToolCommand {
+            program: Program::PartitionTable,
+            ..cmd(true, args)
+        }
+    }
+
+    #[test]
+    fn table_writes_are_checked_like_other_writes() {
+        let d = image();
+        let add = table(&["add", "disk5", "GPT", "1048576", "1048576", "basic", "X"]);
+        check(&add, &d, DEV).unwrap();
+        assert!(check(&table(&["remove", "disk5"]), &d, DEV).is_err());
+        assert_eq!(
+            refused(check(&table(&["add", "disk4", "GPT", "1", "1", "basic", "X"]), &d, DEV)),
+            "disk4 is not part of disk5"
+        );
+        let mut usb = image();
+        usb.is_virtual = false;
+        usb.bus = Some("USB".into());
+        assert!(check(&add, &usb, DEV).is_err());
+    }
+
+    #[test]
+    fn table_arguments_are_validated() {
+        let mut d = image();
+        d.size = 2_147_483_648;
+        let p = |args: &[&str]| crate::raw::parse(&table(args), &d).map(|_| ());
+        p(&["add", "disk5", "GPT", "1048576", "1048576", "apfs", "X"]).unwrap();
+        assert!(p(&["add", "disk5", "MBR", "1048576", "1048576", "basic", "X"])
+            .unwrap_err()
+            .contains("GPT table"));
+        assert!(p(&["add", "disk5", "GPT", "1000", "1048576", "basic", "X"])
+            .unwrap_err()
+            .contains("aligned"));
+        assert!(p(&["add", "disk5", "GPT", "2147483136", "1048576", "basic", "X"])
+            .unwrap_err()
+            .contains("does not fit"));
+        assert!(p(&["add", "disk5", "GPT", "1048576", "1048576", "zfs", "X"]).is_err());
+        assert!(p(&["add", "disk6", "GPT", "1048576", "1048576", "basic", "X"]).is_err());
     }
 
     #[test]
