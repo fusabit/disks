@@ -750,6 +750,8 @@ code.raw { font-size: 11.5px; }
 }
 .queue-text { display: flex; flex-direction: column; }
 .queue-error, .form-error, .error-text { color: var(--danger-text); }
+.input.invalid { border-color: var(--danger-text); }
+.name-note { min-height: 1.3em; }
 .queue-error { font-size: 12px; }
 .queue-item.failed .queue-num { color: var(--danger-text); border-color: var(--danger-text); }
 .pending-badge {

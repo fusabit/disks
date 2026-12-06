@@ -39,6 +39,31 @@ function segmented<T extends string>(
   return group;
 }
 
+/** The Name field: an optional name with a live message from core under it
+ *  (what is refused and why, or what an empty name becomes). */
+function nameField(initial: string, getFs: () => NewFs): { input: HTMLInputElement; el: HTMLElement; refresh: () => void } {
+  const input = h("input", { type: "text", class: "input", value: initial, spellcheck: "false", autocomplete: "off", "aria-label": "Name (optional)" }) as HTMLInputElement;
+  const note = h("div", { class: "field-help name-note", "aria-live": "polite" });
+  let seq = 0;
+  const refresh = () => {
+    const mine = ++seq;
+    const fs = getFs();
+    void api.checkName(fs, input.value).then((r) => {
+      if (mine !== seq) return;
+      const typed = input.value.trim();
+      input.placeholder = fs === "ext4" || fs === "ntfs" ? "Optional" : "Optional (default name)";
+      input.classList.toggle("invalid", !!r.error);
+      note.className = `field-help name-note${r.error ? " form-error" : ""}`;
+      if (r.error) note.textContent = r.error;
+      else if (typed === "") note.textContent = r.effective ? `Left empty: it will be named “${r.effective}”.` : "Left empty: the partition gets no name.";
+      else if (r.effective !== typed) note.textContent = `It will be saved as “${r.effective}”.`;
+      else note.textContent = "";
+    });
+  };
+  input.addEventListener("input", refresh);
+  return { input, el: field("Name (optional)", input, note), refresh };
+}
+
 function field(label: string, control: HTMLElement, help?: HTMLElement | string): HTMLElement {
   return h("div", { class: "field" }, h("div", { class: "field-label" }, label), control, help ? h("div", { class: "field-help" }, help) : null);
 }
@@ -127,10 +152,11 @@ export function newPartitionDialog(opts: {
   const maxFor = (f: NewFs) => Math.max(0, Math.min(Math.floor((free.size - MIB) / MIB) * MIB, f === "fat32" ? 2 * 1024 ** 4 : Infinity));
   const minFor = (f: NewFs) => ({ apfs: 64, fat32: 40, exfat: 8, hfsPlus: 16, ext4: 16, ntfs: 16 })[f] * MIB;
   let size = maxFor(fs);
-  let name = "Untitled";
+  let name = "";
 
   const fsHelp = h("span", {});
-  const nameInput = h("input", { type: "text", class: "input", value: name, maxlength: "32", spellcheck: "false", "aria-label": "Name" }) as HTMLInputElement;
+  const nameFld = nameField(name, () => fs);
+  const nameInput = nameFld.input;
   const sizeInput = h("input", { type: "text", class: "input size-input", inputmode: "decimal", "aria-label": "Size" }) as HTMLInputElement;
   const unitSelect = h("select", { class: "input unit", "aria-label": "Unit" }, h("option", { value: "MB" }, "MB"), h("option", { value: "GB" }, "GB")) as HTMLSelectElement;
   const fill = h("div", { class: "size-fill" });
@@ -235,13 +261,7 @@ export function newPartitionDialog(opts: {
     const wasMax = size >= maxFor(fs);
     fs = v;
     fsHelp.textContent = FS_OPTIONS.find((o) => o.value === v)!.help;
-    if (fs === "fat32" && name === "Untitled") {
-      name = "UNTITLED";
-      nameInput.value = name;
-    } else if (fs !== "fat32" && name === "UNTITLED") {
-      name = "Untitled";
-      nameInput.value = name;
-    }
+    nameFld.refresh();
     setSize(wasMax ? maxFor(fs) : size);
   };
 
@@ -251,7 +271,7 @@ export function newPartitionDialog(opts: {
     body: [
       h("p", { class: "muted small" }, `In ${formatBytes(free.size)} of free space on ${diskTitle(d)}.`),
       field("File system", segmented("File system", FS_OPTIONS, fs, setFs), fsHelp),
-      field("Name", nameInput),
+      nameFld.el,
       field("Size", h("div", { class: "size-row" }, sizeInput, unitSelect), "Type a size, or drag the edge in the bar below."),
       bar,
       summary,
@@ -339,11 +359,11 @@ export function formatDialog(opts: {
   const current: Partial<Record<FsKey, NewFs>> = { apfs: "apfs", exfat: "exfat", fat32: "fat32", hfsplus: "hfsPlus", ext4: "ext4", ntfs: "ntfs" };
   let fs: NewFs = current[part.fs.key] ?? "exfat";
   if (fs === "apfs" && d.scheme.kind === "mbr") fs = "exfat";
-  let name = part.volumeName ?? "Untitled";
-  if (fs === "fat32") name = name.toUpperCase();
+  let name = part.volumeName ?? "";
 
   const fsHelp = h("span", {});
-  const nameInput = h("input", { type: "text", class: "input", value: name, maxlength: "255", spellcheck: "false", "aria-label": "Name" }) as HTMLInputElement;
+  const nameFld = nameField(name, () => fs);
+  const nameInput = nameFld.input;
   const summary = h("p", { class: "summary-line", "aria-live": "polite" });
   const op = (): Operation => ({ kind: "formatPartition", disk: d.id, partition: part.id, offset: part.offset, fs, name });
   let dialog: Dialog | undefined;
@@ -352,6 +372,7 @@ export function formatDialog(opts: {
   const setFs = (v: NewFs) => {
     fs = v;
     fsHelp.textContent = FS_OPTIONS.find((o) => o.value === v)!.help;
+    nameFld.refresh();
     check.run();
   };
   nameInput.addEventListener("input", () => {
@@ -365,7 +386,7 @@ export function formatDialog(opts: {
     body: [
       h("p", { class: "muted small" }, `${part.displayName} · ${part.fs.label} · ${formatBytes(opts.size)} on ${diskTitle(d)}.`),
       field("New file system", segmented("File system", FS_OPTIONS, fs, setFs), fsHelp),
-      field("Name", nameInput),
+      nameFld.el,
       h("div", { class: "notice warn-box", role: "note" }, h("strong", {}, "All data on this partition will be erased."), h("p", {}, "The partition keeps its place and size; everything stored on it is lost when you press Apply.")),
       summary,
       h("p", { class: "muted small" }, "The change is only queued. Nothing is written until you press Apply and confirm."),

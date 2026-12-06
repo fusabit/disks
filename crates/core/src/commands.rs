@@ -299,29 +299,33 @@ fn entry_kind(fs: NewFs) -> EntryKind {
 /// Makes an ext4 or NTFS file system on partition `target` (an
 /// identifier, or a placeholder for one) that starts at byte `start`.
 fn make_fs(id: &str, fs: NewFs, name: &str, target: &str, start: u64, block: u64) -> ToolCommand {
+    // An empty name means no label at all: neither tool is given -L.
+    let label: Vec<&str> = if name.is_empty() {
+        vec![]
+    } else {
+        vec!["-L", name]
+    };
     match fs {
         NewFs::Ntfs => {
             let (sector, hidden) = (block.to_string(), (start / block).to_string());
             let dev = block_device(target);
-            ToolCommand::bundled(
-                id,
-                FsTool::Mkntfs,
-                true,
-                // -Q quick (no zeroing); -F because mkntfs does not
-                // recognise macOS device nodes; -s/-p because it can't ask
-                // macOS for the sector size and start.
-                &[
-                    "-Q", "-F", "-s", &sector, "-p", &hidden, "-H", "255", "-S", "63", "-L", name,
-                    &dev,
-                ],
-            )
+            // -Q quick (no zeroing); -F because mkntfs does not
+            // recognise macOS device nodes; -s/-p because it can't ask
+            // macOS for the sector size and start.
+            let mut args = vec![
+                "-Q", "-F", "-s", &sector, "-p", &hidden, "-H", "255", "-S", "63",
+            ];
+            args.extend(&label);
+            args.push(&dev);
+            ToolCommand::bundled(id, FsTool::Mkntfs, true, &args)
         }
-        _ => ToolCommand::bundled(
-            id,
-            FsTool::Mke2fs,
-            true,
-            &["-F", "-q", "-t", "ext4", "-L", name, &block_device(target)],
-        ),
+        _ => {
+            let dev = block_device(target);
+            let mut args = vec!["-F", "-q", "-t", "ext4"];
+            args.extend(&label);
+            args.push(&dev);
+            ToolCommand::bundled(id, FsTool::Mke2fs, true, &args)
+        }
     }
 }
 

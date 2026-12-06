@@ -315,14 +315,15 @@ fn names_are_checked() {
         err(&p(NewFs::Fat32, "MUCH TOO LONG")),
         "FAT32 names can have at most 11 characters."
     );
-    assert_eq!(err(&p(NewFs::Exfat, "  ")), "Enter a name.");
+    // An empty name is fine: the file system's default is used.
+    assert_eq!(p(NewFs::Exfat, "  ").error, None);
     assert_eq!(
         err(&p(NewFs::Exfat, "-rf")),
         "The name can't start with \"-\"."
     );
     assert_eq!(
         err(&p(NewFs::Exfat, "a/b")),
-        "The name can't contain \":\", \"/\" or control characters."
+        "exFAT names can't contain : / * ? \\ \" < > or |."
     );
     assert_eq!(p(NewFs::Exfat, "My Data").error, None);
 }
@@ -409,7 +410,7 @@ fn format_is_queued_with_a_warning_summary() {
     assert_eq!(p.error, None);
     assert_eq!(
         p.steps[0].summary,
-        "disk5: format partition Test exFAT as exFAT (all data on it will be erased)"
+        "disk5: format partition Test exFAT as exFAT, named “Data” (all data on it will be erased)"
     );
     assert_eq!(
         p.steps[0].commands,
@@ -453,7 +454,7 @@ fn format_rules_are_checked() {
     );
     assert_eq!(
         e(&[format("disk5s2", NewFs::Exfat, "sixteen chars xx")]),
-        "exFAT names can have at most 15 characters."
+        "exFAT names can have at most 11 characters."
     );
     assert_eq!(
         e(&[delete("disk5s2"), format("disk5s2", NewFs::Exfat, "A")]),
@@ -806,4 +807,97 @@ fn ext4_and_ntfs_partitions_can_be_created_on_mbr() {
         );
         assert!(p.error.is_none(), "{fs:?}: {:?}", p.error);
     }
+}
+
+/// What `diskutil eraseVolume` / `addPartition` accepted and refused, tested
+/// on disk images (macOS 26), name by name.
+#[test]
+fn names_follow_what_diskutil_accepts() {
+    let ok = |fs: NewFs, n: &str| fs.normalise_name(n).unwrap_or_else(|e| panic!("{n:?}: {e}"));
+    let bad = |fs: NewFs, n: &str| assert!(fs.normalise_name(n).is_err(), "{n:?} should be refused");
+
+    // exFAT: 11 characters and 23 UTF-8 bytes; case kept; no : / * ? \ " < > |
+    assert_eq!(ok(NewFs::Exfat, "ABCDEFGHIJK"), "ABCDEFGHIJK");
+    assert_eq!(ok(NewFs::Exfat, "abc.d,e;f=g"), "abc.d,e;f=g");
+    assert_eq!(ok(NewFs::Exfat, "日日日日日日日é"), "日日日日日日日é");
+    assert_eq!(ok(NewFs::Exfat, "ééééééééééé"), "ééééééééééé");
+    bad(NewFs::Exfat, "Helper exFAT"); // 12 characters: the one diskutil refused
+    bad(NewFs::Exfat, "日日日日日日日日"); // 24 bytes
+    bad(NewFs::Exfat, "😀😀😀😀😀😀"); // 12 UTF-16 units
+    for c in [":", "/", "*", "?", "\\", "\"", "<", ">", "|"] {
+        bad(NewFs::Exfat, &format!("a{c}b"));
+    }
+
+    // FAT32: upper case, 11 characters, ASCII only, no . , ; [ ] = + and the
+    // exFAT set (diskutil accepts = and + but stores "NO NAME").
+    assert_eq!(ok(NewFs::Fat32, "helper"), "HELPER");
+    assert_eq!(ok(NewFs::Fat32, "a!#$%&'()-@^_`{}~"[..11].trim()), "A!#$%&'()-@");
+    assert_eq!(ok(NewFs::Fat32, "a b"), "A B");
+    for n in ["abcdefghijkl", "a.b", "a,b", "a;b", "a[b]", "a=b", "a+b", "é", "日本", "a:b", "a|b"] {
+        bad(NewFs::Fat32, n);
+    }
+
+    // HFS+: 255 characters, no : or /.
+    assert_eq!(ok(NewFs::HfsPlus, "Helper exFAT *?\"<>|"), "Helper exFAT *?\"<>|");
+    ok(NewFs::HfsPlus, &"A".repeat(255));
+    bad(NewFs::HfsPlus, &"A".repeat(256));
+    bad(NewFs::HfsPlus, "a:b");
+    bad(NewFs::HfsPlus, "a/b");
+
+    // APFS: 255 characters; ":" and "/" are fine.
+    assert_eq!(ok(NewFs::Apfs, "a:b/c"), "a:b/c");
+    ok(NewFs::Apfs, &"日".repeat(255));
+    bad(NewFs::Apfs, &"日".repeat(256));
+
+    // Never a leading hyphen or control characters, in any file system.
+    for fs in [NewFs::Apfs, NewFs::Exfat, NewFs::Fat32, NewFs::HfsPlus, NewFs::Ext4, NewFs::Ntfs] {
+        bad(fs, "-x");
+        bad(fs, "a\tb");
+    }
+}
+
+#[test]
+fn an_empty_name_gets_the_default_or_no_label() {
+    for (fs, default) in [
+        (NewFs::Apfs, "Untitled"),
+        (NewFs::Exfat, "Untitled"),
+        (NewFs::HfsPlus, "Untitled"),
+        (NewFs::Fat32, "UNTITLED"),
+        (NewFs::Ext4, ""),
+        (NewFs::Ntfs, ""),
+    ] {
+        assert_eq!(fs.normalise_name("").unwrap(), default);
+        assert_eq!(fs.normalise_name("   ").unwrap(), default);
+        assert_eq!(fs.default_name(), default);
+    }
+}
+
+#[test]
+fn empty_names_show_in_the_summary_and_the_commands() {
+    let i = inv(vec![test_image()]);
+    let off = trailing_free_offset();
+    let p = |fs, name: &str| plan(&i, &[create(off, 100_000_000, fs, name)], DEV);
+    // diskutil needs a name: the default is used and shown.
+    let exfat = p(NewFs::Exfat, "");
+    assert_eq!(exfat.error, None);
+    assert!(exfat.steps[0].summary.contains("create exFAT partition Untitled,"), "{}", exfat.steps[0].summary);
+    assert!(exfat.steps[0].commands[0].contains("ExFAT Untitled"), "{:?}", exfat.steps[0].commands);
+    let fat = p(NewFs::Fat32, "");
+    assert!(fat.steps[0].commands[0].contains("UNTITLED"), "{:?}", fat.steps[0].commands);
+    // The bundled tools get no label at all.
+    for (fs, tool) in [(NewFs::Ext4, "mke2fs"), (NewFs::Ntfs, "mkntfs")] {
+        let q = p(fs, "");
+        assert_eq!(q.error, None);
+        assert!(q.steps[0].summary.contains("(no name)"), "{}", q.steps[0].summary);
+        let cmds = q.steps[0].commands.join("\n");
+        assert!(cmds.contains(tool) && !cmds.contains("-L"), "{cmds}");
+    }
+    // Format: the name used is part of the summary.
+    let f = plan(&i, &[format("disk5s2", NewFs::Exfat, "")], DEV);
+    assert_eq!(
+        f.steps[0].summary,
+        "disk5: format partition Test exFAT as exFAT, named “Untitled” (all data on it will be erased)"
+    );
+    let f = plan(&i, &[format("disk5s2", NewFs::Ntfs, "")], DEV);
+    assert!(f.steps[0].summary.contains("as NTFS, no name"), "{}", f.steps[0].summary);
 }

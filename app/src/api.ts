@@ -4,7 +4,7 @@
 
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AppInfo, ApplyReport, CheckResult, Inventory, Operation, Plan } from "./types";
+import type { AppInfo, ApplyReport, CheckResult, Inventory, NameCheck, NewFs, Operation, Plan } from "./types";
 
 export const inApp = isTauri();
 
@@ -12,6 +12,7 @@ export const api = {
   listQuick: () => invoke<Inventory>("list_disks_quick"),
   list: () => invoke<Inventory>("list_disks"),
   plan: (ops: Operation[]) => invoke<Plan>("plan_operations", { ops }),
+  checkName: (fs: NewFs, name: string) => invoke<NameCheck>("check_name", { fs, name }),
   check: (disk: string, partition: string | null) => invoke<CheckResult>("check_for_errors", { disk, partition }),
   apply: (ops: Operation[]) => invoke<ApplyReport>("apply_operations", { ops }),
   info: () => invoke<AppInfo>("app_info"),

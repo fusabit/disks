@@ -83,44 +83,75 @@ impl NewFs {
         }
     }
 
-    /// Checks a volume name and returns it as it will be written
-    /// (FAT32 names are stored in upper case).
+    /// The name `diskutil` gets when the user leaves the name empty: the
+    /// macOS default for the file system. ext4 and NTFS (our own tools)
+    /// take no name at all, so their label stays empty.
+    pub fn default_name(self) -> &'static str {
+        match self {
+            NewFs::Fat32 => "UNTITLED",
+            NewFs::Ext4 | NewFs::Ntfs => "",
+            _ => "Untitled",
+        }
+    }
+
+    /// Checks a volume name and returns it as it will be written: an empty
+    /// name becomes [`NewFs::default_name`], FAT32 names are stored in upper
+    /// case. The rules are what `diskutil` accepts for each file system
+    /// (tested on disk images, macOS 26): names it refuses are refused
+    /// here, with the reason.
     pub fn normalise_name(self, name: &str) -> Result<String, String> {
         let name = name.trim();
         if name.is_empty() {
-            return Err("Enter a name.".into());
+            return Ok(self.default_name().to_string());
         }
         if name.starts_with('-') {
             return Err("The name can't start with \"-\".".into());
         }
-        if name.chars().any(|c| c.is_control() || c == ':' || c == '/') {
-            return Err("The name can't contain \":\", \"/\" or control characters.".into());
+        if name.chars().any(char::is_control) {
+            return Err("The name can't contain control characters.".into());
         }
+        let units = name.encode_utf16().count();
+        let first_bad = |bad: &str| name.chars().find(|c| bad.contains(*c));
         match self {
+            // Everything but the length is allowed, ":" and "/" included.
+            NewFs::Apfs if units > 255 => Err("APFS names can have at most 255 characters.".into()),
+            NewFs::HfsPlus => {
+                if name.contains(':') || name.contains('/') {
+                    Err("HFS+ names can't contain \":\" or \"/\".".into())
+                } else if units > 255 {
+                    Err("HFS+ names can have at most 255 characters.".into())
+                } else {
+                    Ok(name.to_string())
+                }
+            }
+            NewFs::Exfat => {
+                if first_bad(":/*?\\\"<>|").is_some() {
+                    Err("exFAT names can't contain : / * ? \\ \" < > or |.".into())
+                } else if units > 11 {
+                    Err("exFAT names can have at most 11 characters.".into())
+                } else if name.len() > 23 {
+                    // diskutil measures the name in UTF-8: 23 bytes.
+                    Err("This name is too long for exFAT: letters outside A–Z take 2 to 4 of the 23 bytes it allows, so only about 7 to 11 fit.".into())
+                } else {
+                    Ok(name.to_string())
+                }
+            }
             NewFs::Fat32 => {
                 let upper = name.to_uppercase();
-                if upper.chars().count() > 11 {
-                    return Err("FAT32 names can have at most 11 characters.".into());
-                }
                 let ok = |c: char| c.is_ascii_alphanumeric() || " _-!#$%&'()@^`{}~".contains(c);
                 if !upper.chars().all(ok) {
-                    return Err("FAT32 names can only use A–Z, 0–9, spaces and _ - ! # $ % & ' ( ) @ ^ ` { } ~.".into());
+                    Err("FAT32 names can only use the letters A–Z (no accents), digits, spaces and _ - ! # $ % & ' ( ) @ ^ ` { } ~.".into())
+                } else if upper.chars().count() > 11 {
+                    Err("FAT32 names can have at most 11 characters.".into())
+                } else {
+                    Ok(upper)
                 }
-                Ok(upper)
-            }
-            NewFs::Exfat if name.chars().count() > 15 => {
-                Err("exFAT names can have at most 15 characters.".into())
-            }
-            NewFs::Apfs | NewFs::HfsPlus if name.chars().count() > 255 => {
-                Err("The name can have at most 255 characters.".into())
             }
             // ext labels are 16 bytes of UTF-8.
             NewFs::Ext4 if name.len() > 16 => {
                 Err("ext4 names can have at most 16 bytes (16 plain letters or digits).".into())
             }
-            NewFs::Ntfs if name.encode_utf16().count() > 32 => {
-                Err("NTFS names can have at most 32 characters.".into())
-            }
+            NewFs::Ntfs if units > 32 => Err("NTFS names can have at most 32 characters.".into()),
             NewFs::Ntfs if name.chars().any(|c| "\\*?\"<>|".contains(c)) => {
                 Err("NTFS names can't contain \\ * ? \" < > or |.".into())
             }
@@ -665,6 +696,15 @@ fn protection_text(reasons: &[ProtectionReason]) -> String {
     format!("This disk is locked: {why}.")
 }
 
+/// A volume name for a summary: quoted, or "no name" for an empty label.
+fn shown_name(name: &str) -> String {
+    if name.is_empty() {
+        "no name".into()
+    } else {
+        format!("named “{name}”")
+    }
+}
+
 fn partition_name(d: &Disk, id: &str) -> String {
     d.partitions
         .iter()
@@ -802,7 +842,7 @@ fn simulate(
                 "{}: create {} partition {}, {}",
                 d.id,
                 fs.kind().label(),
-                name,
+                if name.is_empty() { "(no name)" } else { &name },
                 format_bytes(*size)
             ))
         }
@@ -884,10 +924,11 @@ fn simulate(
             });
             sim.repairs.retain(|r| r != partition);
             Ok(format!(
-                "{}: format partition {} as {} (all data on it will be erased)",
+                "{}: format partition {} as {}, {} (all data on it will be erased)",
                 d.id,
                 partition_name(d, partition),
-                fs.kind().label()
+                fs.kind().label(),
+                shown_name(&name)
             ))
         }
 

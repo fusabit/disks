@@ -89,7 +89,7 @@ echo "Full run on $DEV (the disk image):"
 out="$(run_helper apply "{\"version\":1,\"disks\":[\"$DISK\"],\"imagesOnly\":true,\"operations\":[
   {\"kind\":\"formatPartition\",\"disk\":\"$DISK\",\"partition\":\"$FAT\",\"fs\":\"exfat\",\"name\":\"HELPERFMT\"},
   {\"kind\":\"deletePartition\",\"disk\":\"$DISK\",\"partition\":\"$NTFS\"},
-  {\"kind\":\"createPartition\",\"disk\":\"$DISK\",\"offset\":$NTFS_AT,\"size\":200000000,\"fs\":\"exfat\",\"name\":\"HELPERNEW\"}
+  {\"kind\":\"createPartition\",\"disk\":\"$DISK\",\"offset\":$NTFS_AT,\"size\":200000000,\"fs\":\"exfat\",\"name\":\"\"}
 ]}")" || die "the helper failed: $out $(cat "$WORK/apply.err")"
 echo "$out"
 grep -q '"type":"finished","completed":3,"error":null' <<<"$out" || die "not all 3 steps finished"
@@ -97,7 +97,7 @@ grep -q '"type":"finished","completed":3,"error":null' <<<"$out" || die "not all
 list="$(diskutil list "$DEV")"
 echo "$list"
 grep -q "HELPERFMT" <<<"$list" || die "the formatted partition is missing"
-grep -q "HELPERNEW" <<<"$list" || die "the new partition is missing"
+grep -q "Untitled" <<<"$list" || die "the new partition (empty name -> Untitled) is missing"
 [[ -z "$(slice_with_fs ntfs)" ]] || die "the NTFS partition is still there"
 echo
 echo "ok: the helper applied all 3 steps to $DEV"

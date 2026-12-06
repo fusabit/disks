@@ -172,6 +172,12 @@ export interface CheckResult {
   diskRepairable: boolean;
 }
 
+export interface NameCheck {
+  error: string | null;
+  /** The name as written: the default for an empty name; "" = no label. */
+  effective: string;
+}
+
 export interface ApplyReport {
   dryRun: boolean;
   completed: number;

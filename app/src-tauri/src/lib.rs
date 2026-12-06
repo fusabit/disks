@@ -110,6 +110,31 @@ fn plan_operations(state: State<'_, AppState>, ops: Vec<Operation>) -> Result<Pl
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NameCheck {
+    /// Why diskutil (or the bundled tool) would refuse the name.
+    error: Option<String>,
+    /// The name as it will be written: the default for an empty name, FAT32
+    /// in upper case. Empty when the file system gets no label.
+    effective: String,
+}
+
+/// Checks a volume name for a file system with core's rules. Pure.
+#[tauri::command]
+fn check_name(fs: ops::NewFs, name: String) -> NameCheck {
+    match fs.normalise_name(&name) {
+        Ok(effective) => NameCheck {
+            error: None,
+            effective,
+        },
+        Err(e) => NameCheck {
+            error: Some(e),
+            effective: String::new(),
+        },
+    }
+}
+
 struct CheckResult {
     /// One line per thing checked: the partition table, then each
     /// partition when the disk could not be verified as a whole.
@@ -460,3 +485,4 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running Fusabit Disks");
 }
+            check_name,
