@@ -669,6 +669,10 @@ code.raw { font-size: 11.5px; }
   will-change: transform;
   animation: ring-turn 55.6s linear infinite;
 }
+/* The corner ring stays still until the mark has landed, then starts
+ * turning 1 s later (pure CSS: runIntro adds .landed once). */
+.corner-mark .ring-spin { animation: none; }
+.corner-mark.landed .ring-spin { animation: ring-turn 55.6s linear 1s infinite; }
 @keyframes ring-turn {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }

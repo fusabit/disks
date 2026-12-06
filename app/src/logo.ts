@@ -114,5 +114,7 @@ export function runIntro(app: HTMLElement, corner: HTMLElement): void {
     overlay?.remove();
     app.classList.remove("app-hidden");
     corner.classList.remove("corner-hidden");
+    // Landed: the ring starts turning 1 s from now (CSS animation-delay).
+    markSlot.classList.add("landed");
   }
 }
