@@ -997,3 +997,18 @@ select.input { padding-right: 6px; }
 @media (prefers-reduced-motion: reduce) {
   .about-mark .ring { animation: none; }
 }
+
+/* Dialog titles are titles, not section labels. */
+.dialog-title { text-transform: none; color: var(--text); letter-spacing: -0.01em; font-weight: 700; font-size: 17px; }
+/* Disabled primary/danger buttons must not look active. */
+.btn-primary:disabled, .btn-danger:disabled {
+  background: var(--surface-2);
+  border-color: var(--line);
+  color: var(--muted);
+  opacity: 1;
+}
+.btn:disabled:hover { border-color: var(--line); }
+.field > .segmented { align-self: flex-start; }
+/* Chips without a colour of their own keep their theme text colour. */
+.chip.fs-free, .chip.fs-unknown { color: var(--muted); }
+.chip.fs-efi, .chip.fs-recovery { color: var(--text); }

@@ -44,6 +44,8 @@ let queue: Operation[] = [];
 let plan: Plan | null = null;
 let applying = false;
 let selectedDiskId: string | null = null;
+/** Set once the user chose a disk; until then the best one is picked. */
+let userPicked = false;
 /** Selected row per disk: a partition id, "new:<step>" or "free:<offset>". */
 const selectedRow = new Map<string, string>();
 const demo = !inApp;
@@ -121,8 +123,10 @@ async function load(): Promise<void> {
 }
 
 function pickDisk(): void {
-  if (inventory && !inventory.disks.some((d) => d.id === selectedDiskId)) {
-    selectedDiskId = inventory.disks[0]?.id ?? null;
+  if (inventory && (!userPicked || !inventory.disks.some((d) => d.id === selectedDiskId))) {
+    // Sidebar order (external, images, internal); unlocked disks first.
+    const rank = (d: Disk) => (d.protection.isProtected ? 10 : 0) + (d.location === "internal" && !d.isVirtual ? 2 : d.isVirtual ? 1 : 0);
+    selectedDiskId = [...inventory.disks].sort((a, b) => rank(a) - rank(b))[0]?.id ?? null;
   }
 }
 
@@ -397,6 +401,7 @@ function renderList(inv: Inventory): void {
           const pending = pendingCount(d.id);
           const pick = () => {
             selectedDiskId = d.id;
+            userPicked = true;
             render();
           };
           return h(

@@ -112,7 +112,7 @@ export function bestUsedFor(kind: FsKey): string {
     case "recovery":
       return "Repairing or reinstalling the operating system. Leave it alone.";
     case "free":
-      return "A new partition: right-click it, or choose Partition → New Partition….";
+      return "A new partition: right-click it, or choose Partition → New Partition.";
     case "unknown":
       return "Unknown format. macOS can't read it; it may be empty or used by another system.";
   }

@@ -1,4 +1,3 @@
-import { resolve } from "node:path";
 import { defineConfig } from "vite";
 
 // Tauri expects a fixed port and must see Rust errors in the terminal.
@@ -15,8 +14,8 @@ export default defineConfig({
     outDir: "dist",
     rollupOptions: {
       input: {
-        main: resolve(__dirname, "index.html"),
-        about: resolve(__dirname, "about.html"),
+        main: `${import.meta.dirname}/index.html`,
+        about: `${import.meta.dirname}/about.html`,
       },
     },
   },

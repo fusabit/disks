@@ -98,12 +98,14 @@ const FS_OPTIONS: { value: NewFs; label: string; help: string }[] = [
   { value: "fat32", label: "FAT32", help: "Works almost everywhere; files under 4 GB. Name: up to 11 capital letters." },
 ];
 
-/** 1, 2 or 5 × 10ⁿ MiB, roughly 1/200 of the range. */
+const MB = 1e6;
+
+/** 1, 2 or 5 × 10ⁿ MB (decimal, like the sizes shown), about 1/200 of the range. */
 function snapStep(max: number): number {
-  const target = Math.max(1, max / MIB / 200);
+  const target = Math.max(1, max / MB / 200);
   const p = 10 ** Math.floor(Math.log10(target));
   const n = [1, 2, 5, 10].find((m) => m * p >= target) ?? 10;
-  return n * p * MIB;
+  return n * p * MB;
 }
 
 export function newPartitionDialog(opts: {
@@ -154,7 +156,8 @@ export function newPartitionDialog(opts: {
 
   function setSize(bytes: number, fromTyping = false): void {
     const max = maxFor(fs);
-    size = Math.max(0, Math.min(max, Math.floor(bytes / MIB) * MIB));
+    // Whole MB, so typed and dragged sizes read as round numbers.
+    size = bytes >= max ? max : Math.max(0, Math.floor(bytes / MB) * MB);
     if (!fromTyping) showSize();
     drawBar();
     validate();
