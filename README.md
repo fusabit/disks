@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="https://github.com/fusabit/.github/raw/main/assets/fusabit-logo-color.png" alt="Fusabit" width="280">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/fusabit-logo-color-fundal-inchis.png">
+    <img src="assets/fusabit-logo-color.png" alt="Fusabit" width="280">
+  </picture>
 </p>
 
 <h1 align="center">Fusabit Disks</h1>
