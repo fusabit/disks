@@ -40,8 +40,10 @@ fn dry_run() -> bool {
     std::env::var_os("FUSABIT_DRY_RUN").is_some()
 }
 
+/// FUSABIT_IMAGES_ONLY=1: hidden safety mode for automated testing; only
+/// disk images can be changed. No badge or other sign in the UI.
 fn policy() -> Policy {
-    Policy::for_this_build()
+    Policy::from_images_only(std::env::var("FUSABIT_IMAGES_ONLY").ok().as_deref())
 }
 
 async fn blocking<T: Send + 'static>(
@@ -310,7 +312,6 @@ struct AppInfo {
     version: &'static str,
     build: &'static str,
     dry_run: bool,
-    development: bool,
 }
 
 #[tauri::command]
@@ -319,7 +320,6 @@ fn app_info() -> AppInfo {
         version: env!("CARGO_PKG_VERSION"),
         build: env!("FUSABIT_BUILD"),
         dry_run: dry_run(),
-        development: cfg!(debug_assertions),
     }
 }
 

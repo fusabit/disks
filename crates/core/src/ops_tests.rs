@@ -679,7 +679,14 @@ fn nothing_is_planned_while_details_are_loading() {
 }
 
 #[test]
-fn development_builds_never_change_physical_disks() {
+fn images_only_mode_needs_exactly_one() {
+    assert_eq!(Policy::from_images_only(Some("1")), DEV);
+    assert_eq!(Policy::from_images_only(None), RELEASE);
+    assert_eq!(Policy::from_images_only(Some("0")), RELEASE);
+}
+
+#[test]
+fn images_only_mode_never_changes_physical_disks() {
     let mut d = test_image();
     d.is_virtual = false;
     d.bus = Some("USB".into());
@@ -687,9 +694,10 @@ fn development_builds_never_change_physical_disks() {
     let i = inv(vec![d]);
     assert_eq!(
         err(&plan(&i, &[delete("disk5s2")], DEV)),
-        "This is a development build: it only changes disk images, never physical disks."
+        "Only disk images can be changed while FUSABIT_IMAGES_ONLY=1 is set."
     );
-    // The shipped app may, but only with the disk's name typed in.
+    // Normally physical disks may be changed, but only with the disk's name
+    // typed in.
     let release = plan(&i, &[delete("disk5s2")], RELEASE);
     assert_eq!(release.error, None);
     assert_eq!(

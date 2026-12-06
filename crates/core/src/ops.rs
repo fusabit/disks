@@ -233,19 +233,21 @@ impl Operation {
     }
 }
 
-/// Whether physical disks may be changed. The shipped app allows it; debug
-/// builds do not (in development only disk images
-/// are ever written).
+/// Whether physical disks may be changed. Normally they may (after the
+/// queue, confirmation and Apply). The hidden images-only mode for
+/// automated testing (`FUSABIT_IMAGES_ONLY=1`)
+/// allows only disk images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
     pub allow_physical_writes: bool,
 }
 
 impl Policy {
-    /// Release builds allow physical disks; debug builds only disk images.
-    pub fn for_this_build() -> Policy {
+    /// The policy for the value of `FUSABIT_IMAGES_ONLY`: exactly "1"
+    /// limits writes to disk images.
+    pub fn from_images_only(value: Option<&str>) -> Policy {
         Policy {
-            allow_physical_writes: !cfg!(debug_assertions),
+            allow_physical_writes: value != Some("1"),
         }
     }
 }
@@ -663,8 +665,7 @@ fn check_disk(d: &Disk, inv: &Inventory, policy: Policy) -> Result<(), String> {
     }
     if !d.is_virtual && !policy.allow_physical_writes {
         return Err(
-            "This is a development build: it only changes disk images, never physical disks."
-                .into(),
+            "Only disk images can be changed while FUSABIT_IMAGES_ONLY=1 is set.".into(),
         );
     }
     Ok(())

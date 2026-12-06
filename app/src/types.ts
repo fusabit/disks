@@ -174,5 +174,4 @@ export interface AppInfo {
   version: string;
   build: string;
   dryRun: boolean;
-  development: boolean;
 }

@@ -6,8 +6,8 @@
 //! - only known subcommands, with the expected read/write kind;
 //! - every device identifier in it must belong to the target disk;
 //! - writes are refused on protected disks;
-//! - writes to physical disks are refused unless the policy allows them
-//!   (debug builds never do);
+//! - writes to physical disks are refused when the policy says images only
+//!   (`FUSABIT_IMAGES_ONLY=1`);
 //! - nothing runs that still refers to a not-yet-created partition.
 
 use std::io::Write;
@@ -152,7 +152,7 @@ pub fn check(cmd: &ToolCommand, disk: &Disk, policy: Policy) -> Result<(), ToolE
         let image = disk.is_virtual && disk.bus.as_deref() == Some("Disk Image");
         if !image && !policy.allow_physical_writes {
             return refuse(format!(
-                "{} is not a disk image, and this build never writes to physical disks",
+                "{} is not a disk image, and FUSABIT_IMAGES_ONLY=1 allows only disk images",
                 disk.id
             ));
         }
@@ -404,14 +404,14 @@ mod tests {
     }
 
     #[test]
-    fn development_builds_never_write_to_physical_disks() {
+    fn images_only_mode_never_writes_to_physical_disks() {
         let mut d = image();
         d.is_virtual = false;
         d.bus = Some("USB".into());
         let w = cmd(true, &["eraseVolume", "free", "none", "disk5s1"]);
         assert_eq!(
             refused(check(&w, &d, DEV)),
-            "disk5 is not a disk image, and this build never writes to physical disks"
+            "disk5 is not a disk image, and FUSABIT_IMAGES_ONLY=1 allows only disk images"
         );
         check(&w, &d, RELEASE).unwrap();
         // A virtual disk that is not a disk image (e.g. a RAM disk) is not

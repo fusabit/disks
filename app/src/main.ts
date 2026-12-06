@@ -14,7 +14,7 @@ import { runIntro } from "./logo";
 import { applyChanges, checkForErrors, confirmDiscard, formatDialog, newPartitionDialog, newTableDialog, resizeDialog, snapStep } from "./actions";
 import { initTheme, themeSwitch } from "./theme";
 import { attachTooltip } from "./tooltip";
-import type { ApfsContainer, ApfsVolume, AppInfo, Disk, DiskPreview, FsKind, Inventory, Operation, Partition, Plan, ResizeInfo } from "./types";
+import type { ApfsContainer, ApfsVolume, Disk, DiskPreview, FsKind, Inventory, Operation, Partition, Plan, ResizeInfo } from "./types";
 import { dialogOpen, openContextMenu, alertDialog, type MenuEntry } from "./ui";
 import { loadViewPrefs, viewMenu } from "./view";
 
@@ -37,7 +37,6 @@ const applyBtn = document.getElementById("apply") as HTMLButtonElement;
 
 let inventory: Inventory | null = null;
 let scannedAt: Date | null = null;
-let appInfo: AppInfo | null = null;
 /** Pending changes, in order. Nothing is written until Apply. */
 let queue: Operation[] = [];
 /** The queue as planned by core against the last full scan. */
@@ -75,8 +74,7 @@ async function start(): Promise<void> {
     return load();
   }
   void api.info().then((info) => {
-    appInfo = info;
-    pillEl.textContent = info.dryRun ? "Dry run: commands are only printed" : info.development ? "Development build: disk images only" : "";
+    pillEl.textContent = info.dryRun ? "Dry run: commands are only printed" : "";
     pillEl.hidden = !pillEl.textContent;
     render();
   });
@@ -207,9 +205,6 @@ function lockReason(d: Disk): string | null {
   if (d.protection.isProtected) {
     const { lines } = protectionSummary(d.protection.reasons);
     return `This disk is locked. ${lines[0] ?? ""}`.trim();
-  }
-  if (appInfo?.development && !d.isVirtual) {
-    return "This is a development build: it only changes disk images, never physical disks.";
   }
   return null;
 }
@@ -772,7 +767,7 @@ function renderDisk(d: Disk): HTMLElement {
       { class: "section-head" },
       h("h2", {}, pendingCount(d.id) ? "Layout after pending changes" : "Layout"),
       lock && !demo
-        ? h("span", { class: "locked-chip", title: lock }, icon("lock", "icon lock"), d.protection.isProtected ? "Locked" : lockShort(d))
+        ? h("span", { class: "locked-chip", title: lock }, icon("lock", "icon lock"), d.protection.isProtected ? "Locked" : lockShort())
         : null,
     ),
     renderMap(d, key),
@@ -783,10 +778,9 @@ function renderDisk(d: Disk): HTMLElement {
   );
 }
 
-function lockShort(d: Disk): string {
+function lockShort(): string {
   if (applying) return "Applying…";
   if (!plan || inventory?.detailsPending) return "Loading details…";
-  if (appInfo?.development && !d.isVirtual) return "Read-only in development builds";
   return "Locked";
 }
 
