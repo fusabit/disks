@@ -4,10 +4,13 @@
 //! No other crate in the workspace may open `/dev/disk*`, `/dev/rdisk*`,
 //! `/dev/sd*`, `\\.\PhysicalDrive*` or similar.
 //!
-//! At this stage (MVP step 1: read-only listing) nothing needs raw access,
-//! so this crate only defines the interface. There are deliberately no
-//! backends yet: discovery uses `diskutil` in the `platform` crate, which
-//! never opens a device itself.
+//! Today all changes are made by running `diskutil` (see [`tool`]), which
+//! is also the only way this program starts a tool that changes a disk.
+//! The [`Device`] trait is for our own raw reads and writes later (e.g. for
+//! partition tables `diskutil` can't edit). Discovery uses read-only
+//! `diskutil` queries in the `platform` crate and never opens a device.
+
+pub mod tool;
 
 use std::fmt;
 

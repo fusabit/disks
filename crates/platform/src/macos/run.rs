@@ -1,4 +1,5 @@
-//! Runs `diskutil`. Only the read-only `list` and `info` subcommands can be
+//! Runs `diskutil` and `hdiutil` for discovery. Only the read-only
+//! `diskutil list`, `diskutil info` and `hdiutil info` queries can be
 //! expressed here: there is no way to pass arbitrary arguments.
 
 use std::collections::HashMap;
@@ -7,14 +8,17 @@ use std::process::Command;
 use fusabit_core::Inventory;
 
 use super::plist_types::DiskutilInfo;
-use super::{build_inventory, ids_needing_info, parse_info, parse_list, Error};
+use super::{build_inventory, ids_needing_info, parse_hdiutil_info, parse_info, parse_list, Error};
 
 const DISKUTIL: &str = "/usr/sbin/diskutil";
+const HDIUTIL: &str = "/usr/bin/hdiutil";
 
-/// The only diskutil invocations this program makes.
+/// The only discovery invocations this module makes.
 enum ReadOnlyQuery<'a> {
     List,
     Info(&'a str),
+    /// `hdiutil info`: which disk images are attached, and from which file.
+    Images,
 }
 
 /// `disk<N>` optionally followed by `s<N>` groups, e.g. `disk4s2`,
@@ -29,19 +33,28 @@ pub fn is_valid_device_id(id: &str) -> bool {
 }
 
 fn run(query: ReadOnlyQuery<'_>) -> Result<Vec<u8>, Error> {
-    let args: Vec<&str> = match query {
-        ReadOnlyQuery::List => vec!["list", "-plist"],
+    let (program, args): (&str, Vec<&str>) = match query {
+        ReadOnlyQuery::List => (DISKUTIL, vec!["list", "-plist"]),
         ReadOnlyQuery::Info(id) => {
             if !is_valid_device_id(id) {
                 return Err(Error::InvalidDeviceId(id.to_string()));
             }
-            vec!["info", "-plist", id]
+            (DISKUTIL, vec!["info", "-plist", id])
         }
+        ReadOnlyQuery::Images => (HDIUTIL, vec!["info", "-plist"]),
     };
-    let out = Command::new(DISKUTIL).args(&args).output()?;
+    let started = std::time::Instant::now();
+    let out = Command::new(program).args(&args).output()?;
+    if std::env::var_os("FUSABIT_TIMING").is_some() {
+        eprintln!(
+            "fusabit:   {program} {} took {:?}",
+            args.join(" "),
+            started.elapsed()
+        );
+    }
     if !out.status.success() {
         return Err(Error::Command {
-            args: args.join(" "),
+            args: format!("{program} {}", args.join(" ")),
             stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
         });
     }
@@ -53,10 +66,48 @@ fn run(query: ReadOnlyQuery<'_>) -> Result<Vec<u8>, Error> {
 /// If `diskutil info` fails for one device, that device is still listed
 /// with fewer details (and is treated as protected).
 pub fn discover() -> Result<Inventory, Error> {
-    let list = parse_list(&run(ReadOnlyQuery::List)?)?;
+    let started = std::time::Instant::now();
+    // `hdiutil info` runs alongside the diskutil queries.
+    let (list, images) = std::thread::scope(|scope| {
+        let images = scope.spawn(image_paths);
+        let list = run(ReadOnlyQuery::List).and_then(|b| parse_list(&b));
+        (list, images.join().unwrap_or_default())
+    });
+    let list = list?;
     let ids = ids_needing_info(&list);
     let infos = query_infos_in_parallel(&ids);
-    Ok(build_inventory(&list, &infos))
+    let inventory = build_inventory(&list, &infos, &images);
+    if std::env::var_os("FUSABIT_TIMING").is_some() {
+        eprintln!("fusabit: discovery took {:?}", started.elapsed());
+    }
+    Ok(inventory)
+}
+
+/// Fast first look: `diskutil list` and `hdiutil info` only (tens of
+/// milliseconds), without the per-device `diskutil info` queries, which can
+/// take seconds while a sleeping USB drive wakes up. Without those details
+/// every disk's location is unknown, so every disk is protected; the result
+/// is marked `details_pending` and must be followed by [`discover`].
+pub fn discover_quick() -> Result<Inventory, Error> {
+    let (list, images) = std::thread::scope(|scope| {
+        let images = scope.spawn(image_paths);
+        let list = run(ReadOnlyQuery::List).and_then(|b| parse_list(&b));
+        (list, images.join().unwrap_or_default())
+    });
+    let mut inventory = build_inventory(&list?, &HashMap::new(), &images);
+    inventory.details_pending = true;
+    Ok(inventory)
+}
+
+/// Attached disk images by whole-disk id. Failure only loses the names.
+fn image_paths() -> HashMap<String, String> {
+    match run(ReadOnlyQuery::Images).and_then(|b| parse_hdiutil_info(&b)) {
+        Ok(info) => info.image_paths(),
+        Err(e) => {
+            eprintln!("fusabit: hdiutil info: {e}");
+            HashMap::new()
+        }
+    }
 }
 
 /// How many `diskutil info` processes may run at the same time.

@@ -17,6 +17,10 @@ pub struct Inventory {
     /// APFS containers whose physical store was not found on any listed disk.
     /// Kept so that nothing the OS reports is silently hidden.
     pub unattached_containers: Vec<ApfsContainer>,
+    /// True for a quick first scan that has the layout but not yet the
+    /// per-device details. Every disk is then protected (location unknown)
+    /// until the full scan arrives.
+    pub details_pending: bool,
 }
 
 /// Where a disk is connected, as reported by the OS.
@@ -60,6 +64,8 @@ pub struct Disk {
     pub location: Location,
     /// True for disk images and other virtual devices.
     pub is_virtual: bool,
+    /// For an attached disk image: the image file it comes from.
+    pub image_path: Option<String>,
     pub removable: bool,
     pub ejectable: bool,
     pub block_size: Option<u64>,
@@ -76,6 +82,8 @@ pub struct Disk {
 pub struct Partition {
     /// OS identifier, e.g. `disk4s2`.
     pub id: String,
+    /// Byte offset from the start of the disk, when the OS reports it.
+    pub offset: Option<u64>,
     pub size: u64,
     /// Partition type as reported by the OS, e.g. `EFI`, `Apple_APFS`,
     /// `Microsoft Basic Data`, `Linux Filesystem`.
@@ -168,6 +176,7 @@ mod tests {
     fn part(id: &str, size: u64, mount: Option<&str>) -> Partition {
         Partition {
             id: id.into(),
+            offset: None,
             size,
             type_name: None,
             filesystem: None,
@@ -190,6 +199,7 @@ mod tests {
             bus: None,
             location: Location::External,
             is_virtual: false,
+            image_path: None,
             removable: false,
             ejectable: true,
             block_size: Some(512),

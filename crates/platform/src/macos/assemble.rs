@@ -102,6 +102,7 @@ fn filesystem_of(info: Option<&DiskutilInfo>) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn new_partition(
     id: String,
+    offset: Option<u64>,
     size: u64,
     type_name: Option<String>,
     filesystem: Option<String>,
@@ -114,6 +115,7 @@ fn new_partition(
     let display_name = partition_display_name(volume_name.as_deref(), fs, apfs_container.is_some());
     Partition {
         id,
+        offset,
         size,
         type_name,
         filesystem,
@@ -130,7 +132,11 @@ fn new_partition(
 ///
 /// Missing `info` entries are tolerated; the affected disk then gets
 /// `Location::Unknown`, which makes it protected.
-pub fn build_inventory(list: &DiskutilList, infos: &HashMap<String, DiskutilInfo>) -> Inventory {
+pub fn build_inventory(
+    list: &DiskutilList,
+    infos: &HashMap<String, DiskutilInfo>,
+    image_paths: &HashMap<String, String>,
+) -> Inventory {
     let mut containers: HashMap<String, ApfsContainer> = HashMap::new();
     let mut container_order: Vec<String> = Vec::new();
     for entry in list
@@ -169,6 +175,7 @@ pub fn build_inventory(list: &DiskutilList, infos: &HashMap<String, DiskutilInfo
                     .or_else(|| pinfo.and_then(|i| non_empty(&i.mount_point)));
                 new_partition(
                     p.device_identifier.clone(),
+                    pinfo.and_then(|i| i.partition_offset),
                     p.size,
                     non_empty(&p.content),
                     filesystem,
@@ -194,6 +201,7 @@ pub fn build_inventory(list: &DiskutilList, infos: &HashMap<String, DiskutilInfo
                 .or_else(|| info.and_then(|i| non_empty(&i.mount_point)));
             partitions.push(new_partition(
                 entry.device_identifier.clone(),
+                Some(0),
                 entry.size,
                 non_empty(&entry.content),
                 filesystem_of(info),
@@ -230,6 +238,7 @@ pub fn build_inventory(list: &DiskutilList, infos: &HashMap<String, DiskutilInfo
             bus,
             location,
             is_virtual,
+            image_path: image_paths.get(&entry.device_identifier).cloned(),
             removable: info.and_then(|i| i.removable_media).unwrap_or(false),
             ejectable: info.and_then(|i| i.ejectable).unwrap_or(false),
             block_size: info.and_then(|i| i.device_block_size),
@@ -251,5 +260,6 @@ pub fn build_inventory(list: &DiskutilList, infos: &HashMap<String, DiskutilInfo
     Inventory {
         disks,
         unattached_containers,
+        details_pending: false,
     }
 }

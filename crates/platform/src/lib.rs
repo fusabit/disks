@@ -7,4 +7,4 @@
 pub mod macos;
 
 #[cfg(target_os = "macos")]
-pub use macos::discover;
+pub use macos::{discover, discover_quick};

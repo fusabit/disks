@@ -120,10 +120,62 @@ pub struct DiskutilInfo {
     pub volume_name: Option<String>,
     #[serde(rename = "MountPoint", default)]
     pub mount_point: Option<String>,
+    #[serde(rename = "PartitionMapPartitionOffset", default)]
+    pub partition_offset: Option<u64>,
     #[serde(rename = "FreeSpace", default)]
     pub free_space: Option<u64>,
     #[serde(rename = "WholeDisk", default)]
     pub whole_disk: Option<bool>,
+}
+
+/// `hdiutil info -plist`: attached disk images.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HdiutilInfo {
+    #[serde(default)]
+    pub images: Vec<HdiutilImage>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HdiutilImage {
+    #[serde(rename = "image-path", default)]
+    pub image_path: Option<String>,
+    #[serde(rename = "system-entities", default)]
+    pub system_entities: Vec<HdiutilEntity>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HdiutilEntity {
+    #[serde(rename = "dev-entry", default)]
+    pub dev_entry: Option<String>,
+}
+
+impl HdiutilInfo {
+    /// Whole-disk identifier (e.g. `disk5`) → image file path.
+    pub fn image_paths(&self) -> std::collections::HashMap<String, String> {
+        let mut out = std::collections::HashMap::new();
+        for image in &self.images {
+            let Some(path) = image.image_path.as_ref().filter(|p| !p.is_empty()) else {
+                continue;
+            };
+            for e in &image.system_entities {
+                let Some(id) = e.dev_entry.as_deref().and_then(|d| d.strip_prefix("/dev/")) else {
+                    continue;
+                };
+                // Whole disks only: `disk5`, not `disk5s1`.
+                if id
+                    .strip_prefix("disk")
+                    .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    out.insert(id.to_string(), path.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+pub fn parse_hdiutil_info(bytes: &[u8]) -> Result<HdiutilInfo, Error> {
+    Ok(plist::from_bytes(bytes)?)
 }
 
 pub fn parse_list(bytes: &[u8]) -> Result<DiskutilList, Error> {

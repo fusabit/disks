@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>framework</key><string>693</string>
+	<key>images</key>
+	<array>
+		<dict>
+			<key>image-path</key><string>/Users/someone/scratch/fusabit-test-disk.dmg</string>
+			<key>image-type</key><string>read/write</string>
+			<key>system-entities</key>
+			<array>
+				<dict><key>content-hint</key><string>GUID_partition_scheme</string><key>dev-entry</key><string>/dev/disk5</string></dict>
+				<dict><key>content-hint</key><string>Apple_APFS</string><key>dev-entry</key><string>/dev/disk5s1</string></dict>
+				<dict><key>content-hint</key><string>Microsoft Basic Data</string><key>dev-entry</key><string>/dev/disk5s2</string></dict>
+			</array>
+		</dict>
+		<dict>
+			<key>image-path</key><string></string>
+			<key>system-entities</key>
+			<array><dict><key>dev-entry</key><string>/dev/disk9</string></dict></array>
+		</dict>
+	</array>
+</dict>
+</plist>

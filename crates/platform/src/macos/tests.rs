@@ -25,7 +25,7 @@ fn all_infos() -> HashMap<String, DiskutilInfo> {
 }
 
 fn fixture_inventory() -> fusabit_core::Inventory {
-    build_inventory(&parse_list(LIST).unwrap(), &all_infos())
+    build_inventory(&parse_list(LIST).unwrap(), &all_infos(), &HashMap::new())
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn mbr_stick_and_blank_disk_image() {
 fn missing_info_makes_disk_protected() {
     let mut infos = all_infos();
     infos.remove("disk4");
-    let inv = build_inventory(&parse_list(LIST).unwrap(), &infos);
+    let inv = build_inventory(&parse_list(LIST).unwrap(), &infos, &HashMap::new());
     let d4 = &inv.disks[1];
     assert_eq!(d4.location, Location::Unknown);
     assert_eq!(d4.device_node, "/dev/disk4");
@@ -201,7 +201,7 @@ fn missing_info_makes_disk_protected() {
 fn container_without_listed_store_is_kept() {
     let mut list = parse_list(LIST).unwrap();
     list.all_disks_and_partitions[1].apfs_physical_stores[0].device_identifier = "disk99s2".into();
-    let inv = build_inventory(&list, &all_infos());
+    let inv = build_inventory(&list, &all_infos(), &HashMap::new());
     assert_eq!(inv.unattached_containers.len(), 1);
     assert_eq!(inv.unattached_containers[0].id, "disk1");
     assert!(inv.disks[0].partitions[0].apfs_container.is_none());
@@ -220,7 +220,7 @@ fn whole_disk_file_system_becomes_single_partition() {
 </dict></array>
 <key>WholeDisks</key><array><string>disk7</string></array>
 </dict></plist>"#;
-    let inv = build_inventory(&parse_list(list).unwrap(), &HashMap::new());
+    let inv = build_inventory(&parse_list(list).unwrap(), &HashMap::new(), &HashMap::new());
     let d = &inv.disks[0];
     assert_eq!(d.scheme, PartitionScheme::None);
     assert_eq!(d.partitions.len(), 1);
@@ -282,7 +282,7 @@ fn free_space_ignored_when_info_says_mounted_elsewhere_but_list_does_not() {
     // Mount point missing everywhere -> no free space even if info has one.
     let mut infos = all_infos();
     infos.get_mut("disk4s3").unwrap().free_space = Some(123);
-    let inv = build_inventory(&parse_list(LIST).unwrap(), &infos);
+    let inv = build_inventory(&parse_list(LIST).unwrap(), &infos, &HashMap::new());
     assert_eq!(inv.disks[1].partitions[2].free_space, None);
 }
 
@@ -307,4 +307,41 @@ fn partitions_get_neutral_kinds_and_display_names() {
             ("disk5s1", FsKind::Fat32, "STICK"),
         ]
     );
+}
+
+#[test]
+fn hdiutil_info_maps_whole_disks_to_image_files() {
+    let info =
+        parse_hdiutil_info(include_bytes!("../../tests/fixtures/hdiutil-info.plist")).unwrap();
+    let paths = info.image_paths();
+    assert_eq!(
+        paths.len(),
+        1,
+        "slices and images without a path are skipped"
+    );
+    assert_eq!(
+        paths["disk5"],
+        "/Users/someone/scratch/fusabit-test-disk.dmg"
+    );
+
+    let mut images = HashMap::new();
+    images.insert("disk6".to_string(), "/tmp/x.dmg".to_string());
+    let inv = build_inventory(&parse_list(LIST).unwrap(), &all_infos(), &images);
+    let blank = inv.disks.iter().find(|d| d.id == "disk6").unwrap();
+    assert_eq!(blank.image_path.as_deref(), Some("/tmp/x.dmg"));
+}
+
+#[test]
+fn layout_without_details_protects_every_disk() {
+    // What discover_quick() builds: list only, no `diskutil info`.
+    let inv = build_inventory(&parse_list(LIST).unwrap(), &HashMap::new(), &HashMap::new());
+    assert!(!inv.disks.is_empty());
+    for d in &inv.disks {
+        assert!(
+            d.protection.is_protected,
+            "{} must be locked without details",
+            d.id
+        );
+        assert_eq!(d.location, Location::Unknown);
+    }
 }

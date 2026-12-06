@@ -838,12 +838,16 @@ dependencies = [
 [[package]]
 name = "fusabit-disk-io"
 version = "0.1.0"
+dependencies = [
+ "fusabit-core",
+]
 
 [[package]]
 name = "fusabit-disks"
 version = "0.1.0"
 dependencies = [
  "fusabit-core",
+ "fusabit-disk-io",
  "fusabit-platform",
  "serde",
  "serde_json",

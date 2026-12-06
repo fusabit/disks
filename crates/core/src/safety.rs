@@ -85,6 +85,7 @@ mod tests {
     fn partition(id: &str, mount: Option<&str>) -> Partition {
         Partition {
             id: id.into(),
+            offset: None,
             size: 100,
             type_name: None,
             filesystem: None,
@@ -107,6 +108,7 @@ mod tests {
             bus: Some("USB".into()),
             location: Location::External,
             is_virtual: false,
+            image_path: None,
             removable: true,
             ejectable: true,
             block_size: Some(512),

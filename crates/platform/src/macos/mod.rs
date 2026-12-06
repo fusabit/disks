@@ -6,9 +6,11 @@ mod plist_types;
 mod run;
 
 pub use assemble::{build_inventory, ids_needing_info};
-pub use plist_types::{parse_info, parse_list, DiskutilInfo, DiskutilList};
+pub use plist_types::{
+    parse_hdiutil_info, parse_info, parse_list, DiskutilInfo, DiskutilList, HdiutilInfo,
+};
 #[cfg(target_os = "macos")]
-pub use run::{discover, is_valid_device_id};
+pub use run::{discover, discover_quick, is_valid_device_id};
 
 /// Errors from macOS discovery.
 #[derive(Debug, thiserror::Error)]
@@ -17,7 +19,7 @@ pub enum Error {
     Parse(#[from] plist::Error),
     #[error("could not run diskutil: {0}")]
     Io(#[from] std::io::Error),
-    #[error("diskutil {args} failed: {stderr}")]
+    #[error("{args} failed: {stderr}")]
     Command { args: String, stderr: String },
     #[error("refusing invalid device identifier {0:?}")]
     InvalidDeviceId(String),
