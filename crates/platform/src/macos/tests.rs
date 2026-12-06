@@ -285,3 +285,26 @@ fn free_space_ignored_when_info_says_mounted_elsewhere_but_list_does_not() {
     let inv = build_inventory(&parse_list(LIST).unwrap(), &infos);
     assert_eq!(inv.disks[1].partitions[2].free_space, None);
 }
+
+#[test]
+fn partitions_get_neutral_kinds_and_display_names() {
+    use fusabit_core::FsKind;
+    let inv = fixture_inventory();
+    let got: Vec<(&str, FsKind, &str)> = inv
+        .disks
+        .iter()
+        .flat_map(|d| d.partitions.iter())
+        .map(|p| (p.id.as_str(), p.fs, p.display_name.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("disk0s1", FsKind::Apfs, "APFS container"),
+            ("disk0s2", FsKind::Apfs, "APFS container"),
+            ("disk4s1", FsKind::EfiSystem, "EFI"),
+            ("disk4s2", FsKind::Exfat, "BACKUP"),
+            ("disk4s3", FsKind::Unknown, "Unknown partition"),
+            ("disk5s1", FsKind::Fat32, "STICK"),
+        ]
+    );
+}

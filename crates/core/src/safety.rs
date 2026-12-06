@@ -88,6 +88,8 @@ mod tests {
             size: 100,
             type_name: None,
             filesystem: None,
+            fs: crate::FsKind::Unknown,
+            display_name: String::new(),
             volume_name: None,
             mount_point: mount.map(Into::into),
             free_space: None,
@@ -227,5 +229,55 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn disk_image(partitions: Vec<Partition>) -> Disk {
+        let mut d = external_disk(partitions);
+        d.media_name = Some("Disk Image".into());
+        d.bus = Some("Disk Image".into());
+        d.is_virtual = true;
+        d.removable = false;
+        d
+    }
+
+    #[test]
+    fn external_disk_image_is_not_protected() {
+        // What scripts/make-test-disk.sh produces.
+        let d = disk_image(vec![
+            apfs_partition("disk5s1", &[Some("/Volumes/Test APFS")]),
+            partition("disk5s2", Some("/Volumes/Test exFAT")),
+        ]);
+        assert!(!assess(&d).is_protected);
+    }
+
+    #[test]
+    fn disk_images_get_no_exemption() {
+        // Being virtual never lifts a protection: an image that macOS calls
+        // internal, that we cannot place, or that holds the running system
+        // is refused like any physical disk.
+        let mut d = disk_image(vec![]);
+        d.location = Location::Internal;
+        assert_eq!(assess(&d).reasons, vec![ProtectionReason::Internal]);
+
+        d.location = Location::Unknown;
+        assert_eq!(assess(&d).reasons, vec![ProtectionReason::LocationUnknown]);
+
+        let d = disk_image(vec![apfs_partition(
+            "disk5s1",
+            &[Some("/"), Some("/System/Volumes/Data")],
+        )]);
+        let p = assess(&d);
+        assert!(p.is_protected);
+        assert_eq!(p.reasons[0], ProtectionReason::BootDisk);
+    }
+
+    #[test]
+    fn physical_internal_disk_stays_locked_whatever_else_is_true() {
+        let mut d = external_disk(vec![partition("disk0s2", Some("/Volumes/Spare"))]);
+        d.location = Location::Internal;
+        d.removable = true;
+        d.ejectable = true;
+        d.bus = Some("USB".into());
+        assert!(assess(&d).is_protected);
     }
 }

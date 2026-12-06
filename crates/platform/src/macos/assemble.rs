@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use fusabit_core::{
-    assess, ApfsContainer, ApfsVolume, Disk, Inventory, Location, Partition, PartitionScheme,
-    Protection,
+    assess, partition_display_name, ApfsContainer, ApfsVolume, Disk, FsKind, Inventory, Location,
+    Partition, PartitionScheme, Protection,
 };
 
 use super::plist_types::{DiskutilInfo, DiskutilList, ListApfsVolume, ListDisk};
@@ -97,6 +97,35 @@ fn filesystem_of(info: Option<&DiskutilInfo>) -> Option<String> {
     })
 }
 
+/// Build a partition, deriving its neutral file-system kind and the name
+/// shown first in the UI.
+#[allow(clippy::too_many_arguments)]
+fn new_partition(
+    id: String,
+    size: u64,
+    type_name: Option<String>,
+    filesystem: Option<String>,
+    volume_name: Option<String>,
+    free_space: Option<u64>,
+    mount_point: Option<String>,
+    apfs_container: Option<ApfsContainer>,
+) -> Partition {
+    let fs = FsKind::classify(type_name.as_deref(), filesystem.as_deref());
+    let display_name = partition_display_name(volume_name.as_deref(), fs, apfs_container.is_some());
+    Partition {
+        id,
+        size,
+        type_name,
+        filesystem,
+        fs,
+        display_name,
+        volume_name,
+        mount_point,
+        free_space,
+        apfs_container,
+    }
+}
+
 /// Combine `diskutil list` with per-device `diskutil info` results.
 ///
 /// Missing `info` entries are tolerated; the affected disk then gets
@@ -138,17 +167,17 @@ pub fn build_inventory(list: &DiskutilList, infos: &HashMap<String, DiskutilInfo
                     filesystem_of(pinfo).or_else(|| container.as_ref().map(|_| "APFS".to_string()));
                 let mount_point = non_empty(&p.mount_point)
                     .or_else(|| pinfo.and_then(|i| non_empty(&i.mount_point)));
-                Partition {
-                    id: p.device_identifier.clone(),
-                    size: p.size,
-                    type_name: non_empty(&p.content),
+                new_partition(
+                    p.device_identifier.clone(),
+                    p.size,
+                    non_empty(&p.content),
                     filesystem,
-                    volume_name: non_empty(&p.volume_name)
+                    non_empty(&p.volume_name)
                         .or_else(|| pinfo.and_then(|i| non_empty(&i.volume_name))),
-                    free_space: free_space_of(pinfo, &mount_point),
+                    free_space_of(pinfo, &mount_point),
                     mount_point,
-                    apfs_container: container,
-                }
+                    container,
+                )
             })
             .collect();
 
@@ -163,17 +192,17 @@ pub fn build_inventory(list: &DiskutilList, infos: &HashMap<String, DiskutilInfo
             }
             let mount_point = non_empty(&entry.mount_point)
                 .or_else(|| info.and_then(|i| non_empty(&i.mount_point)));
-            partitions.push(Partition {
-                id: entry.device_identifier.clone(),
-                size: entry.size,
-                type_name: non_empty(&entry.content),
-                filesystem: filesystem_of(info),
-                volume_name: non_empty(&entry.volume_name)
+            partitions.push(new_partition(
+                entry.device_identifier.clone(),
+                entry.size,
+                non_empty(&entry.content),
+                filesystem_of(info),
+                non_empty(&entry.volume_name)
                     .or_else(|| info.and_then(|i| non_empty(&i.volume_name))),
-                free_space: free_space_of(info, &mount_point),
+                free_space_of(info, &mount_point),
                 mount_point,
-                apfs_container: containers.get(&entry.device_identifier).cloned(),
-            });
+                containers.get(&entry.device_identifier).cloned(),
+            ));
             if let Some(c) = containers.get(&entry.device_identifier) {
                 attached.insert(c.id.clone());
             }

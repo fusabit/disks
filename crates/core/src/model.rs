@@ -5,6 +5,7 @@
 
 use serde::Serialize;
 
+use crate::fs_kind::FsKind;
 use crate::safety::Protection;
 
 /// Everything discovered in one scan.
@@ -79,8 +80,15 @@ pub struct Partition {
     /// Partition type as reported by the OS, e.g. `EFI`, `Apple_APFS`,
     /// `Microsoft Basic Data`, `Linux Filesystem`.
     pub type_name: Option<String>,
-    /// Human-readable file system name, e.g. `ExFAT`, `APFS`.
+    /// File system name as reported by the OS, e.g. `ExFAT`, `MS-DOS (FAT32)`.
     pub filesystem: Option<String>,
+    /// Neutral file-system family, from [`FsKind::classify`]. The UI shows
+    /// its label instead of the raw strings above.
+    pub fs: FsKind,
+    /// Name shown first in the UI: the volume name, or a neutral
+    /// description such as "APFS container". See
+    /// [`crate::partition_display_name`].
+    pub display_name: String,
     pub volume_name: Option<String>,
     pub mount_point: Option<String>,
     /// Free bytes in the file system, when it is mounted and the OS reports
@@ -163,6 +171,8 @@ mod tests {
             size,
             type_name: None,
             filesystem: None,
+            fs: crate::FsKind::Unknown,
+            display_name: String::new(),
             volume_name: None,
             mount_point: mount.map(Into::into),
             free_space: None,

@@ -3,8 +3,10 @@
 //! This crate is pure logic. It never calls the operating system, so all of
 //! it can be unit-tested anywhere. `core` decides, `disk-io` executes.
 
+pub mod fs_kind;
 pub mod model;
 pub mod safety;
 
+pub use fs_kind::{partition_display_name, FsKind};
 pub use model::*;
 pub use safety::{assess, Protection, ProtectionReason};
