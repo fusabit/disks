@@ -1,0 +1,494 @@
+// Dialogs for the operations. Every change only goes into the queue; the
+// one exception is the Apply dialog, which runs the queue after the user
+// confirmed it. Checks are read-only and run at once.
+
+import { api, onProgress, type Progress } from "./api";
+import { h } from "./dom";
+import { diskTitle, formatBytes } from "./format";
+import type { Disk, Inventory, NewFs, Operation, Plan, TableScheme } from "./types";
+import { openDialog, type Dialog } from "./ui";
+
+const MIB = 1024 * 1024;
+type Submit<T> = (value: T) => Promise<string | null>;
+
+function segmented<T extends string>(
+  label: string,
+  options: { value: T; label: string }[],
+  initial: T,
+  onChange: (v: T) => void,
+): HTMLElement {
+  const group = h("div", { class: "segmented", role: "radiogroup", "aria-label": label });
+  const buttons = options.map((o) =>
+    h(
+      "button",
+      {
+        type: "button",
+        role: "radio",
+        "aria-checked": String(o.value === initial),
+        onclick: () => {
+          for (const b of buttons) b.setAttribute("aria-checked", String(b === btn(o.value)));
+          onChange(o.value);
+        },
+        "data-value": o.value,
+      },
+      o.label,
+    ),
+  );
+  const btn = (v: T) => buttons.find((b) => b.dataset.value === v)!;
+  group.append(...buttons);
+  return group;
+}
+
+function field(label: string, control: HTMLElement, help?: HTMLElement | string): HTMLElement {
+  return h("div", { class: "field" }, h("div", { class: "field-label" }, label), control, help ? h("div", { class: "field-help" }, help) : null);
+}
+
+// ---------------------------------------------------------------- new partition table
+
+export function newTableDialog(d: Disk, partitions: number, submit: Submit<TableScheme>): void {
+  let scheme: TableScheme = "gpt";
+  const error = h("p", { class: "form-error", role: "alert" });
+  const help = h("span", {});
+  const setHelp = () => {
+    help.textContent =
+      scheme === "gpt"
+        ? "GPT: the modern choice for Macs and PCs. Required for APFS."
+        : "MBR: for older PCs and devices that don't understand GPT. FAT32 and exFAT only.";
+  };
+  setHelp();
+  const what =
+    partitions === 0
+      ? "This disk has no partitions, so nothing is lost."
+      : `It erases every partition on ${diskTitle(d)} (${partitions === 1 ? "1 partition" : `${partitions} partitions`}). All data on them is lost when you press Apply.`;
+  openDialog({
+    title: "New Partition Table",
+    body: [
+      field(
+        "Partition table",
+        segmented("Partition table", [{ value: "gpt", label: "GPT" }, { value: "mbr", label: "MBR" }], scheme, (v) => {
+          scheme = v;
+          setHelp();
+        }),
+        help,
+      ),
+      h("div", { class: "notice warn-box", role: "note" }, h("strong", {}, "This erases the whole disk."), h("p", {}, what)),
+      h("p", { class: "muted small" }, "The change is only queued. Nothing is written until you press Apply and confirm."),
+      error,
+    ],
+    buttons: [
+      { label: "Cancel" },
+      {
+        label: "Add to Queue",
+        kind: "danger",
+        action: async () => {
+          const err = await submit(scheme);
+          error.textContent = err ?? "";
+          return err ? false : undefined;
+        },
+      },
+    ],
+  });
+}
+
+// ---------------------------------------------------------------- new partition
+
+const FS_OPTIONS: { value: NewFs; label: string; help: string }[] = [
+  { value: "apfs", label: "APFS", help: "Macs only. Needs a GPT partition table." },
+  { value: "exfat", label: "exFAT", help: "Mac, Windows and Linux; files of any size." },
+  { value: "fat32", label: "FAT32", help: "Works almost everywhere; files under 4 GB. Name: up to 11 capital letters." },
+];
+
+/** 1, 2 or 5 × 10ⁿ MiB, roughly 1/200 of the range. */
+function snapStep(max: number): number {
+  const target = Math.max(1, max / MIB / 200);
+  const p = 10 ** Math.floor(Math.log10(target));
+  const n = [1, 2, 5, 10].find((m) => m * p >= target) ?? 10;
+  return n * p * MIB;
+}
+
+export function newPartitionDialog(opts: {
+  disk: Disk;
+  free: { offset: number; size: number };
+  tryOp: (op: Operation) => Promise<Plan>;
+  submit: Submit<Operation>;
+}): void {
+  const { disk: d, free } = opts;
+  let fs: NewFs = "exfat";
+  const maxFor = (f: NewFs) => Math.max(0, Math.min(Math.floor((free.size - MIB) / MIB) * MIB, f === "fat32" ? 2 * 1024 ** 4 : Infinity));
+  const minFor = (f: NewFs) => (f === "apfs" ? 64 : f === "fat32" ? 40 : 8) * MIB;
+  let size = maxFor(fs);
+  let name = "Untitled";
+  let valid = false;
+
+  const fsHelp = h("span", {});
+  const nameInput = h("input", { type: "text", class: "input", value: name, maxlength: "32", spellcheck: "false", "aria-label": "Name" }) as HTMLInputElement;
+  const sizeInput = h("input", { type: "text", class: "input size-input", inputmode: "decimal", "aria-label": "Size" }) as HTMLInputElement;
+  const unitSelect = h("select", { class: "input unit", "aria-label": "Unit" }, h("option", { value: "MB" }, "MB"), h("option", { value: "GB" }, "GB")) as HTMLSelectElement;
+  const fill = h("div", { class: "size-fill" });
+  const handle = h("div", { class: "size-handle", role: "slider", tabindex: "0", "aria-label": "Partition size" });
+  const rest = h("div", { class: "size-rest" });
+  const bar = h("div", { class: "size-bar" }, fill, rest, handle);
+  const summary = h("p", { class: "summary-line", "aria-live": "polite" });
+
+  function showSize(): void {
+    const unit = size >= 1e9 ? "GB" : "MB";
+    unitSelect.value = unit;
+    const v = size / (unit === "GB" ? 1e9 : 1e6);
+    sizeInput.value = unit === "GB" ? String(Math.round(v * 100) / 100) : String(Math.round(v));
+  }
+
+  function drawBar(): void {
+    const max = maxFor(fs);
+    const pct = max > 0 ? Math.min(100, (size / max) * 100) : 0;
+    fill.className = `size-fill fs-${fs} new`;
+    fill.style.width = `${pct}%`;
+    rest.style.width = `${100 - pct}%`;
+    handle.style.left = `${pct}%`;
+    handle.setAttribute("aria-valuemin", String(minFor(fs)));
+    handle.setAttribute("aria-valuemax", String(max));
+    handle.setAttribute("aria-valuenow", String(size));
+    handle.setAttribute("aria-valuetext", formatBytes(size));
+    fill.textContent = pct > 18 ? formatBytes(size) : "";
+    rest.textContent = 100 - pct > 18 ? `${formatBytes(Math.max(0, free.size - size))} stays free` : "";
+  }
+
+  function setSize(bytes: number, fromTyping = false): void {
+    const max = maxFor(fs);
+    size = Math.max(0, Math.min(max, Math.floor(bytes / MIB) * MIB));
+    if (!fromTyping) showSize();
+    drawBar();
+    validate();
+  }
+
+  function snapped(bytes: number): number {
+    const max = maxFor(fs);
+    const step = snapStep(max);
+    if (max - bytes < step / 2) return max;
+    return Math.max(minFor(fs), Math.round(bytes / step) * step);
+  }
+
+  function sizeFromPointer(e: PointerEvent): void {
+    const r = bar.getBoundingClientRect();
+    const t = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    setSize(snapped(t * maxFor(fs)));
+  }
+
+  bar.addEventListener("pointerdown", (e) => {
+    bar.setPointerCapture(e.pointerId);
+    handle.focus();
+    sizeFromPointer(e);
+  });
+  bar.addEventListener("pointermove", (e) => {
+    if (bar.hasPointerCapture(e.pointerId)) sizeFromPointer(e);
+  });
+  handle.addEventListener("keydown", (e) => {
+    const step = snapStep(maxFor(fs)) * (e.shiftKey ? 10 : 1);
+    const moves: Record<string, number> = { ArrowRight: step, ArrowUp: step, ArrowLeft: -step, ArrowDown: -step };
+    if (e.key in moves) setSize(snapped(size + moves[e.key]));
+    else if (e.key === "Home") setSize(minFor(fs));
+    else if (e.key === "End") setSize(maxFor(fs));
+    else return;
+    e.preventDefault();
+  });
+  const typed = () => {
+    const v = parseFloat(sizeInput.value.replace(",", "."));
+    if (Number.isFinite(v)) setSize(v * (unitSelect.value === "GB" ? 1e9 : 1e6), true);
+  };
+  sizeInput.addEventListener("input", typed);
+  sizeInput.addEventListener("blur", showSize);
+  unitSelect.addEventListener("change", typed);
+  nameInput.addEventListener("input", () => {
+    name = nameInput.value;
+    validate();
+  });
+
+  let seq = 0;
+  let timer: number | undefined;
+  function op(): Operation {
+    return { kind: "createPartition", disk: d.id, offset: free.offset, size, fs, name };
+  }
+  function validate(): void {
+    valid = false;
+    dialog?.setDisabled("Add to Queue", true);
+    window.clearTimeout(timer);
+    timer = window.setTimeout(async () => {
+      const mine = ++seq;
+      const p = await opts.tryOp(op());
+      if (mine !== seq) return;
+      if (p.error) {
+        summary.className = "summary-line form-error";
+        summary.textContent = p.error.message;
+      } else {
+        valid = true;
+        summary.className = "summary-line";
+        summary.textContent = p.steps[p.steps.length - 1]?.summary ?? "";
+      }
+      dialog.setDisabled("Add to Queue", !valid);
+    }, 120);
+  }
+
+  const setFs = (v: NewFs) => {
+    const wasMax = size >= maxFor(fs);
+    fs = v;
+    fsHelp.textContent = FS_OPTIONS.find((o) => o.value === v)!.help;
+    if (fs === "fat32" && name === "Untitled") {
+      name = "UNTITLED";
+      nameInput.value = name;
+    } else if (fs !== "fat32" && name === "UNTITLED") {
+      name = "Untitled";
+      nameInput.value = name;
+    }
+    setSize(wasMax ? maxFor(fs) : size);
+  };
+
+  const dialog: Dialog = openDialog({
+    title: "New Partition",
+    wide: true,
+    body: [
+      h("p", { class: "muted small" }, `In ${formatBytes(free.size)} of free space on ${diskTitle(d)}.`),
+      field("File system", segmented("File system", FS_OPTIONS, fs, setFs), fsHelp),
+      field("Name", nameInput),
+      field("Size", h("div", { class: "size-row" }, sizeInput, unitSelect), "Type a size, or drag the edge in the bar below."),
+      bar,
+      summary,
+      h("p", { class: "muted small" }, "The partition is only queued. Nothing is written until you press Apply and confirm."),
+    ],
+    buttons: [
+      { label: "Cancel" },
+      {
+        label: "Add to Queue",
+        kind: "primary",
+        disabled: true,
+        action: async () => {
+          if (!valid) return false;
+          const err = await opts.submit(op());
+          if (err) {
+            summary.className = "summary-line form-error";
+            summary.textContent = err;
+            return false;
+          }
+          return undefined;
+        },
+      },
+    ],
+  });
+  nameInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && valid) dialog.el.querySelector<HTMLButtonElement>('button[data-label="Add to Queue"]')?.click();
+  });
+  setFs(fs);
+  nameInput.focus();
+  nameInput.select();
+}
+
+// ---------------------------------------------------------------- check
+
+export function checkForErrors(opts: {
+  title: string;
+  disk: Disk;
+  partition: string | null;
+  canRepair: boolean;
+  repair: () => Promise<string | null>;
+}): void {
+  const dialog = openDialog({
+    title: opts.title,
+    dismissable: false,
+    body: [h("p", { class: "busy" }, h("span", { class: "spinner", "aria-hidden": "true" }), "Checking… This only reads the disk; it can take a minute.")],
+    buttons: [],
+  }) as Dialog & { dismissable: boolean };
+
+  const output = (text: string, command: string) =>
+    h(
+      "details",
+      { class: "output" },
+      h("summary", {}, "Show the full report"),
+      h("p", { class: "muted small" }, h("code", {}, command)),
+      h("pre", { class: "pre" }, text.trim() || "(no output)"),
+    );
+
+  api
+    .check(opts.disk.id, opts.partition)
+    .then((r) => {
+      dialog.dismissable = true;
+      if (r.ok) {
+        dialog.setBody(h("p", { class: "result ok" }, "No problems found."), output(r.output, r.command));
+        dialog.setButtons([{ label: "Close", kind: "primary", autofocus: true }]);
+        return;
+      }
+      const error = h("p", { class: "form-error", role: "alert" });
+      dialog.setBody(
+        h("p", { class: "result bad" }, "macOS reported problems, or could not finish the check."),
+        h(
+          "p",
+          {},
+          opts.canRepair
+            ? "You can queue a repair. It runs when you press Apply."
+            : "A repair can't be queued for this disk right now.",
+        ),
+        output(r.output, r.command),
+        error,
+      );
+      dialog.setButtons([
+        { label: "Close", autofocus: true },
+        ...(opts.canRepair
+          ? [
+              {
+                label: "Queue Repair",
+                kind: "primary" as const,
+                action: async () => {
+                  const err = await opts.repair();
+                  error.textContent = err ?? "";
+                  return err ? false : undefined;
+                },
+              },
+            ]
+          : []),
+      ]);
+    })
+    .catch((e) => {
+      dialog.dismissable = true;
+      dialog.setBody(h("p", { class: "result bad" }, "The check could not run."), h("p", {}, String(e)));
+      dialog.setButtons([{ label: "Close", kind: "primary", autofocus: true }]);
+    });
+}
+
+// ---------------------------------------------------------------- discard
+
+export function confirmDiscard(count: number, discard: () => void): void {
+  openDialog({
+    title: "Discard all pending changes?",
+    body: [
+      h(
+        "p",
+        {},
+        `${count === 1 ? "The pending change is" : `All ${count} pending changes are`} removed and the view returns to the disks as they are now. Nothing has been written to any disk.`,
+      ),
+    ],
+    buttons: [{ label: "Cancel", autofocus: true }, { label: "Discard", kind: "danger", action: discard }],
+  });
+}
+
+// ---------------------------------------------------------------- apply
+
+const ADMIN_HELP =
+  "This change needs administrator rights. Fusabit Disks never uses sudo; a separate privileged helper will handle such changes in a later version. Nothing after this step was run.";
+
+export function applyChanges(opts: {
+  inventory: Inventory;
+  queue: Operation[];
+  plan: Plan;
+  setApplying: (on: boolean) => void;
+  /** Called once the dialog closes; `keepQueue` when nothing was written. */
+  finished: (keepQueue: boolean) => void;
+}): void {
+  const { inventory, plan } = opts;
+  const queue = [...opts.queue];
+  const typed: Record<string, string> = {};
+  let keepQueue = true;
+  let ran = false;
+
+  const byDisk = new Map<string, string[]>();
+  for (const s of plan.steps) byDisk.set(s.disk, [...(byDisk.get(s.disk) ?? []), s.summary]);
+  const groups = [...byDisk.entries()].map(([id, summaries]) => {
+    const d = inventory.disks.find((x) => x.id === id);
+    const kind = d?.isVirtual ? "disk image" : "physical disk";
+    return h(
+      "section",
+      { class: "apply-group" },
+      h("h3", {}, d ? diskTitle(d) : id, h("span", { class: "muted small" }, ` · ${id} · ${kind}`)),
+      h("ul", {}, ...summaries.map((s) => h("li", {}, s))),
+    );
+  });
+  const commands = h(
+    "details",
+    { class: "output" },
+    h("summary", {}, "Show the exact commands"),
+    h("pre", { class: "pre" }, plan.steps.flatMap((s, i) => [`# ${i + 1}. ${s.summary}`, ...s.commands]).join("\n")),
+  );
+  const confirmFields = plan.confirmations.map((c) => {
+    const input = h("input", { type: "text", class: "input", spellcheck: "false", autocomplete: "off", "aria-label": `Name of ${c.disk}` }) as HTMLInputElement;
+    input.addEventListener("input", () => {
+      typed[c.disk] = input.value;
+      dialog.setDisabled("Apply", !allTyped());
+    });
+    return field(`${c.disk} is a physical disk. Type its name, “${c.name}”, to confirm:`, input);
+  });
+  const allTyped = () => plan.confirmations.every((c) => (typed[c.disk] ?? "").trim() === c.name);
+
+  const dialog = openDialog({
+    title: plan.steps.length === 1 ? "Apply 1 change" : `Apply ${plan.steps.length} changes`,
+    wide: true,
+    body: [
+      ...groups,
+      commands,
+      ...confirmFields,
+      h("p", { class: "question" }, "Are you sure you want to apply these changes? This operation cannot be undone."),
+    ],
+    buttons: [
+      { label: "Cancel", autofocus: true },
+      { label: "Apply", kind: "danger", disabled: !allTyped(), action: () => run() },
+    ],
+    onClose: () => {
+      if (ran) opts.finished(keepQueue);
+    },
+  }) as Dialog & { dismissable: boolean };
+
+  function run(): false {
+    ran = true;
+    dialog.dismissable = false;
+    opts.setApplying(true);
+    const items = plan.steps.map((s) => h("li", { class: "step pending" }, h("span", { class: "step-icon", "aria-hidden": "true" }), s.summary));
+    const status = h("p", { class: "busy" }, h("span", { class: "spinner", "aria-hidden": "true" }), "Applying… Don't disconnect the disk.");
+    dialog.setBody(h("ol", { class: "steps" }, ...items), status);
+    dialog.setButtons([]);
+    const stop = onProgress((p: Progress) => {
+      const li = items[p.step];
+      if (li) li.className = `step ${p.state}`;
+    });
+    api
+      .apply(queue, typed)
+      .then((r) => {
+        if (r.dryRun) {
+          dialog.setBody(
+            h("p", { class: "result ok" }, "Dry run: nothing was written."),
+            h("p", {}, "These are the exact commands Apply would run:"),
+            h("pre", { class: "pre" }, r.commands.join("\n")),
+          );
+          return;
+        }
+        // Something may have been written: the queue no longer matches the disks.
+        keepQueue = false;
+        items.forEach((li, i) => {
+          if (i < r.completed) li.className = "step done";
+          else if (i === r.completed && r.error) li.className = "step failed";
+          else if (i > r.completed) li.className = "step skipped";
+        });
+        if (r.error) {
+          const notRun = queue.length - r.completed - 1;
+          dialog.setBody(
+            h("ol", { class: "steps" }, ...items),
+            h("p", { class: "result bad" }, r.completed === 0 ? "The change failed. Nothing was changed." : `Stopped after ${r.completed} of ${queue.length} changes.`),
+            h("p", { class: "error-text" }, r.error),
+            r.needsAdmin ? h("p", {}, ADMIN_HELP) : null,
+            notRun > 0 ? h("p", { class: "muted" }, `The ${notRun === 1 ? "next change was" : `${notRun} later changes were`} not run and ${notRun === 1 ? "has" : "have"} been removed from the queue.`) : null,
+            h("p", { class: "muted" }, "The disks are scanned again so you see their real state."),
+          );
+        } else {
+          dialog.setBody(
+            h("ol", { class: "steps" }, ...items),
+            h("p", { class: "result ok" }, queue.length === 1 ? "The change was applied." : `All ${queue.length} changes were applied.`),
+          );
+        }
+      })
+      .catch((e) => {
+        // Refused before anything ran (e.g. the disk changed since planning).
+        dialog.setBody(h("p", { class: "result bad" }, "Nothing was applied."), h("p", { class: "error-text" }, String(e)));
+      })
+      .finally(() => {
+        void stop.then((f) => f());
+        opts.setApplying(false);
+        dialog.dismissable = true;
+        dialog.setButtons([{ label: "Close", kind: "primary", autofocus: true }]);
+      });
+    return false;
+  }
+}

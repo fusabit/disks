@@ -9,15 +9,24 @@
     <div id="app" class="app">
       <header class="topbar">
         <span class="wordmark">Fusabit Disks</span>
-        <span class="pill" id="readonly-pill">Read-only</span>
+        <span class="pill" id="mode-pill"></span>
         <div class="spacer"></div>
+        <div class="toolbar" role="toolbar" aria-label="Pending changes">
+          <button id="undo" class="btn" type="button" title="Undo the last queued change (⌘Z)" disabled>Undo</button>
+          <button id="discard" class="btn" type="button" title="Discard all pending changes" disabled>Discard</button>
+          <button id="apply" class="btn btn-primary" type="button" title="Review and apply the pending changes" disabled>Apply<span class="count"></span></button>
+        </div>
+        <div class="toolbar-sep" aria-hidden="true"></div>
         <div id="theme-slot"></div>
         <div id="view-slot"></div>
         <button id="refresh" class="btn" type="button">Refresh</button>
       </header>
       <div class="layout">
         <nav id="disk-list" class="sidebar" aria-label="Disks"></nav>
-        <main id="detail" class="detail"></main>
+        <div class="main-col">
+          <main id="detail" class="detail"></main>
+          <aside id="queue" class="queue-panel empty" aria-label="Pending changes"></aside>
+        </div>
       </div>
       <footer class="statusbar">
         <span id="status" class="status-text" aria-live="polite"></span>

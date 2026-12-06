@@ -1,7 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main window. Only core defaults; app commands are read-only.",
-  "windows": ["main"],
-  "permissions": ["core:default"]
+  "description": "Main and About windows. Core defaults, plus closing the About window from its Esc key handler. Disk changes only go through the app's own commands.",
+  "windows": [
+    "main",
+    "about"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-close"
+  ]
 }

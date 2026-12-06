@@ -49,6 +49,8 @@ export interface FsKind {
 
 export interface Partition {
   id: string;
+  /** Byte offset on the disk, when known. */
+  offset: number | null;
   size: number;
   /** Raw OS partition type; only shown as "Partition type (raw)". */
   typeName: string | null;
@@ -72,6 +74,8 @@ export interface Disk {
   bus: string | null;
   location: Location;
   isVirtual: boolean;
+  /** For an attached disk image: the image file. */
+  imagePath: string | null;
   removable: boolean;
   ejectable: boolean;
   blockSize: number | null;
@@ -82,4 +86,74 @@ export interface Disk {
 export interface Inventory {
   disks: Disk[];
   unattachedContainers: ApfsContainer[];
+  /** Quick first scan: layout only, every disk locked until details arrive. */
+  detailsPending: boolean;
+}
+
+// ---- operation queue (mirrors fusabit-core::ops) ----
+
+export type TableScheme = "gpt" | "mbr";
+export type NewFs = "apfs" | "exfat" | "fat32";
+
+export type Operation =
+  | { kind: "newPartitionTable"; disk: string; scheme: TableScheme }
+  | { kind: "createPartition"; disk: string; offset: number; size: number; fs: NewFs; name: string }
+  | { kind: "deletePartition"; disk: string; partition: string }
+  | { kind: "repair"; disk: string; partition: string | null };
+
+export type RegionContent =
+  | { kind: "existing"; partition: string }
+  | { kind: "new"; step: number; fs: FsKind; name: string }
+  | { kind: "free" };
+
+export interface Region {
+  offset: number;
+  size: number;
+  content: RegionContent;
+}
+
+export type SimScheme = "gpt" | "mbr" | "none" | "unsupported";
+
+export interface DiskPreview {
+  disk: string;
+  scheme: SimScheme;
+  newTable: TableScheme | null;
+  regions: Region[];
+  deleted: string[];
+  repairs: string[];
+  offsetsKnown: boolean;
+}
+
+export interface Step {
+  disk: string;
+  summary: string;
+  commands: string[];
+}
+
+export interface Plan {
+  steps: Step[];
+  previews: DiskPreview[];
+  error: { step: number; message: string } | null;
+  confirmations: { disk: string; name: string }[];
+}
+
+export interface CheckResult {
+  ok: boolean;
+  command: string;
+  output: string;
+}
+
+export interface ApplyReport {
+  dryRun: boolean;
+  completed: number;
+  commands: string[];
+  error: string | null;
+  needsAdmin: boolean;
+}
+
+export interface AppInfo {
+  version: string;
+  build: string;
+  dryRun: boolean;
+  development: boolean;
 }

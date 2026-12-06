@@ -7,11 +7,11 @@ import type { ApfsVolume, Inventory, Partition } from "./types";
  * are what fusabit-core would produce for these inputs.
  */
 
-type P = Omit<Partition, "freeSpace" | "apfsContainer" | "mountPoint" | "volumeName"> &
-  Partial<Pick<Partition, "freeSpace" | "apfsContainer" | "mountPoint" | "volumeName">>;
+type P = Omit<Partition, "offset" | "freeSpace" | "apfsContainer" | "mountPoint" | "volumeName"> &
+  Partial<Pick<Partition, "offset" | "freeSpace" | "apfsContainer" | "mountPoint" | "volumeName">>;
 
 function part(p: P): Partition {
-  return { freeSpace: null, apfsContainer: null, mountPoint: null, volumeName: null, ...p };
+  return { offset: null, freeSpace: null, apfsContainer: null, mountPoint: null, volumeName: null, ...p };
 }
 
 function vol(id: string, name: string, mountPoint: string | null, used: number, osInternal = false): ApfsVolume {
@@ -31,6 +31,7 @@ export const demoInventory: Inventory = {
       bus: "USB",
       location: "external",
       isVirtual: false,
+      imagePath: null,
       removable: false,
       ejectable: true,
       blockSize: 512,
@@ -50,6 +51,7 @@ export const demoInventory: Inventory = {
       bus: "Apple Fabric",
       location: "internal",
       isVirtual: false,
+      imagePath: null,
       removable: false,
       ejectable: false,
       blockSize: 4096,
@@ -84,4 +86,5 @@ export const demoInventory: Inventory = {
     },
   ],
   unattachedContainers: [],
+  detailsPending: false,
 };

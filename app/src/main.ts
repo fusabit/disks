@@ -5,40 +5,48 @@ import "@fontsource/space-grotesk/500.css";
 import "@fontsource/space-grotesk/700.css";
 import "./styles.css";
 
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { api, inApp, onMenu } from "./api";
 import { demoInventory } from "./demo";
 import { h } from "./dom";
-import {
-  bestUsedFor,
-  diskTitle,
-  formatBytes,
-  locationLabel,
-  protectionSummary,
-  schemeLabel,
-  UNALLOCATED,
-} from "./format";
+import { bestUsedFor, diskTitle, formatBytes, locationLabel, protectionSummary, schemeLabel, UNALLOCATED } from "./format";
 import { icon } from "./icons";
 import { runIntro } from "./logo";
+import { applyChanges, checkForErrors, confirmDiscard, newPartitionDialog, newTableDialog } from "./actions";
 import { initTheme, themeSwitch } from "./theme";
 import { attachTooltip } from "./tooltip";
-import type { ApfsContainer, ApfsVolume, Disk, FsKind, Inventory } from "./types";
+import type { ApfsContainer, ApfsVolume, AppInfo, Disk, DiskPreview, FsKind, Inventory, Operation, Partition, Plan } from "./types";
+import { dialogOpen, openContextMenu, alertDialog, type MenuEntry } from "./ui";
 import { loadViewPrefs, viewMenu } from "./view";
 
 const APFS_TIP =
   "macOS shows each APFS container as its own virtual disk, so its number doesn't follow the partition order.";
-const FREE_ID = "__free__";
+const MIB = 1024 * 1024;
 
 const appEl = document.getElementById("app")!;
 const listEl = document.getElementById("disk-list")!;
 const detailEl = document.getElementById("detail")!;
+const queueEl = document.getElementById("queue")!;
 const statusEl = document.getElementById("status")!;
+const pillEl = document.getElementById("mode-pill")!;
 const refreshBtn = document.getElementById("refresh") as HTMLButtonElement;
+const undoBtn = document.getElementById("undo") as HTMLButtonElement;
+const discardBtn = document.getElementById("discard") as HTMLButtonElement;
+const applyBtn = document.getElementById("apply") as HTMLButtonElement;
+
+// ---------------------------------------------------------------- state
 
 let inventory: Inventory | null = null;
+let scannedAt: Date | null = null;
+let appInfo: AppInfo | null = null;
+/** Pending changes, in order. Nothing is written until Apply. */
+let queue: Operation[] = [];
+/** The queue as planned by core against the last full scan. */
+let plan: Plan | null = null;
+let applying = false;
 let selectedDiskId: string | null = null;
-/** Selected partition per disk (partition id, or FREE_ID). */
-const selectedPart = new Map<string, string>();
-const demo = !isTauri();
+/** Selected row per disk: a partition id, "new:<step>" or "free:<offset>". */
+const selectedRow = new Map<string, string>();
+const demo = !inApp;
 const view = loadViewPrefs();
 
 // Theme first, so the first paint is right. Then start discovery and the
@@ -47,45 +55,277 @@ document.getElementById("theme-slot")!.replaceWith(themeSwitch(initTheme()));
 document.getElementById("view-slot")!.replaceWith(viewMenu(view, () => render()));
 refreshBtn.prepend(icon("refresh"));
 refreshBtn.addEventListener("click", () => void load());
-void load();
+undoBtn.addEventListener("click", undo);
+discardBtn.addEventListener("click", discard);
+applyBtn.addEventListener("click", () => void apply());
+// Our own context menus replace the WebView's everywhere except text fields.
+document.addEventListener("contextmenu", (e) => {
+  const t = e.target as HTMLElement;
+  if (!t.closest("input, textarea")) e.preventDefault();
+});
+onMenu(onMenuItem);
+void start();
 runIntro(appEl, document.getElementById("corner-logo")!);
 
+async function start(): Promise<void> {
+  if (demo) {
+    pillEl.textContent = "Demo data";
+    return load();
+  }
+  void api.info().then((info) => {
+    appInfo = info;
+    pillEl.textContent = info.dryRun ? "Dry run: commands are only printed" : info.development ? "Development build: disk images only" : "";
+    pillEl.hidden = !pillEl.textContent;
+    render();
+  });
+  // A quick layout-only scan first (about 20 ms): an idle USB disk can take
+  // seconds to answer the detailed queries. Every disk stays locked until
+  // the full scan below arrives.
+  try {
+    const quick = await api.listQuick();
+    if (!inventory) {
+      inventory = quick;
+      pickDisk();
+      render();
+    }
+  } catch {
+    // The full scan reports errors.
+  }
+  await load();
+}
+
 async function load(): Promise<void> {
+  if (applying) return;
   refreshBtn.disabled = true;
   if (!inventory) {
     detailEl.replaceChildren(h("p", { class: "muted center" }, "Reading disks…"));
-    statusEl.textContent = "Reading disks…";
   }
   try {
-    inventory = demo ? demoInventory : await invoke<Inventory>("list_disks");
-    if (!inventory.disks.some((d) => d.id === selectedDiskId)) {
-      selectedDiskId = inventory.disks[0]?.id ?? null;
-    }
+    inventory = demo ? demoInventory : await api.list();
+    scannedAt = new Date();
+    pickDisk();
+    await replan();
     render();
-    const n = inventory.disks.length;
-    const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    statusEl.textContent = `${n} disk${n === 1 ? "" : "s"} · scanned at ${time} · Read-only: nothing is written to any disk`;
   } catch (err) {
+    inventory = null;
+    plan = null;
     listEl.replaceChildren();
     detailEl.replaceChildren(
-      h(
-        "div",
-        { class: "notice error" },
-        h("strong", {}, "Could not read the disk list."),
-        h("p", {}, String(err)),
-      ),
+      h("div", { class: "notice error" }, h("strong", {}, "Could not read the disk list."), h("p", {}, String(err))),
     );
     statusEl.textContent = "Disk scan failed";
+    syncControls();
   } finally {
-    refreshBtn.disabled = false;
+    refreshBtn.disabled = applying;
   }
 }
 
+function pickDisk(): void {
+  if (inventory && !inventory.disks.some((d) => d.id === selectedDiskId)) {
+    selectedDiskId = inventory.disks[0]?.id ?? null;
+  }
+}
+
+/** Plan the queue against the last full scan (core validates everything). */
+async function replan(): Promise<void> {
+  if (demo || !inventory || inventory.detailsPending) {
+    plan = null;
+    return;
+  }
+  plan = await api.plan(queue);
+}
+
+// ---------------------------------------------------------------- queue
+
+/** Validate `op` after the queue; queue it if core accepts it. */
+export async function enqueue(op: Operation, select?: (p: Plan) => string | null): Promise<string | null> {
+  const next = await api.plan([...queue, op]);
+  if (next.error) return next.error.message;
+  queue = [...queue, op];
+  plan = next;
+  const key = select?.(next);
+  if (key) selectedRow.set(op.disk, key);
+  selectedDiskId = op.disk;
+  render();
+  return null;
+}
+
+/** Plan a candidate without queueing it (for live validation in dialogs). */
+export function tryOperation(op: Operation): Promise<Plan> {
+  return api.plan([...queue, op]);
+}
+
+function undo(): void {
+  if (queue.length === 0 || applying) return;
+  queue = queue.slice(0, -1);
+  void replan().then(render);
+}
+
+function discard(): void {
+  if (queue.length === 0 || applying) return;
+  confirmDiscard(queue.length, () => {
+    queue = [];
+    void replan().then(render);
+  });
+}
+
+async function apply(): Promise<void> {
+  if (queue.length === 0 || applying || !inventory) return;
+  await replan();
+  render();
+  if (!plan) return;
+  if (plan.error) {
+    alertDialog("This change can't be applied", `Step ${plan.error.step + 1}: ${plan.error.message}`);
+    return;
+  }
+  applyChanges({
+    inventory,
+    queue,
+    plan,
+    setApplying(on) {
+      applying = on;
+      render();
+    },
+    finished(keepQueue) {
+      if (!keepQueue) queue = [];
+      void load();
+    },
+  });
+}
+
+// ---------------------------------------------------------------- locks
+
+/** Why changes to `d` are off right now, or null if they are allowed. */
+function lockReason(d: Disk): string | null {
+  if (demo) return "Demo data: changes are turned off outside the app.";
+  if (applying) return "Changes are being applied.";
+  if (!inventory || inventory.detailsPending || !plan) return "Disk details are still loading.";
+  if (d.protection.isProtected) {
+    const { lines } = protectionSummary(d.protection.reasons);
+    return `This disk is locked. ${lines[0] ?? ""}`.trim();
+  }
+  if (appInfo?.development && !d.isVirtual) {
+    return "This is a development build: it only changes disk images, never physical disks.";
+  }
+  return null;
+}
+
+/** Checks are read-only, so only protection and loading stop them. */
+function checkLockReason(d: Disk): string | null {
+  if (demo) return "Demo data: checks are turned off outside the app.";
+  if (applying) return "Changes are being applied.";
+  if (!inventory || inventory.detailsPending) return "Disk details are still loading.";
+  if (d.protection.isProtected) return lockReason(d);
+  return null;
+}
+
+// ---------------------------------------------------------------- rows (preview)
+
+type RowKind = "existing" | "new" | "free" | "deleted";
+interface Row {
+  key: string;
+  kind: RowKind;
+  offset: number;
+  size: number;
+  fs: FsKind;
+  name: string;
+  part?: Partition;
+  step?: number;
+  /** Free space that a queued change frees up. */
+  pending?: boolean;
+  repair?: boolean;
+}
+
+/** Without a plan (demo, quick scan): the disk as it is, in order. */
+function localLayout(d: Disk): DiskPreview {
+  let cursor = 0;
+  const regions: DiskPreview["regions"] = d.partitions.map((p) => {
+    const offset = p.offset ?? cursor;
+    cursor = offset + p.size;
+    return { offset, size: p.size, content: { kind: "existing", partition: p.id } };
+  });
+  if (d.size - cursor >= MIB) regions.push({ offset: cursor, size: d.size - cursor, content: { kind: "free" } });
+  return { disk: d.id, scheme: "gpt", newTable: null, regions, deleted: [], repairs: [], offsetsKnown: false };
+}
+
+function previewOf(d: Disk): DiskPreview {
+  return plan?.previews.find((p) => p.disk === d.id) ?? localLayout(d);
+}
+
+/** Free space too small to see (alignment gaps) is left out. */
+function visibleFree(d: Disk, size: number): boolean {
+  return size >= d.size * 0.005;
+}
+
+function rowsOf(d: Disk): Row[] {
+  const pv = previewOf(d);
+  const deleted = new Set(pv.deleted);
+  const rows: Row[] = [];
+  for (const r of pv.regions) {
+    const c = r.content;
+    if (c.kind === "existing") {
+      const part = d.partitions.find((p) => p.id === c.partition);
+      if (!part) continue;
+      rows.push({ key: part.id, kind: "existing", offset: r.offset, size: r.size, fs: part.fs, name: part.displayName, part, repair: pv.repairs.includes(part.id) });
+    } else if (c.kind === "new") {
+      rows.push({ key: `new:${c.step}`, kind: "new", offset: r.offset, size: r.size, fs: c.fs, name: c.name, step: c.step });
+    } else if (visibleFree(d, r.size)) {
+      const pending =
+        pv.newTable !== null ||
+        d.partitions.some((p) => deleted.has(p.id) && p.offset != null && p.offset >= r.offset && p.offset < r.offset + r.size);
+      rows.push({ key: `free:${r.offset}`, kind: "free", offset: r.offset, size: r.size, fs: UNALLOCATED, name: "Free space", pending });
+    }
+  }
+  return rows;
+}
+
+/** Table rows: the preview plus the partitions it removes, struck through. */
+function tableRowsOf(d: Disk): Row[] {
+  const rows = rowsOf(d);
+  const pv = previewOf(d);
+  for (const id of pv.deleted) {
+    const part = d.partitions.find((p) => p.id === id);
+    if (!part) continue;
+    const at = part.offset ?? 0;
+    const idx = rows.findIndex((r) => r.offset > at || (r.kind === "free" && r.offset <= at && at < r.offset + r.size));
+    const row: Row = { key: part.id, kind: "deleted", offset: at, size: part.size, fs: part.fs, name: part.displayName, part };
+    if (idx < 0) rows.push(row);
+    else rows.splice(idx, 0, row);
+  }
+  return rows;
+}
+
+function currentKey(d: Disk): string | null {
+  const rows = tableRowsOf(d);
+  const saved = selectedRow.get(d.id);
+  if (saved && rows.some((r) => r.key === saved)) return saved;
+  const parts = rows.filter((r) => r.kind === "existing" || r.kind === "new");
+  const largest = [...parts].sort((a, b) => b.size - a.size)[0];
+  return largest?.key ?? rows.find((r) => r.kind === "free")?.key ?? null;
+}
+
+function selectedDisk(): Disk | null {
+  return inventory?.disks.find((d) => d.id === selectedDiskId) ?? null;
+}
+
+function selectedRowOf(d: Disk): Row | null {
+  const key = currentKey(d);
+  return tableRowsOf(d).find((r) => r.key === key) ?? null;
+}
+
+function pendingCount(diskId: string): number {
+  return queue.filter((o) => o.disk === diskId).length;
+}
+
+// ---------------------------------------------------------------- render
+
 function render(): void {
+  syncControls();
   if (!inventory) return;
   renderList(inventory);
+  renderQueue();
   appEl.classList.toggle("show-ids", view.showIdentifiers);
-  const disk = inventory.disks.find((d) => d.id === selectedDiskId);
+  const disk = selectedDisk();
   detailEl.replaceChildren(
     ...(demo
       ? [h("div", { class: "notice demo" }, "Demo data: running in a plain browser, not in the app. These are not your disks.")]
@@ -93,6 +333,51 @@ function render(): void {
     disk ? renderDisk(disk) : h("p", { class: "muted center" }, "No disks found."),
     ...inventory.unattachedContainers.map(renderUnattached),
   );
+  statusEl.textContent = statusText();
+}
+
+function statusText(): string {
+  if (!inventory) return "Reading disks…";
+  if (applying) return "Applying changes…";
+  const n = inventory.disks.length;
+  const disks = `${n} disk${n === 1 ? "" : "s"}`;
+  if (inventory.detailsPending) return `${disks} · reading disk details…`;
+  const time = scannedAt?.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) ?? "";
+  const pending =
+    queue.length === 0
+      ? "No pending changes"
+      : `${queue.length} pending change${queue.length === 1 ? "" : "s"}: nothing is written until you press Apply`;
+  return `${disks} · scanned at ${time} · ${pending}`;
+}
+
+/** Toolbar buttons and menu bar items follow the queue and the selection. */
+function syncControls(): void {
+  const busy = applying;
+  undoBtn.disabled = busy || queue.length === 0;
+  discardBtn.disabled = busy || queue.length === 0;
+  applyBtn.disabled = busy || queue.length === 0 || !plan || !!plan.error;
+  applyBtn.querySelector(".count")!.textContent = queue.length ? String(queue.length) : "";
+  refreshBtn.disabled = busy;
+  if (demo) return;
+  const d = selectedDisk();
+  const row = d ? selectedRowOf(d) : null;
+  const canChange = !!d && !lockReason(d);
+  const canCheck = !!d && !checkLockReason(d);
+  void api
+    .setMenu({
+      undo: !busy && queue.length > 0,
+      refresh: !busy,
+      "disk.new-table": canChange,
+      "disk.check": canCheck,
+      "partition.new": canChange && row?.kind === "free",
+      "partition.delete": canChange && row?.kind === "existing",
+      "partition.check": canCheck && row?.kind === "existing" && !isDeleted(d!, row.key),
+    })
+    .catch(() => {});
+}
+
+function isDeleted(d: Disk, partitionId: string): boolean {
+  return previewOf(d).deleted.includes(partitionId);
 }
 
 // ---------------------------------------------------------------- sidebar
@@ -108,16 +393,23 @@ function renderList(inv: Inventory): void {
       .filter(([, ds]) => ds.length > 0)
       .flatMap(([label, ds]) => [
         h("div", { class: "group-label" }, label),
-        ...ds.map((d) =>
-          h(
+        ...ds.map((d) => {
+          const pending = pendingCount(d.id);
+          const pick = () => {
+            selectedDiskId = d.id;
+            render();
+          };
+          return h(
             "button",
             {
               type: "button",
               class: `disk-item${d.id === selectedDiskId ? " selected" : ""}`,
               "aria-current": d.id === selectedDiskId ? "true" : "false",
-              onclick: () => {
-                selectedDiskId = d.id;
-                render();
+              onclick: pick,
+              oncontextmenu: (e: Event) => {
+                pick();
+                const me = e as MouseEvent;
+                openContextMenu(me.clientX, me.clientY, diskMenu(d));
               },
             },
             h(
@@ -126,11 +418,210 @@ function renderList(inv: Inventory): void {
               d.protection.isProtected ? icon("lock", "icon lock") : null,
               h("span", { class: "ellipsis" }, diskTitle(d)),
             ),
-            h("span", { class: "disk-item-sub" }, `${d.id} · ${formatBytes(d.size)}`),
-          ),
-        ),
+            h(
+              "span",
+              { class: "disk-item-sub" },
+              `${d.id} · ${formatBytes(d.size)}`,
+              pending ? h("span", { class: "pending-badge" }, `${pending} pending`) : null,
+            ),
+          );
+        }),
       ]),
   );
+}
+
+// ---------------------------------------------------------------- context menus
+
+function lockedEntries(reason: string | null): MenuEntry[] {
+  return reason ? [{ note: reason }, "separator"] : [];
+}
+
+function diskMenu(d: Disk): MenuEntry[] {
+  const lock = lockReason(d);
+  const checkLock = checkLockReason(d);
+  return [
+    { header: diskTitle(d) },
+    ...lockedEntries(lock ?? checkLock),
+    { label: "New Partition Table…", disabled: !!lock, onSelect: () => newTable(d) },
+    { label: "Check Disk for Errors", disabled: !!checkLock, onSelect: () => check(d, null) },
+  ];
+}
+
+function rowMenu(d: Disk, row: Row): MenuEntry[] {
+  const lock = lockReason(d);
+  const checkLock = checkLockReason(d);
+  const last = queue.length > 0 && queue[queue.length - 1].disk === d.id;
+  const entries: MenuEntry[] = [];
+  switch (row.kind) {
+    case "free":
+      entries.push(
+        { header: `Free space · ${formatBytes(row.size)}` },
+        ...lockedEntries(lock),
+        { label: "New Partition…", disabled: !!lock, onSelect: () => newPartition(d, row) },
+      );
+      break;
+    case "existing":
+      entries.push(
+        { header: row.name },
+        ...lockedEntries(lock ?? checkLock),
+        { label: "Delete Partition", danger: true, disabled: !!lock, onSelect: () => deletePartition(d, row.key) },
+        { label: "Check Partition for Errors", disabled: !!checkLock, onSelect: () => check(d, row.key) },
+      );
+      break;
+    case "new":
+      entries.push(
+        { header: `${row.name} (new)` },
+        { note: "Created when you press Apply." },
+        { label: "Undo Last Change", disabled: !last || applying, onSelect: undo },
+      );
+      break;
+    case "deleted":
+      entries.push(
+        { header: `${row.name} (deleted)` },
+        { note: "Deleted when you press Apply." },
+        { label: "Undo Last Change", disabled: !last || applying, onSelect: undo },
+      );
+      break;
+  }
+  return [
+    ...entries,
+    "separator",
+    { label: "New Partition Table…", disabled: !!lock, onSelect: () => newTable(d) },
+    { label: "Check Disk for Errors", disabled: !!checkLock, onSelect: () => check(d, null) },
+  ];
+}
+
+function onRowContext(d: Disk, row: Row, e: Event): void {
+  e.preventDefault();
+  selectedRow.set(d.id, row.key);
+  render();
+  const me = e as MouseEvent;
+  openContextMenu(me.clientX, me.clientY, rowMenu(d, row));
+}
+
+// ---------------------------------------------------------------- actions
+
+function newTable(d: Disk): void {
+  if (lockReason(d)) return;
+  const count = rowsOf(d).filter((r) => r.kind === "existing" || r.kind === "new").length;
+  newTableDialog(d, count, (scheme) => enqueue({ kind: "newPartitionTable", disk: d.id, scheme }, firstFree(d.id)));
+}
+
+function newPartition(d: Disk, row: Row): void {
+  if (lockReason(d) || row.kind !== "free") return;
+  const step = queue.length;
+  newPartitionDialog({
+    disk: d,
+    free: { offset: row.offset, size: row.size },
+    tryOp: tryOperation,
+    submit: (op) => enqueue(op, () => `new:${step}`),
+  });
+}
+
+function deletePartition(d: Disk, id: string): void {
+  if (lockReason(d)) return;
+  const part = d.partitions.find((p) => p.id === id);
+  void enqueue({ kind: "deletePartition", disk: d.id, partition: id }, (p) => {
+    const pv = p.previews.find((x) => x.disk === d.id);
+    const at = part?.offset ?? -1;
+    const free = pv?.regions.find((r) => r.content.kind === "free" && r.offset <= at && at < r.offset + r.size);
+    return free ? `free:${free.offset}` : null;
+  }).then((err) => {
+    if (err) alertDialog("Can't delete this partition", err);
+  });
+}
+
+function firstFree(diskId: string): (p: Plan) => string | null {
+  return (p) => {
+    const free = p.previews.find((x) => x.disk === diskId)?.regions.find((r) => r.content.kind === "free");
+    return free ? `free:${free.offset}` : null;
+  };
+}
+
+function check(d: Disk, partition: string | null): void {
+  if (checkLockReason(d)) return;
+  const part = partition ? d.partitions.find((p) => p.id === partition) : null;
+  checkForErrors({
+    title: part ? `Check “${part.displayName}”` : `Check ${diskTitle(d)}`,
+    disk: d,
+    partition,
+    canRepair: !lockReason(d),
+    repair: () => enqueue({ kind: "repair", disk: d.id, partition }),
+  });
+}
+
+function onMenuItem(id: string): void {
+  if (id === "undo") {
+    // In a text field, Cmd+Z undoes typing; elsewhere the last change.
+    const t = document.activeElement;
+    if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) {
+      document.execCommand("undo");
+      return;
+    }
+    if (!dialogOpen()) undo();
+    return;
+  }
+  if (dialogOpen()) return;
+  if (id === "refresh") {
+    void load();
+    return;
+  }
+  const d = selectedDisk();
+  if (!d) return;
+  const row = selectedRowOf(d);
+  switch (id) {
+    case "disk.new-table":
+      newTable(d);
+      break;
+    case "disk.check":
+      check(d, null);
+      break;
+    case "partition.new":
+      if (row?.kind === "free") newPartition(d, row);
+      break;
+    case "partition.delete":
+      if (row?.kind === "existing") deletePartition(d, row.key);
+      break;
+    case "partition.check":
+      if (row?.kind === "existing") check(d, row.key);
+      break;
+  }
+}
+
+// ---------------------------------------------------------------- queue panel
+
+function renderQueue(): void {
+  const steps = plan?.steps ?? [];
+  const head = h(
+    "div",
+    { class: "queue-head" },
+    h("h2", {}, "Pending changes"),
+    h("span", { class: "queue-count" }, String(queue.length)),
+  );
+  if (queue.length === 0) {
+    queueEl.replaceChildren(
+      head,
+      h("p", { class: "queue-empty" }, "No pending changes. Right-click a disk, a partition or free space to queue one."),
+    );
+    queueEl.classList.add("empty");
+    return;
+  }
+  queueEl.classList.remove("empty");
+  const items = queue.map((op, i) => {
+    const failed = plan?.error?.step === i;
+    return h(
+      "li",
+      { class: `queue-item${failed ? " failed" : ""}` },
+      h("span", { class: "queue-num" }, String(i + 1)),
+      h(
+        "span",
+        { class: "queue-text" },
+        steps[i]?.summary ?? `${op.disk}: ${op.kind}`,
+        failed ? h("span", { class: "queue-error" }, plan!.error!.message) : null,
+      ),
+    );
+  });
+  queueEl.replaceChildren(head, h("ol", { class: "queue-list" }, ...items));
 }
 
 // ---------------------------------------------------------------- disk view
@@ -142,29 +633,47 @@ function renderDisk(d: Disk): HTMLElement {
     ["Partition table", schemeLabel(d.scheme)],
     ["Connection", [locationLabel(d), d.bus].filter(Boolean).join(" · ")],
   ];
+  if (d.imagePath) facts.push(["Image file", d.imagePath]);
   if (d.blockSize) facts.push(["Block size", `${d.blockSize} bytes`]);
 
-  const selId = currentSelection(d);
+  const key = currentKey(d);
+  const pv = previewOf(d);
+  const lock = lockReason(d);
   return h(
     "section",
     { class: "disk" },
     h("h1", {}, diskTitle(d)),
     h("dl", { class: "facts" }, ...facts.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
     d.protection.isProtected ? renderProtection(d) : null,
+    pv.newTable
+      ? h(
+          "div",
+          { class: "notice pending-note", role: "note" },
+          h("strong", {}, `Pending: new ${pv.newTable === "gpt" ? "GPT" : "MBR"} partition table.`),
+          h("p", {}, "Every partition that is on this disk now is erased when you press Apply."),
+        )
+      : null,
     h(
       "div",
       { class: "section-head" },
-      h("h2", {}, "Layout"),
-      d.protection.isProtected
-        ? h("span", { class: "locked-chip" }, icon("lock", "icon lock"), "Locked")
+      h("h2", {}, pendingCount(d.id) ? "Layout after pending changes" : "Layout"),
+      lock && !demo
+        ? h("span", { class: "locked-chip", title: lock }, icon("lock", "icon lock"), d.protection.isProtected ? "Locked" : lockShort(d))
         : null,
     ),
-    renderMap(d, selId),
+    renderMap(d, key),
     renderLegend(d),
-    renderDetails(d, selId),
+    renderDetails(d, key),
     h("h2", {}, "Partitions"),
-    renderTable(d, selId),
+    renderTable(d, key),
   );
+}
+
+function lockShort(d: Disk): string {
+  if (applying) return "Applying…";
+  if (!plan || inventory?.detailsPending) return "Loading details…";
+  if (appInfo?.development && !d.isVirtual) return "Read-only in development builds";
+  return "Locked";
 }
 
 function renderProtection(d: Disk): HTMLElement {
@@ -190,46 +699,18 @@ function renderProtection(d: Disk): HTMLElement {
   );
 }
 
-function unpartitioned(d: Disk): number {
-  return Math.max(0, d.size - d.partitions.reduce((n, p) => n + p.size, 0));
-}
-
-/** Leftover space is shown only when it is visible at all (>0.5 % of the disk). */
-function visibleFree(d: Disk): number {
-  const free = unpartitioned(d);
-  return free > d.size * 0.005 ? free : 0;
-}
-
-function currentSelection(d: Disk): string | null {
-  const ids = [...d.partitions.map((p) => p.id), ...(visibleFree(d) ? [FREE_ID] : [])];
-  const saved = selectedPart.get(d.id);
-  if (saved && ids.includes(saved)) return saved;
-  // Default: the largest partition, which is usually the interesting one.
-  const largest = [...d.partitions].sort((a, b) => b.size - a.size)[0];
-  return largest?.id ?? (ids.includes(FREE_ID) ? FREE_ID : null);
-}
-
-function select(d: Disk, id: string, focusMap = false): void {
-  selectedPart.set(d.id, id);
+function select(d: Disk, key: string, focusMap = false): void {
+  selectedRow.set(d.id, key);
   render();
-  if (focusMap) {
-    detailEl.querySelector<HTMLElement>(`.seg[data-id="${CSS.escape(id)}"]`)?.focus();
-  }
+  if (focusMap) detailEl.querySelector<HTMLElement>(`.seg[data-id="${CSS.escape(key)}"]`)?.focus();
 }
 
-function renderMap(d: Disk, selId: string | null): HTMLElement {
-  const free = visibleFree(d);
-  const items: { id: string; el: HTMLElement }[] = d.partitions.map((p) => ({
-    id: p.id,
-    el: segment(d, p.id, p.size, p.fs, p.displayName, selId),
-  }));
-  if (free > 0) {
-    items.push({ id: FREE_ID, el: segment(d, FREE_ID, free, UNALLOCATED, "", selId) });
-  }
-  if (items.length === 0) {
+function renderMap(d: Disk, key: string | null): HTMLElement {
+  const rows = rowsOf(d);
+  if (rows.length === 0) {
     return h("div", { class: "map" }, h("div", { class: "seg fs-free empty" }, h("span", { class: "seg-fs" }, "Empty: no partitions")));
   }
-  const ids = items.map((i) => i.id);
+  const keys = rows.map((r) => r.key);
   const map = h("div", {
     class: "map",
     role: "listbox",
@@ -237,50 +718,73 @@ function renderMap(d: Disk, selId: string | null): HTMLElement {
     "aria-orientation": "horizontal",
     onkeydown: (e: Event) => {
       const ke = e as KeyboardEvent;
+      if (ke.key === "ContextMenu" || (ke.key === "F10" && ke.shiftKey)) {
+        const row = rows.find((r) => r.key === key);
+        const el = detailEl.querySelector<HTMLElement>(`.seg[data-id="${CSS.escape(key ?? "")}"]`);
+        if (row && el) {
+          ke.preventDefault();
+          const r = el.getBoundingClientRect();
+          openContextMenu(r.left + 12, r.bottom - 8, rowMenu(d, row));
+        }
+        return;
+      }
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(ke.key)) return;
       ke.preventDefault();
-      const cur = Math.max(0, ids.indexOf(selId ?? ""));
-      const next =
-        ke.key === "Home" ? 0 : ke.key === "End" ? ids.length - 1 : cur + (ke.key === "ArrowRight" ? 1 : -1);
-      if (next >= 0 && next < ids.length) select(d, ids[next], true);
+      const cur = Math.max(0, keys.indexOf(key ?? ""));
+      const next = ke.key === "Home" ? 0 : ke.key === "End" ? keys.length - 1 : cur + (ke.key === "ArrowRight" ? 1 : -1);
+      if (next >= 0 && next < keys.length) select(d, keys[next], true);
     },
   });
-  map.append(...items.map((i) => i.el));
+  map.append(...rows.map((r) => segment(d, r, key)));
   return map;
 }
 
-function segment(d: Disk, id: string, size: number, fs: FsKind, name: string, selId: string | null): HTMLElement {
-  const share = size / Math.max(d.size, 1);
-  const selected = id === selId;
-  const label = [fs.label, name, formatBytes(size)].filter(Boolean).join(", ");
+function segment(d: Disk, row: Row, key: string | null): HTMLElement {
+  const share = row.size / Math.max(d.size, 1);
+  const selected = row.key === key;
+  const status = row.kind === "new" ? "new, pending" : row.pending ? "freed by a pending change" : "";
+  const label = [row.fs.label, row.kind === "free" ? "" : row.name, formatBytes(row.size), status].filter(Boolean).join(", ");
+  const classes = ["seg", `fs-${row.fs.key}`];
+  if (share < 0.06) classes.push("narrow");
+  if (selected) classes.push("selected");
+  if (row.kind === "new") classes.push("new");
+  if (row.pending) classes.push("pending");
   return h(
     "div",
     {
-      class: `seg fs-${fs.key}${share < 0.06 ? " narrow" : ""}${selected ? " selected" : ""}`,
-      style: `flex-grow:${size}`,
+      class: classes.join(" "),
+      style: `flex-grow:${row.size}`,
       role: "option",
       "aria-selected": String(selected),
       "aria-label": label,
       title: label,
       tabindex: selected ? "0" : "-1",
-      "data-id": id,
-      onclick: () => select(d, id, true),
+      "data-id": row.key,
+      onclick: () => select(d, row.key, true),
+      oncontextmenu: (e: Event) => onRowContext(d, row, e),
     },
-    h("span", { class: "seg-fs" }, fs.label),
-    h("span", { class: "seg-size" }, [formatBytes(size), name].filter(Boolean).join(" · ")),
+    h(
+      "span",
+      { class: "seg-fs" },
+      row.fs.label,
+      row.kind === "new" ? h("span", { class: "badge" }, "New") : null,
+      row.repair ? h("span", { class: "badge" }, "Repair") : null,
+    ),
+    h("span", { class: "seg-size" }, [formatBytes(row.size), row.kind === "free" ? "" : row.name].filter(Boolean).join(" · ")),
   );
 }
 
 /** One entry per file system on this disk, in map order. */
 function renderLegend(d: Disk): HTMLElement | null {
   const kinds = new Map<string, FsKind>();
-  for (const p of d.partitions) kinds.set(p.fs.key, p.fs);
-  if (visibleFree(d) > 0) kinds.set(UNALLOCATED.key, UNALLOCATED);
+  for (const r of rowsOf(d)) kinds.set(r.fs.key, r.fs);
+  const marks = rowsOf(d).some((r) => r.kind === "new" || r.pending);
   if (kinds.size === 0) return null;
   return h(
     "ul",
     { class: "legend", "aria-label": "File systems on this disk" },
     ...[...kinds.values()].map((k) => h("li", {}, swatch(k), k.label)),
+    marks ? h("li", { class: "legend-pending" }, h("span", { class: "swatch pending-swatch", "aria-hidden": "true" }), "Pending change") : null,
   );
 }
 
@@ -294,35 +798,43 @@ function idText(id: string): HTMLElement {
 
 // ---------------------------------------------------------------- details panel
 
-function renderDetails(d: Disk, selId: string | null): HTMLElement {
-  if (!selId) return h("div", { class: "details muted" }, "Select a partition in the map to see its details.");
+function renderDetails(d: Disk, key: string | null): HTMLElement {
+  const row = tableRowsOf(d).find((r) => r.key === key);
+  if (!row) return h("div", { class: "details muted" }, "Select a partition in the map to see its details.");
 
-  if (selId === FREE_ID) {
-    const free = visibleFree(d);
-    return detailsCard("Unallocated space", fsChip(UNALLOCATED), [
-      ["Size", `${formatBytes(free)} (${free.toLocaleString("en-US")} bytes)`],
-      ["Contents", "Not part of any partition."],
+  if (row.kind === "free") {
+    return detailsCard("Free space", fsChip(UNALLOCATED), [
+      ["Size", `${formatBytes(row.size)} (${row.size.toLocaleString("en-US")} bytes)`],
+      ["Contents", row.pending ? "Freed by a pending change." : "Not part of any partition."],
       ["Best used for", d.protection.isProtected ? "Nothing: this disk is protected." : bestUsedFor("free")],
     ]);
   }
+  if (row.kind === "new") {
+    return detailsCard(row.name, fsChip(row.fs), [
+      ["File system", row.fs.label],
+      ["Size", `${formatBytes(row.size)} (${row.size.toLocaleString("en-US")} bytes)`],
+      ["Status", pendingTag("Pending: created when you press Apply")],
+      ["Best used for", bestUsedFor(row.fs.key)],
+    ]);
+  }
 
-  const p = d.partitions.find((x) => x.id === selId);
-  if (!p) return h("div", { class: "details muted" }, "Select a partition in the map to see its details.");
+  const p = row.part!;
   const c = p.apfsContainer;
-
   let used: number | null = p.freeSpace != null ? Math.max(0, p.size - p.freeSpace) : null;
   let usageNote = "";
   if (c) {
     used = c.volumes.reduce((n, v) => n + (v.capacityInUse ?? 0), 0);
     usageNote = `Shared by ${plural(c.volumes.length, "volume")}`;
   }
-
-  const rows: [string, string | HTMLElement][] = [
+  const rows: [string, string | HTMLElement][] = [];
+  if (row.kind === "deleted") rows.push(["Status", pendingTag("Pending: deleted when you press Apply")]);
+  else if (row.repair) rows.push(["Status", pendingTag("Pending: repaired when you press Apply")]);
+  rows.push(
     ["File system", p.fs.label],
     ["Size", `${formatBytes(p.size)} (${p.size.toLocaleString("en-US")} bytes)`],
     ["Used / free", used != null ? usageBar(used, p.size, usageNote) : p.mountPoint ? "Unknown" : "Unknown (not mounted)"],
     ["Mount point", p.mountPoint ?? (c ? mountSummary(c) : "Not mounted")],
-  ];
+  );
   if (c) rows.push(["Container", containerInfo(c)]);
   rows.push(
     ["Identifier", idText(p.id)],
@@ -330,6 +842,10 @@ function renderDetails(d: Disk, selId: string | null): HTMLElement {
     ["Best used for", bestUsedFor(p.fs.key)],
   );
   return detailsCard(p.displayName, fsChip(p.fs), rows);
+}
+
+function pendingTag(text: string): HTMLElement {
+  return h("span", { class: "pending-text" }, text);
 }
 
 function fsChip(fs: FsKind): HTMLElement {
@@ -341,22 +857,12 @@ function plural(n: number, word: string): string {
 }
 
 function apfsTip(): HTMLElement {
-  return attachTooltip(
-    h("button", { type: "button", class: "info-btn", "aria-label": APFS_TIP }, icon("info")),
-    APFS_TIP,
-  );
+  return attachTooltip(h("button", { type: "button", class: "info-btn", "aria-label": APFS_TIP }, icon("info")), APFS_TIP);
 }
 
 /** "APFS container disk3 · 6 volumes ⓘ" */
 function containerInfo(c: ApfsContainer): HTMLElement {
-  return h(
-    "span",
-    { class: "container-info" },
-    "APFS container ",
-    h("code", {}, c.id),
-    ` · ${plural(c.volumes.length, "volume")}`,
-    apfsTip(),
-  );
+  return h("span", { class: "container-info" }, "APFS container ", h("code", {}, c.id), ` · ${plural(c.volumes.length, "volume")}`, apfsTip());
 }
 
 function mountSummary(c: ApfsContainer): string {
@@ -382,12 +888,7 @@ function usageBar(used: number, size: number, note: string): HTMLElement {
       { class: "usage-bar", role: "img", "aria-label": `${pct.toFixed(0)} percent used` },
       h("div", { class: "usage-fill", style: `width:${pct.toFixed(1)}%` }),
     ),
-    h(
-      "span",
-      { class: "usage-text" },
-      `${formatBytes(used)} used · ${formatBytes(free)} free`,
-      note ? h("span", { class: "muted" }, ` · ${note}`) : null,
-    ),
+    h("span", { class: "usage-text" }, `${formatBytes(used)} used · ${formatBytes(free)} free`, note ? h("span", { class: "muted" }, ` · ${note}`) : null),
   );
 }
 
@@ -402,65 +903,76 @@ function detailsCard(title: string, chip: HTMLElement, rows: [string, string | H
 
 // ---------------------------------------------------------------- table
 
+function statusTags(row: Row): (HTMLElement | null)[] {
+  return [
+    row.kind === "new" ? h("span", { class: "tag pending" }, "New") : null,
+    row.kind === "deleted" ? h("span", { class: "tag pending" }, "Delete") : null,
+    row.repair ? h("span", { class: "tag pending" }, "Repair") : null,
+  ];
+}
+
 /**
  * Two presentations of the same rows. Neither renumbers anything:
  * - default: human names first, identifiers small and muted, APFS volumes
  *   indented under their partition;
  * - "Show identifiers": identifiers first, raw partition types, and a row
  *   per APFS container.
+ * Rows follow the preview: new partitions and free space appear where they
+ * will be, deleted partitions are struck through.
  */
-function renderTable(d: Disk, selId: string | null): HTMLElement {
+function renderTable(d: Disk, key: string | null): HTMLElement {
   const tech = view.showIdentifiers;
   const columns = tech
     ? ["Identifier", "Name", "File system", "Partition type (raw)", "Mount point", "Size"]
     : ["Name", "File system", "Mount point", "Size"];
   const rows: HTMLElement[] = [];
-  for (const p of d.partitions) {
-    const c = p.apfsContainer;
-    const pick = { class: p.id === selId ? "selected" : "", onclick: () => select(d, p.id) };
-    const mount = p.mountPoint ?? (c ? "" : "Not mounted");
+  for (const r of tableRowsOf(d)) {
+    const p = r.part;
+    const c = p?.apfsContainer ?? null;
+    const cls = [r.key === key ? "selected" : "", r.kind === "deleted" ? "deleted" : "", r.kind === "new" ? "new" : "", r.kind === "free" ? "free" : ""]
+      .filter(Boolean)
+      .join(" ");
+    const attrs = {
+      class: cls,
+      onclick: () => select(d, r.key),
+      oncontextmenu: (e: Event) => onRowContext(d, r, e),
+    };
+    const mount = r.kind === "existing" || r.kind === "deleted" ? (p?.mountPoint ?? (c ? "" : "Not mounted")) : "";
+    const name = r.kind === "free" ? "Free space" : r.name;
     rows.push(
       tech
         ? h(
             "tr",
-            pick,
+            attrs,
             h(
               "td",
               { class: "id-cell" },
-              swatch(p.fs),
-              h("code", {}, p.id),
+              swatch(r.fs),
+              p ? h("code", {}, p.id) : h("span", { class: "muted" }, r.kind === "new" ? "new" : "—"),
               c ? h("span", { class: "container-link" }, " → container ", h("code", {}, c.id)) : null,
             ),
-            h("td", {}, p.volumeName ?? "—"),
-            h("td", {}, p.fs.label),
-            h("td", {}, p.typeName ? h("code", { class: "raw" }, p.typeName) : "—"),
+            h("td", {}, r.kind === "new" ? r.name : (p?.volumeName ?? "—"), ...statusTags(r)),
+            h("td", {}, r.fs.label),
+            h("td", {}, p?.typeName ? h("code", { class: "raw" }, p.typeName) : "—"),
             h("td", {}, mount),
-            h("td", { class: "num" }, formatBytes(p.size)),
+            h("td", { class: "num" }, formatBytes(r.size)),
           )
         : h(
             "tr",
-            pick,
-            h("td", { class: "name-cell" }, swatch(p.fs), h("span", { class: "name" }, p.displayName), idText(p.id)),
-            h("td", {}, p.fs.label),
+            attrs,
+            h("td", { class: "name-cell" }, swatch(r.fs), h("span", { class: "name" }, name), ...statusTags(r), p ? idText(p.id) : null),
+            h("td", {}, r.fs.label),
             h("td", {}, mount),
-            h("td", { class: "num" }, formatBytes(p.size)),
+            h("td", { class: "num" }, formatBytes(r.size)),
           ),
     );
-    if (c) rows.push(...volumeRows(c, tech, () => select(d, p.id)));
+    if (c && r.kind !== "deleted") rows.push(...volumeRows(c, tech, () => select(d, r.key)));
   }
   if (rows.length === 0) {
     rows.push(h("tr", {}, h("td", { colspan: String(columns.length), class: "muted" }, "This disk has no partitions.")));
   }
-  const head = h(
-    "thead",
-    {},
-    h("tr", {}, ...columns.map((t) => h("th", t === "Size" ? { class: "num" } : {}, t))),
-  );
-  return h(
-    "div",
-    { class: "table-wrap" },
-    h("table", { class: `parts${tech ? " tech" : ""}` }, head, h("tbody", {}, ...rows)),
-  );
+  const head = h("thead", {}, h("tr", {}, ...columns.map((t) => h("th", t === "Size" ? { class: "num" } : {}, t))));
+  return h("div", { class: "table-wrap" }, h("table", { class: `parts${tech ? " tech" : ""}` }, head, h("tbody", {}, ...rows)));
 }
 
 function volumeRows(c: ApfsContainer, tech: boolean, onPick?: () => void): HTMLElement[] {

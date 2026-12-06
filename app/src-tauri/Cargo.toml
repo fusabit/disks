@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 fusabit-core = { workspace = true }
 fusabit-platform = { workspace = true }
+fusabit-disk-io = { workspace = true }
 tauri = { version = "2", features = [] }
 serde = { workspace = true }
 serde_json = { workspace = true }

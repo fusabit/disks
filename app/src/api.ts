@@ -1,0 +1,36 @@
+// The only way the UI talks to the backend. The UI sends operations; it
+// never builds commands. In a plain browser (demo data) nothing here is
+// available and every change is disabled.
+
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { AppInfo, ApplyReport, CheckResult, Inventory, Operation, Plan } from "./types";
+
+export const inApp = isTauri();
+
+export const api = {
+  listQuick: () => invoke<Inventory>("list_disks_quick"),
+  list: () => invoke<Inventory>("list_disks"),
+  plan: (ops: Operation[]) => invoke<Plan>("plan_operations", { ops }),
+  check: (disk: string, partition: string | null) => invoke<CheckResult>("check_for_errors", { disk, partition }),
+  apply: (ops: Operation[], typedNames: Record<string, string>) =>
+    invoke<ApplyReport>("apply_operations", { ops, typedNames }),
+  info: () => invoke<AppInfo>("app_info"),
+  setMenu: (enabled: Record<string, boolean>) => invoke<void>("set_menu_state", { enabled }),
+  openLink: (which: "website" | "repository") => invoke<void>("open_link", { which }),
+};
+
+export interface Progress {
+  step: number;
+  total: number;
+  summary: string;
+  state: "running" | "done" | "failed";
+}
+
+export function onMenu(cb: (id: string) => void): void {
+  if (inApp) void listen<string>("menu", (e) => cb(e.payload));
+}
+
+export function onProgress(cb: (p: Progress) => void): Promise<() => void> {
+  return listen<Progress>("apply-progress", (e) => cb(e.payload));
+}

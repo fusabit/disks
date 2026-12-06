@@ -29,6 +29,8 @@ export function schemeLabel(s: PartitionScheme): string {
 }
 
 export function diskTitle(d: Disk): string {
+  // Disk images are named after their file, e.g. "fusabit-test-disk.dmg".
+  if (d.imagePath) return d.imagePath.split("/").pop() || d.imagePath;
   if (d.mediaName) return d.mediaName;
   if (d.isVirtual) return "Disk image";
   return d.id;
@@ -110,7 +112,7 @@ export function bestUsedFor(kind: FsKey): string {
     case "recovery":
       return "Repairing or reinstalling the operating system. Leave it alone.";
     case "free":
-      return "A new partition (coming in a later version).";
+      return "A new partition: right-click it, or choose Partition → New Partition….";
     case "unknown":
       return "Unknown format. macOS can't read it; it may be empty or used by another system.";
   }
