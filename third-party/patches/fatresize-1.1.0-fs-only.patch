@@ -1,0 +1,424 @@
+--- a/fatresize.c
++++ b/fatresize.c
+@@ -147,72 +147,21 @@
+   ped_exception_leave_all();
+ }
+ 
+-static int get_partnum(char *dev) {
+-  int pnum;
+-  char *p;
+-
+-  p = dev + strlen(dev) - 1;
+-  while (*p && isdigit(*p) && *p != '/') {
+-    p--;
+-  }
+-
+-  pnum = atoi(p + 1);
+-  return pnum ? pnum : 1;
+-}
+-
++/* Fusabit Disks: the device given is the file system's own partition
++ * device (or an image file). Never guess the whole disk from its name:
++ * the partition table is not touched by this build (see main). */
+ static int get_device(char *dev) {
+   PedDevice *peddev = NULL;
+-  int len;
+-  char *devname;
+-  char *p;
+-  struct stat st;
+ 
+   opts.device = NULL;
+-  opts.fullpath = strdup(dev);
++  opts.fullpath = (unsigned char *)strdup(dev);
+ 
+-  if (stat(dev, &st) == -1) {
++  probe_device(&peddev, dev);
++  if (!peddev) {
+     return 0;
+   }
+-  if (!(S_ISBLK(st.st_mode) && !S_ISCHR(st.st_mode))) {
+-    probe_device(&peddev, dev);
+-    if (!peddev) {
+-      return 0;
+-    }
+-    ped_device_destroy(peddev);
+-    opts.device = strdup(dev);
+-    return 1;
+-  }
+-
+-  len = strlen(dev);
+-  p = dev + len - 1;
+-  while (*p && isdigit(*p) && *p != '/') {
+-    p--;
+-  }
+-
+-  devname = malloc(len);
+-  strncpy(devname, dev, p - dev + 1);
+-  devname[p - dev + 1] = '\0';
+-
+-  if (p-dev > 2 && devname[p-dev] == 'p' && isdigit(devname[p-dev-1])) {
+-    devname[p-dev] = '\0';
+-  }
+-
+-  peddev = NULL;
+-  probe_device(&peddev, devname);
+-  if (!peddev) {
+-    strcpy(devname, dev);
+-    probe_device(&peddev, devname);
+-
+-    if (!peddev) {
+-      free(devname);
+-      return 0;
+-    }
+-  } else {
+-    opts.pnum = get_partnum(devname);
+-  }
+   ped_device_destroy(peddev);
+-  opts.device = devname;
+-
++  opts.device = (unsigned char *)strdup(dev);
+   return 1;
+ }
+ 
+@@ -318,6 +267,11 @@
+         case PED_EXCEPTION_IGNORE_CANCEL:
+           return PED_EXCEPTION_IGNORE;
+ 
++        case PED_EXCEPTION_OK_CANCEL:
++          /* Fusabit Disks: the only such questions are about converting
++             FAT16 <-> FAT32, which would need a new partition type. */
++          return PED_EXCEPTION_CANCEL;
++
+         default:
+           /* Only one choice? Take it ;-) */
+           opt = option_get_next(ex->options, 0);
+@@ -336,137 +290,21 @@
+               ex->message);
+     }
+     return PED_EXCEPTION_CANCEL;
+-  }
+-
+-}
+-
+-/* This function changes "sector" to "new_sector" if the new value lies
+- * within the required range.
+- */
+-static int snap(PedSector *sector, PedSector new_sector, PedGeometry *range) {
+-  FAT_ASSERT(ped_geometry_test_sector_inside(range, *sector), return 0);
+-  if (!ped_geometry_test_sector_inside(range, new_sector)) {
+-    return 0;
+-  }
+-
+-  *sector = new_sector;
+-  return 1;
+-}
+-
+-/* This function tries to replace the value in sector with a sequence
+- * of possible replacements, given in order of preference.  The first
+- * replacement that lies within the required range is adopted.
+- */
+-static void try_snap(PedSector *sector, PedGeometry *range, ...) {
+-  va_list list;
+-
+-  va_start(list, range);
+-  while (1) {
+-    PedSector new_sector = va_arg(list, PedSector);
+-    if (new_sector == -1) {
+-      break;
+-    }
+-    if (snap(sector, new_sector, range)) {
+-      break;
+-    }
+   }
+-  va_end(list);
+-}
+ 
+-/* Snaps a partition to nearby partition boundaries.  This is useful for
+- * gobbling up small amounts of free space, and also for reinterpreting small
+- * changes to a partition as non-changes (eg: perhaps the user only wanted to
+- * resize the end of a partition).
+- * 	Note that this isn't the end of the story... this function is
+- * always called before the constraint solver kicks in.  So you don't need to
+- * worry too much about inadvertantly creating overlapping partitions, etc.
+- */
+-static void snap_to_boundaries(PedGeometry *new_geom, PedGeometry *old_geom,
+-                               PedDisk *disk, PedGeometry *start_range,
+-                               PedGeometry *end_range) {
+-  PedPartition *start_part;
+-  PedPartition *end_part;
+-  PedSector start = new_geom->start;
+-  PedSector end = new_geom->end;
+-
+-  start_part = ped_disk_get_partition_by_sector(disk, start);
+-  end_part = ped_disk_get_partition_by_sector(disk, end);
+-  FAT_ASSERT(start_part, return );
+-  if (!end_part) {
+-    return;
+-  }
+-
+-  if (old_geom) {
+-    try_snap(&start, start_range, old_geom->start, start_part->geom.start,
+-             start_part->geom.end + 1, (PedSector)-1);
+-    try_snap(&end, end_range, old_geom->end, end_part->geom.end,
+-             end_part->geom.start - 1, (PedSector)-1);
+-  } else {
+-    try_snap(&start, start_range, start_part->geom.start,
+-             start_part->geom.end + 1, (PedSector)-1);
+-    try_snap(&end, end_range, end_part->geom.end, end_part->geom.start - 1,
+-             (PedSector)-1);
+-  }
+-
+-  FAT_ASSERT(start <= end, return );
+-  ped_geometry_set(new_geom, start, end - start + 1);
+ }
+ 
+-/* This functions constructs a constraint from the following information:
+- * 	start, is_start_exact, end, is_end_exact.
+- *
+- * If is_start_exact == 1, then the constraint requires start be as given in
+- * "start".  Otherwise, the constraint does not set any requirements on the
+- * start.
+- */
+-static PedConstraint *constraint_from_start_end(PedDevice *dev,
+-                                                PedGeometry *range_start,
+-                                                PedGeometry *range_end) {
+-  return ped_constraint_new(ped_alignment_any, ped_alignment_any, range_start,
+-                            range_end, 1, dev->length);
+-}
+-
+-static PedConstraint *constraint_intersect_and_destroy(PedConstraint *a,
+-                                                       PedConstraint *b) {
+-  PedConstraint *result = ped_constraint_intersect(a, b);
+-  ped_constraint_destroy(a);
+-  ped_constraint_destroy(b);
+-  return result;
+-}
+-
+-static int partition_warn_busy(PedPartition *part) {
+-  char *path = ped_partition_get_path(part);
+-
+-  if (ped_partition_is_busy(part)) {
+-    ped_exception_throw(PED_EXCEPTION_ERROR, PED_EXCEPTION_CANCEL,
+-                        ("Partition %s is being used.  You must unmount it "
+-                         "before you modify it with Parted."),
+-                        path);
+-    free(path);
+-    return 0;
+-  }
+-
+-  free(path);
+-  return 1;
+-}
+-
+ int main(int argc, char **argv) {
+   int opt;
+ 
+   PedDevice *dev;
+-  PedDisk *disk;
+-  PedPartition *part;
+   PedTimer *timer = NULL;
+ 
+-  char *old_str;
+-  char *def_str;
+   PedFileSystem *fs;
+-  PedSector start, end;
++  PedSector new_length;
+   PedGeometry part_geom;
+   PedGeometry new_geom;
+-  PedGeometry *old_geom;
+   PedConstraint *constraint;
+-  PedGeometry *range_start, *range_end;
+ 
+   static const char *sopt = "-hfin:s:vpq";
+   static const struct option lopt[] = {{"help", no_argument, NULL, 'h'},
+@@ -498,8 +336,9 @@
+         break;
+ 
+       case 'n':
+-        opts.pnum = atoi(optarg);
+-        break;
++        fprintf(stderr, "This build resizes only the file system; "
++                        "it does not change partition tables.\n");
++        return 1;
+ 
+       case 'f':
+         opts.force_yes = 1;
+@@ -551,7 +390,7 @@
+   }
+ 
+   printd(3, "ped_device_get(%s)\n", opts.device);
+-  dev = ped_device_get(opts.device);
++  dev = ped_device_get((const char *)opts.device);
+   if (!dev) {
+     return 1;
+   }
+@@ -561,35 +400,10 @@
+     return 1;
+   }
+ 
+-  if (opts.pnum > 0) {
+-    printd(3, "ped_disk_new()\n");
+-    disk = ped_disk_new(dev);
+-    if (!disk) {
+-      return 1;
+-    }
+-
+-    printd(3, "ped_disk_get_partition(%d)\n", opts.pnum);
+-    part = ped_disk_get_partition(disk, opts.pnum);
+-    if (!part || !part->fs_type) {
+-      return 1;
+-    }
+-
+-    if (strncmp(part->fs_type->name, "fat", 3)) {
+-      ped_exception_throw(PED_EXCEPTION_ERROR, PED_EXCEPTION_CANCEL,
+-                          "%s is not valid FAT16/FAT32 partition.",
+-                          opts.fullpath);
+-      return 1;
+-    }
+-
+-    if (!partition_warn_busy(part)) {
+-      ped_disk_destroy(disk);
+-      return 1;
+-    }
+-    memcpy(&part_geom, &part->geom, sizeof(PedGeometry));
+-  } else {
+-    if (!ped_geometry_init(&part_geom, dev, 0, dev->length)) {
+-      return 1;
+-    }
++  /* Fusabit Disks: the device holds only the file system (it is a
++     partition device, or an image of one). */
++  if (!ped_geometry_init(&part_geom, dev, 0, dev->length)) {
++    return 1;
+   }
+ 
+   printf("part(start=%llu, end=%llu, length=%llu)\n",
+@@ -622,66 +436,47 @@
+     ped_constraint_destroy(constraint);
+   }
+ 
+-  start = part_geom.start;
+-  printd(3, "ped_geometry_new(%llu)\n", start);
+-  range_start = ped_geometry_new(dev, start, 1);
+-  if (!range_start) {
++  /* Resize the file system only. The partition table is changed by the
++     caller: before this when growing (the device is then larger than
++     the file system), after this when shrinking. */
++  if (ped_device_is_busy(dev)) {
++    ped_exception_throw(PED_EXCEPTION_ERROR, PED_EXCEPTION_CANCEL,
++                        "%s is mounted. Unmount it first.", opts.fullpath);
+     return 1;
+   }
+-
+-  end = part_geom.start + opts.size / dev->sector_size;
+-  printd(3, "ped_unit_parse(%llu)\n", end);
+-  old_str = ped_unit_format(dev, part_geom.end);
+-  def_str = ped_unit_format(dev, end);
+-  if (!strcmp(old_str, def_str)) {
+-    range_end = ped_geometry_new(dev, part_geom.end, 1);
+-    if (!range_end) {
+-      return 1;
+-    }
+-  } else if (!ped_unit_parse(def_str, dev, &end, &range_end)) {
++  if (opts.size % dev->sector_size) {
++    ped_exception_throw(PED_EXCEPTION_ERROR, PED_EXCEPTION_CANCEL,
++                        "The new size must be a multiple of %lld bytes.",
++                        dev->sector_size);
+     return 1;
+   }
+-  free(old_str);
+-  free(def_str);
+-
+-  printd(3, "ped_geometry_duplicate()\n");
+-  old_geom = ped_geometry_duplicate(&part_geom);
+-  if (!old_geom) {
++  new_length = opts.size / dev->sector_size;
++  if (new_length > dev->length) {
++    ped_exception_throw(PED_EXCEPTION_ERROR, PED_EXCEPTION_CANCEL,
++                        "%s has only %llu bytes; grow the partition first.",
++                        opts.fullpath, dev->length * dev->sector_size);
+     return 1;
+   }
+ 
+-  printd(3, "ped_geometry_init(%llu, %llu)\n", start, end - start + 1);
+-  if (!ped_geometry_init(&new_geom, dev, start, end - start + 1)) {
+-    return 1;
+-  }
+-
+-  printd(3, "snap_to_boundaries()\n");
+-  snap_to_boundaries(&new_geom, &part_geom, disk, range_start, range_end);
+-
+   printd(3, "ped_file_system_open()\n");
+-  fs = ped_file_system_open(&part->geom);
++  fs = ped_file_system_open(&part_geom);
+   if (!fs) {
+     return 1;
+   }
+-
+-  printd(3, "constraint_intersect_and_destroy()\n");
+-  constraint = constraint_intersect_and_destroy(
+-      ped_file_system_get_resize_constraint(fs),
+-      constraint_from_start_end(dev, range_start, range_end));
++  constraint = ped_file_system_get_resize_constraint(fs);
+   if (!constraint) {
+     return 1;
+   }
++  if (new_length < constraint->min_size) {
++    ped_exception_throw(PED_EXCEPTION_ERROR, PED_EXCEPTION_CANCEL,
++                        "The file system needs at least %llu bytes.",
++                        constraint->min_size * dev->sector_size);
++    return 1;
++  }
++  ped_constraint_destroy(constraint);
+ 
+-  /* Resize partition */
+-  if (opts.pnum > 0) {
+-    printd(3, "ped_disk_set_partition_geom(%llu, %llu)\n", new_geom.start,
+-         new_geom.end);
+-    if (!ped_disk_set_partition_geom(disk, part, constraint, new_geom.start,
+-                                     new_geom.end)) {
+-      ped_file_system_close(fs);
+-      ped_constraint_destroy(constraint);
+-      return 1;
+-    }
++  if (!ped_geometry_init(&new_geom, dev, 0, new_length)) {
++    return 1;
+   }
+ 
+   printd(1, "Resizing file system.\n");
+@@ -691,23 +486,11 @@
+   if (opts.verbose == 3 && opts.progress) {
+     printf("\n");
+   }
+-
+   printd(1, "Done.\n");
+-  /* May have changed... fat16 -> fat32 */
+-  if (opts.pnum > 0) {
+-    ped_partition_set_system(part, fs->type);
++  if (!ped_file_system_close(fs)) {
++    return 1;
+   }
+-  ped_file_system_close(fs);
+-  ped_constraint_destroy(constraint);
+ 
+-  if (opts.pnum > 0) {
+-    printd(1, "Committing changes.\n");
+-    if (!ped_disk_commit(disk)) {
+-      return 1;
+-    }
+-    ped_disk_destroy(disk);
+-  }
+-
+   if (dev->boot_dirty && dev->type != PED_DEVICE_FILE) {
+     ped_exception_throw(PED_EXCEPTION_WARNING, PED_EXCEPTION_OK,
+                         ("You should reinstall your boot loader."
+@@ -715,7 +498,9 @@
+                          "documentation for more information."));
+   }
+ 
+-  ped_device_close(dev);
++  if (!ped_device_close(dev)) {
++    return 1;
++  }
+ 
+   return 0;
+ }

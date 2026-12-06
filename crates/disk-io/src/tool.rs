@@ -126,6 +126,10 @@ fn bundled_writes(tool: FsTool, args: &[String]) -> Option<bool> {
         FsTool::Ntfsfix => !has("-n"),
         // `ntfslabel <device>` prints the label; with a new label it writes.
         FsTool::Ntfslabel => args.len() > 1,
+        // Our build never changes a partition table; -n (a partition
+        // number) is refused here too. -i only reports; a size resizes.
+        FsTool::Fatresize if has("-n") || has("--partition") => return None,
+        FsTool::Fatresize => !((has("-i") || has("--info")) && !(has("-s") || has("--size"))),
     })
 }
 
@@ -636,6 +640,12 @@ mod tests {
         );
         ok(FsTool::Ntfsfix, true, &["-d", "/dev/disk5s2"]);
         ok(FsTool::Ntfslabel, false, &["/dev/rdisk5s2"]);
+        ok(FsTool::Fatresize, false, &["-i", "/dev/rdisk5s2"]);
+        ok(
+            FsTool::Fatresize,
+            true,
+            &["-f", "-s", "314572800", "/dev/disk5s2"],
+        );
         // Never the whole disk, another disk, or no / two devices.
         let whole = bundled(FsTool::Mke2fs, true, &["-F", "/dev/rdisk5"]);
         assert!(refused(check(&whole, &d, DEV)).contains("not a partition"));
@@ -658,6 +668,26 @@ mod tests {
         bad(FsTool::E2fsck, false, &["-f", "/dev/rdisk5s2"]);
         bad(FsTool::Resize2fs, false, &["/dev/rdisk5s2"]);
         bad(FsTool::Ntfslabel, false, &["/dev/rdisk5s2", "NEW"]);
+        bad(
+            FsTool::Fatresize,
+            false,
+            &["-f", "-s", "100", "/dev/disk5s2"],
+        );
+        bad(
+            FsTool::Fatresize,
+            false,
+            &["-i", "-s", "100", "/dev/rdisk5s2"],
+        );
+        bad(
+            FsTool::Fatresize,
+            true,
+            &["-n", "2", "-s", "100", "/dev/disk5s2"],
+        );
+        bad(
+            FsTool::Fatresize,
+            false,
+            &["-i", "-n", "2", "/dev/rdisk5s2"],
+        );
         bad(FsTool::Ntfsfix, false, &["/dev/rdisk5s2"]);
         bad(FsTool::Ntfsfix, true, &["-n", "/dev/rdisk5s2"]);
         bad(FsTool::Ntfsfix, false, &["-d", "/dev/rdisk5s2"]);

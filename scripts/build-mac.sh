@@ -48,7 +48,7 @@ DMG="$(ls -t "$BUNDLE"/dmg/*.dmg 2>/dev/null | head -1 || true)"
 echo
 echo "Checking the bundle…"
 for f in Contents/MacOS/fusabit-disks Contents/Helpers/fusabit-helper \
-  Contents/Helpers/fs-tools/{mke2fs,e2fsck,resize2fs,tune2fs,mkntfs,ntfsresize,ntfsfix,ntfslabel} \
+  Contents/Helpers/fs-tools/{mke2fs,e2fsck,resize2fs,tune2fs,mkntfs,ntfsresize,ntfsfix,ntfslabel,fatresize} \
   Contents/Resources/icon.icns Contents/Resources/third-party/NOTICES.md; do
   [[ -e "$APP/$f" ]] || die "missing in the app: $f"
 done

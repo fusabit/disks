@@ -394,6 +394,62 @@ fn ntfs_resize_checks_forces_and_cleans_in_both_directions() {
 }
 
 #[test]
+fn fat_resize_checks_then_resizes_only_the_file_system() {
+    for fs in [FsKind::Fat32, FsKind::Fat16] {
+        assert_eq!(
+            resize_cmds(fs, 600 * MIB),
+            vec![
+                "diskutil unmountDisk disk5".to_string(),
+                "diskutil verifyVolume disk5s2".to_string(),
+                format!(
+                    "fusabit-write-table edit disk5 GPT 600020480 {} -",
+                    600 * MIB
+                ),
+                format!(
+                    "fatresize -f -s {} /dev/<partition at byte 600020480>",
+                    600 * MIB
+                ),
+                "diskutil mountDisk disk5".to_string(),
+            ]
+        );
+        assert_eq!(
+            resize_cmds(fs, 300 * MIB),
+            vec![
+                "diskutil unmountDisk disk5".to_string(),
+                "diskutil verifyVolume disk5s2".to_string(),
+                format!("fatresize -f -s {} /dev/disk5s2", 300 * MIB),
+                format!(
+                    "fusabit-write-table edit disk5 GPT 600020480 {} -",
+                    300 * MIB
+                ),
+                "diskutil mountDisk disk5".to_string(),
+            ]
+        );
+    }
+    // The check is read-only and not optional: errors stop the step
+    // before anything is written. The size is whole sectors.
+    let d = disk_with(FsKind::Fat32);
+    let op = Operation::ResizePartition {
+        disk: "disk5".into(),
+        partition: "disk5s2".into(),
+        offset: None,
+        size: 300 * MIB + 100,
+    };
+    let cmds = for_operation(&op, &d, &current_layout(&d)).unwrap();
+    assert!(!cmds[1].writes && !cmds[1].optional);
+    assert_eq!(cmds[2].program, Program::Bundled(FsTool::Fatresize));
+    assert!(cmds[2].writes);
+    assert_eq!(cmds[2].args[2], (300 * MIB).to_string());
+    assert!(cmds[4].optional);
+    // exFAT and FAT12 are not resized with fatresize.
+    for fs in [FsKind::Exfat, FsKind::Fat12] {
+        assert!(!resize_cmds(fs, 300 * MIB)
+            .iter()
+            .any(|c| c.starts_with("fatresize")));
+    }
+}
+
+#[test]
 fn e2fsck_counts_corrected_errors_as_success() {
     let d = disk_with(FsKind::Ext4);
     let repair = Operation::Repair {
@@ -450,4 +506,13 @@ fn checks_and_limits_of_ext4_and_ntfs_are_read_only() {
         "ntfslabel /dev/rdisk5s2"
     );
     assert!(fs_limits(&disk(), "disk5s2").is_none());
+
+    let fat = disk_with(FsKind::Fat32);
+    let l = fs_limits(&fat, "disk5s2").unwrap();
+    assert_eq!(l.display(), "fatresize -i /dev/rdisk5s2");
+    assert!(!l.writes);
+    assert_eq!(
+        verify(&fat, Some("disk5s2")).display(),
+        "diskutil verifyVolume disk5s2"
+    );
 }

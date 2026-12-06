@@ -122,3 +122,132 @@ fn limits_and_labels() {
     );
     assert_eq!(parse_ntfs_label(""), None);
 }
+
+/// A FAT boot sector (BPB) as newfs_msdos writes it.
+fn fat(
+    sector: u16,
+    per_cluster: u8,
+    reserved: u16,
+    root: u16,
+    total: u32,
+    fat_size: u32,
+    fat32: bool,
+) -> Vec<u8> {
+    let mut b = vec![0u8; PROBE_LEN];
+    b[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+    b[3..11].copy_from_slice(b"BSD  4.4");
+    b[11..13].copy_from_slice(&sector.to_le_bytes());
+    b[13] = per_cluster;
+    b[14..16].copy_from_slice(&reserved.to_le_bytes());
+    b[16] = 2;
+    b[17..19].copy_from_slice(&root.to_le_bytes());
+    if total <= 0xffff && !fat32 {
+        b[19..21].copy_from_slice(&(total as u16).to_le_bytes());
+    } else {
+        b[32..36].copy_from_slice(&total.to_le_bytes());
+    }
+    if fat32 {
+        b[36..40].copy_from_slice(&fat_size.to_le_bytes());
+    } else {
+        b[22..24].copy_from_slice(&(fat_size as u16).to_le_bytes());
+    }
+    b[510] = 0x55;
+    b[511] = 0xAA;
+    b
+}
+
+#[test]
+fn fat_type_comes_from_the_cluster_count() {
+    // The test disk's FAT32 partition: 399,507,456 bytes, 4 KiB clusters.
+    let f32 = parse_fat(&fat(512, 8, 32, 0, 780_288, 762, true)).unwrap();
+    assert_eq!(
+        f32,
+        FatInfo {
+            kind: FsKind::Fat32,
+            cluster_size: 4096,
+            size: 399_507_456
+        }
+    );
+    // 1 GiB FAT16 with 16 KiB clusters (65,504 clusters).
+    let f16 = parse_fat(&fat(512, 32, 1, 512, 2_097_152, 256, false)).unwrap();
+    assert_eq!((f16.kind, f16.cluster_size), (FsKind::Fat16, 16384));
+    // A floppy-sized one is FAT12.
+    let f12 = parse_fat(&fat(512, 1, 1, 224, 2880, 9, false)).unwrap();
+    assert_eq!(f12.kind, FsKind::Fat12);
+
+    // exFAT (zero BPB), NTFS, an empty partition and nonsense are not FAT.
+    let mut exfat = vec![0u8; PROBE_LEN];
+    exfat[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
+    exfat[3..11].copy_from_slice(b"EXFAT   ");
+    exfat[510] = 0x55;
+    exfat[511] = 0xAA;
+    assert_eq!(parse_fat(&exfat), None);
+    let mut ntfs = fat(512, 8, 0, 0, 0, 0, false);
+    ntfs[3..11].copy_from_slice(b"NTFS    ");
+    assert_eq!(parse_fat(&ntfs), None);
+    assert_eq!(parse_fat(&vec![0u8; PROBE_LEN]), None);
+    assert_eq!(parse_fat(&fat(500, 8, 32, 0, 780_288, 762, true)), None);
+    assert_eq!(parse_fat(&fat(512, 3, 32, 0, 780_288, 762, true)), None);
+    assert_eq!(parse_fat(&fat(512, 8, 32, 0, 100, 762, true)), None);
+    assert_eq!(parse_fat(&[0u8; 100]), None);
+}
+
+#[test]
+fn fat_limits_keep_the_fat_type() {
+    let f32 = FatInfo {
+        kind: FsKind::Fat32,
+        cluster_size: 4096,
+        size: 400 * MIB,
+    };
+    // FAT32 can't go below 65,520 clusters of 4 KiB (FAT16 would be
+    // needed); FAT16 not below 32,760 of 1 KiB.
+    assert_eq!(fat_min_size(FsKind::Fat32), Some(0xfff0 * 4096 + 2 * MIB));
+    assert_eq!(fat_min_size(FsKind::Fat16), Some(0x7ff8 * 1024 + 2 * MIB));
+    assert_eq!(fat_min_size(FsKind::Exfat), None);
+    assert_eq!(fat_min_size(FsKind::Fat12), None);
+    // The space in use is the minimum; the type and cluster size the
+    // maximum (FAT32: 2 TiB at most).
+    assert_eq!(
+        fat_limits(&f32, 111 * MIB),
+        Some(ResizeLimits {
+            min: 111 * MIB,
+            max: 0x0fff_fff0 * 4096
+        })
+    );
+    let big = FatInfo {
+        cluster_size: 32768,
+        ..f32
+    };
+    assert_eq!(fat_limits(&big, 0).unwrap().max, 2 * 1024 * 1024 * MIB);
+    let f16 = FatInfo {
+        kind: FsKind::Fat16,
+        cluster_size: 16384,
+        size: 512 * MIB,
+    };
+    assert_eq!(fat_limits(&f16, 5 * MIB).unwrap().max, 0xfff0 * 16384);
+    // libparted can't resize FAT32 with clusters under 4 KiB, nor FAT12.
+    let small = FatInfo {
+        cluster_size: 2048,
+        ..f32
+    };
+    assert_eq!(fat_limits(&small, 0), None);
+    let f12 = FatInfo {
+        kind: FsKind::Fat12,
+        cluster_size: 512,
+        size: MIB,
+    };
+    assert_eq!(fat_limits(&f12, 0), None);
+}
+
+#[test]
+fn fatresize_info_minimum() {
+    let out = "fatresize 1.1.0 (Fusabit Disks build) (parted 3.6)\n\
+               part(start=0, end=780287, length=780288)\n\
+               FAT: fat32\nCur size: 399507456\nMin size: 111478272\n\
+               Max size: 399507456\n";
+    assert_eq!(parse_fatresize_minimum(out), Some(111_478_272));
+    assert_eq!(
+        parse_fatresize_minimum("Error: Could not detect file system."),
+        None
+    );
+}

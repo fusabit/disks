@@ -14,6 +14,10 @@
 #   4. ext4: shrink while the next partition follows directly (no free
 #      space next to it).
 #   5. Format the exFAT partition as NTFS; the new volume must be clean.
+#   6. FAT32 (with files on it): shrink to 300 MiB, then grow to 370 MiB into the space that
+#      freed. After each step `diskutil verifyVolume` must pass, the file
+#      system must fill its partition exactly, the boot sector must keep
+#      the partition's offset, and every file must be unchanged.
 #
 # Every request sets imagesOnly and the helper runs with
 # FUSABIT_IMAGES_ONLY=1. The test disk is removed at the end.
@@ -86,6 +90,79 @@ ntfs_is_clean() { # partition
   echo "ok: $1 is clean (no chkdsk flag, ntfsfix -n finds nothing)"
 }
 
+fat_mount_point() { # partition
+  diskutil mount "$1" >/dev/null 2>&1 || true
+  diskutil info -plist "$1" | plutil -extract MountPoint raw - 2>/dev/null
+}
+
+# Checksums of our test files on the FAT volume (not macOS's own files).
+fat_files() { # partition
+  local mp
+  mp="$(fat_mount_point "$1")"
+  [[ -n "$mp" ]] || die "$1 does not mount"
+  (cd "$mp" && find fusabit-test -type f -exec shasum {} + | sort -k2)
+}
+
+fat_is_sound() { # partition offset size
+  diskutil unmount "$1" >/dev/null 2>&1 || true
+  diskutil verifyVolume "$1" >"$WORK/verify" 2>&1 || die "verifyVolume failed on $1: $(cat "$WORK/verify")"
+  local cur
+  cur="$("$TOOLS/fatresize" -i "/dev/r$1" | awk '/^Cur size:/ {print $3}')"
+  [[ "$cur" == "$3" ]] || die "the FAT file system on $1 is $cur bytes, its partition $3"
+  # Hidden sectors (boot sector offset 28) = where the partition starts.
+  local hidden
+  hidden="$(dd if="/dev/r$1" bs=512 count=1 2>/dev/null | python3 -I -c '
+import sys; b = sys.stdin.buffer.read(); print(int.from_bytes(b[28:32], "little"))')"
+  echo "ok: $1 verifies clean, fills its partition ($3 bytes), hidden sectors $hidden"
+}
+
+fat_test() {
+  local fat at size min want
+  read -r fat at size min < <(inspect fat32) || die "inspect found no FAT32 partition"
+  [[ -n "$min" ]] || die "inspect gave no FAT32 resize limits"
+  echo "ok: inspect: FAT32 $fat ($size bytes, space in use $min)"
+  local mp
+  mp="$(fat_mount_point "$fat")"
+  [[ -n "$mp" ]] || die "$fat does not mount"
+  mkdir -p "$mp/fusabit-test/sub"
+  for i in $(seq 1 30); do head -c $((i * 150000)) /dev/urandom >"$mp/fusabit-test/sub/f$i.bin"; done
+  cp -R /usr/share/man/man1 "$mp/fusabit-test/man1" 2>/dev/null || true
+  fat_files "$fat" >"$WORK/fat-before"
+  local hidden_before
+  diskutil unmount "$fat" >/dev/null
+  hidden_before="$(dd if="/dev/r$fat" bs=512 count=1 2>/dev/null | python3 -I -c '
+import sys; b = sys.stdin.buffer.read(); print(int.from_bytes(b[28:32], "little"))')"
+
+  echo "FAT32: shrink to 300 MiB"
+  resize "$fat" "$at" $((300 * MIB))
+  read -r fat at size min < <(inspect fat32)
+  [[ "$size" -eq $((300 * MIB)) ]] || die "FAT32 is $size bytes, expected 300 MiB"
+  fat_is_sound "$fat" "$at" "$size"
+  fat_files "$fat" | diff -q - "$WORK/fat-before" >/dev/null || die "files on $fat changed after the shrink"
+  echo "ok: every file is unchanged"
+
+  echo "FAT32: grow to 370 MiB"
+  resize "$fat" "$at" $((370 * MIB))
+  read -r fat at size min < <(inspect fat32)
+  [[ "$size" -eq $((370 * MIB)) ]] || die "FAT32 is $size bytes, expected 370 MiB"
+  fat_is_sound "$fat" "$at" "$size"
+  fat_files "$fat" | diff -q - "$WORK/fat-before" >/dev/null || die "files on $fat changed after the grow"
+  echo "ok: every file is unchanged"
+  diskutil unmount "$fat" >/dev/null 2>&1 || true
+  want="$(dd if="/dev/r$fat" bs=512 count=1 2>/dev/null | python3 -I -c '
+import sys; b = sys.stdin.buffer.read(); print(int.from_bytes(b[28:32], "little"))')"
+  [[ "$want" == "$hidden_before" ]] || die "the boot sector's hidden sectors changed: $hidden_before -> $want"
+  check "{\"kind\":\"check\",\"partition\":\"$fat\"}"
+
+  # Smaller than FAT32 allows (fewer than 65,520 clusters) is refused by
+  # core before anything runs.
+  local out
+  out="$(helper "{\"version\":1,\"disks\":[\"$DISK\"],\"imagesOnly\":true,\"operations\":[{\"kind\":\"resizePartition\",\"disk\":\"$DISK\",\"partition\":\"$fat\",\"offset\":$at,\"size\":$((200 * MIB))}]}")" &&
+    die "a 200 MiB FAT32 was accepted: $out"
+  grep -q '"type":"refused"' <<<"$out" || die "a 200 MiB FAT32 was not refused: $out"
+  echo "ok: a FAT32 smaller than 65,520 clusters is refused"
+}
+
 run_on() { # make-test-disk.sh arguments
   "$REPO_ROOT/scripts/remove-test-disk.sh" >/dev/null 2>&1 || true
   "$REPO_ROOT/scripts/make-test-disk.sh" "$@" >/dev/null
@@ -130,6 +207,8 @@ run_on() { # make-test-disk.sh arguments
   echo "Format $exfat as NTFS"
   apply "{\"kind\":\"formatPartition\",\"disk\":\"$DISK\",\"partition\":\"$exfat\",\"fs\":\"ntfs\",\"name\":\"NEWNTFS\"}"
   ntfs_is_clean "$exfat"
+
+  fat_test
   echo "ok: $DEV ${1:-(GPT)}"
 }
 

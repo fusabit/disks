@@ -3,9 +3,10 @@
 Fusabit Disks bundles the programs below inside the app
 (`Contents/Helpers/fs-tools/`). They are separate executables that the app
 starts as their own processes; they are not linked into Fusabit Disks.
-Each one is built from the unmodified upstream source by
-`scripts/build-fs-tools.sh`, which pins every source archive by version
-and SHA-256.
+Each one is built from the upstream source by `scripts/build-fs-tools.sh`,
+which pins every source archive by version and SHA-256. e2fsprogs and
+ntfs-3g are unmodified; GNU parted and fatresize are built with the
+changes in [patches/](patches/) (listed below).
 
 ## e2fsprogs 1.47.4
 
@@ -36,9 +37,43 @@ driver is not built; no macFUSE or other system extension is used).
   [licenses/ntfs-3g-COPYING.LIB.txt](licenses/ntfs-3g-COPYING.LIB.txt),
   authors in [licenses/ntfs-3g-AUTHORS.txt](licenses/ntfs-3g-AUTHORS.txt).
 
+## fatresize 1.1.0, with GNU parted 3.6 (libparted, libparted-fs-resize)
+
+Program: `fatresize` (FAT16/FAT32 resize). libparted and
+libparted-fs-resize are linked into it statically; the `parted` program
+itself is not built.
+
+- Sources:
+  - https://ftp.gnu.org/gnu/parted/parted-3.6.tar.xz
+    (SHA-256 `3b43dbe33cca0f9a18601ebab56b7852b128ec1a3df3a9b30ccde5e73359e612`)
+  - https://github.com/ya-mouse/fatresize/archive/refs/tags/v1.1.0.tar.gz
+    (SHA-256 `9232bc354b6c49a9e695e071bfd2d62ec79cdf4bc84928fcf1967fa39b75c33e`)
+- Changes (by Fusabit Disks, under the same licence):
+  - [patches/parted-darwin.c](patches/parted-darwin.c): a macOS device
+    backend for libparted (GNU parted has none). It reads and writes whole
+    sectors of the one device it is given, lists no disks and never writes
+    a partition table.
+  - [patches/parted-3.6-darwin.patch](patches/parted-3.6-darwin.patch):
+    selects that backend on macOS; a FAT file system on its own partition
+    device keeps the partition offset in its boot sector ("hidden
+    sectors"). The build script also adds `darwin` to parted's
+    `configure` and supplies `<endian.h>` for its file-system probes.
+  - [patches/fatresize-1.1.0-fs-only.patch](patches/fatresize-1.1.0-fs-only.patch):
+    fatresize resizes only the file system on the device given (Fusabit
+    Disks writes the partition table itself), refuses `-n`, refuses a
+    mounted device, and in `-f` mode never converts between FAT16 and
+    FAT32.
+- Licence: GNU General Public License version 3 or later (GNU parted,
+  including its gnulib parts, and fatresize).
+- Texts: [licenses/parted-COPYING.txt](licenses/parted-COPYING.txt) (the
+  GPL v3, also fatresize's licence), authors in
+  [licenses/parted-AUTHORS.txt](licenses/parted-AUTHORS.txt) and
+  [licenses/fatresize-AUTHORS.txt](licenses/fatresize-AUTHORS.txt).
+
 ## Source code
 
 The complete corresponding source of these programs is the archives
-listed above; `scripts/build-fs-tools.sh` in the Fusabit Disks repository
+listed above together with the files in `patches/` (also in the app's
+`Resources/third-party/patches/`); `scripts/build-fs-tools.sh` in the Fusabit Disks repository
 (https://github.com/fusabit/disks) downloads them, checks them and builds
 the exact binaries that ship in the app.

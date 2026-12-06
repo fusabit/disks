@@ -23,7 +23,8 @@
 //! - an APFS physical store can't be erased with `eraseVolume`; `apfs
 //!   deleteContainer <container> <name>` turns it into an HFS+ volume first;
 //! - `resizeVolume` resizes HFS+; APFS uses `apfs resizeContainer`; exFAT
-//!   and FAT32 can't be resized by diskutil.
+//!   and FAT can't be resized by diskutil (FAT16/FAT32 use the bundled
+//!   `fatresize`, see below; exFAT can't be resized at all).
 //!
 //! ext4 and NTFS use the tools bundled in the app ([`FsTool`]; built by
 //! `scripts/build-fs-tools.sh`), run on the raw partition device
@@ -36,6 +37,16 @@
 //!   `ntfsresize`; shrink: the file system first, then the table entry;
 //! - check: `e2fsck -f -n`, `ntfsfix -n` (read-only, on the raw device);
 //! - repair: `e2fsck -f -y`, `ntfsfix`.
+//!
+//! FAT16/FAT32 resize uses the bundled `fatresize` (libparted's FAT
+//! resizer, built for macOS with our own device backend). Our build
+//! resizes only the file system on the partition device it is given and
+//! never touches the partition table (`-n` is refused), so the table entry
+//! is ours, like ext4/NTFS: `diskutil verifyVolume` (read-only, fsck_msdos
+//! -n) first, then grow: table `edit` (size) + `fatresize -f -s <bytes>`;
+//! shrink: `fatresize` first, then the table entry. It never converts
+//! between FAT16 and FAT32 (that would need another partition type): the
+//! limits in `crate::probe::fat_limits` keep the type.
 
 use crate::model::Disk;
 use crate::ops::{DiskPreview, NewFs, Operation, RegionContent, SimScheme, TableScheme, MIN_FREE};
@@ -54,10 +65,11 @@ pub enum FsTool {
     Ntfsresize,
     Ntfsfix,
     Ntfslabel,
+    Fatresize,
 }
 
 impl FsTool {
-    pub const ALL: [FsTool; 8] = [
+    pub const ALL: [FsTool; 9] = [
         FsTool::Mke2fs,
         FsTool::E2fsck,
         FsTool::Resize2fs,
@@ -66,6 +78,7 @@ impl FsTool {
         FsTool::Ntfsresize,
         FsTool::Ntfsfix,
         FsTool::Ntfslabel,
+        FsTool::Fatresize,
     ];
 
     /// The executable's file name in the bundle.
@@ -79,6 +92,7 @@ impl FsTool {
             FsTool::Ntfsresize => "ntfsresize",
             FsTool::Ntfsfix => "ntfsfix",
             FsTool::Ntfslabel => "ntfslabel",
+            FsTool::Fatresize => "fatresize",
         }
     }
 }
@@ -400,6 +414,11 @@ fn fs_of(d: &Disk, partition: &str) -> crate::FsKind {
         .iter()
         .find(|p| p.id == partition)
         .map_or(crate::FsKind::Unknown, |p| p.fs)
+}
+
+/// FAT file systems the bundled fatresize resizes (not FAT12, not exFAT).
+pub fn is_resizable_fat(fs: crate::FsKind) -> bool {
+    matches!(fs, crate::FsKind::Fat16 | crate::FsKind::Fat32)
 }
 
 fn is_ext(fs: crate::FsKind) -> bool {
@@ -732,6 +751,45 @@ pub fn for_operation(
         }
         Operation::ResizePartition {
             partition, size, ..
+        } if is_resizable_fat(fs_of(d, partition)) => {
+            let p = d
+                .partitions
+                .iter()
+                .find(|p| p.id == *partition)
+                .ok_or_else(|| format!("{partition} is not on this disk."))?;
+            let start = p
+                .offset
+                .ok_or_else(|| format!("macOS did not report where {partition} starts."))?;
+            let block = block_of(d);
+            let size = *size / block * block;
+            let scheme = disk_scheme(d)?;
+            let table = table_edit(d, scheme, start, Some(size), None);
+            // Read-only (fsck_msdos -n): a damaged FAT is never resized;
+            // the failure stops the step before anything is written.
+            let check = ToolCommand::new(id, false, &["verifyVolume", partition]);
+            let fatresize = |dev: &str| {
+                ToolCommand::bundled(
+                    id,
+                    FsTool::Fatresize,
+                    true,
+                    &["-f", "-s", &size.to_string(), dev],
+                )
+            };
+            let mut cmds = vec![ToolCommand::new(id, true, &["unmountDisk", id]), check];
+            if size > p.size {
+                // Grow: the entry first, then the file system fills it.
+                cmds.push(table);
+                cmds.push(fatresize(&block_device(&offset_placeholder(start))));
+            } else {
+                // Shrink: the file system first, then the entry.
+                cmds.push(fatresize(&block_device(partition)));
+                cmds.push(table);
+            }
+            cmds.push(ToolCommand::new(id, true, &["mountDisk", id]).optional());
+            Ok(cmds)
+        }
+        Operation::ResizePartition {
+            partition, size, ..
         } => Ok(vec![match container_of(d, partition) {
             Some(_) => ToolCommand::new(
                 id,
@@ -793,8 +851,9 @@ pub fn verify(d: &Disk, partition: Option<&str>) -> ToolCommand {
     }
 }
 
-/// Read-only queries that tell how far an ext or NTFS file system can
-/// shrink (and how much of it is in use). `None` for other file systems.
+/// Read-only queries that tell how far an ext, NTFS or FAT16/32 file
+/// system can shrink (and how much of it is in use). `None` for other
+/// file systems.
 /// `ntfsresize -i` needs the block device, so it only works while macOS
 /// has not mounted the volume; when it has, the space in use comes from
 /// macOS instead (see `disk-io`'s probe).
@@ -816,6 +875,14 @@ pub fn fs_limits(d: &Disk, partition: &str) -> Option<ToolCommand> {
             // -f: a volume marked for a check (after a resize) still
             // reports its limits.
             &["-f", "-i", "-P", &block_device(partition)],
+        ))
+    } else if is_resizable_fat(fs) {
+        // `fatresize -i`: "Min size: N" (the space in use, in bytes).
+        Some(ToolCommand::bundled(
+            &d.id,
+            FsTool::Fatresize,
+            false,
+            &["-i", &dev],
         ))
     } else {
         None

@@ -506,12 +506,14 @@ fn resize_range_comes_from_limits_and_free_space() {
     assert_eq!(info[0].max, 600_813_568, "no free space after it");
     assert_eq!(
         info[1].reason.as_deref(),
-        Some("exFAT partitions can't be resized yet: macOS's diskutil does not support it.")
+        Some("exFAT partitions can't be resized yet: no tool can resize exFAT.")
     );
-    assert_eq!(
-        info[2].reason.as_deref(),
-        Some("FAT32 partitions can't be resized yet: macOS's diskutil does not support it.")
-    );
+    // FAT32 is resized with fatresize, once its limits are read.
+    assert!(info[2]
+        .reason
+        .as_deref()
+        .unwrap()
+        .starts_with("This FAT partition can't be resized"));
 
     // Deleting the next partition makes room to grow.
     let p = plan(&i, &[delete("disk5s2")], DEV);
@@ -574,7 +576,7 @@ fn resize_limits_are_enforced() {
     );
     assert_eq!(
         e(&[resize("disk5s2", 300_000_000)]),
-        "exFAT partitions can't be resized yet: macOS's diskutil does not support it."
+        "exFAT partitions can't be resized yet: no tool can resize exFAT."
     );
     assert_eq!(
         e(&[
@@ -792,6 +794,79 @@ fn ext4_and_ntfs_can_be_resized_with_known_limits() {
         let p = plan(&inv(vec![d]), &[resize("disk5s3", 300 * MIB)], RELEASE);
         assert!(p.error.is_none(), "{fs:?}: {:?}", p.error);
     }
+}
+
+#[test]
+fn fat16_and_fat32_resize_within_their_type() {
+    let mut d = test_image();
+    d.partitions[2].resize_limits = Some(ResizeLimits {
+        min: 111 * MIB,
+        max: 0x0fff_fff0 * 4096,
+    });
+    let p = plan(&inv(vec![d.clone()]), &[], RELEASE);
+    let info = &p.previews[0].resize[2];
+    assert_eq!(info.reason, None);
+    // FAT32 keeps at least 65,520 clusters of 4 KiB, more than the space
+    // in use plus headroom here.
+    assert_eq!(Some(info.min), crate::probe::fat_min_size(FsKind::Fat32));
+    assert!(info.max > 399_507_456, "grows into the free space after it");
+
+    let shrink = plan(
+        &inv(vec![d.clone()]),
+        &[resize("disk5s3", 300 * MIB)],
+        RELEASE,
+    );
+    assert!(shrink.error.is_none(), "{:?}", shrink.error);
+    assert!(shrink.steps[0]
+        .commands
+        .contains(&format!("fatresize -f -s {} /dev/disk5s3", 300 * MIB)));
+    let too_small = plan(
+        &inv(vec![d.clone()]),
+        &[resize("disk5s3", 200 * MIB)],
+        RELEASE,
+    );
+    assert!(
+        err(&too_small).contains("The smallest size for FAT32 is 270 MB"),
+        "{}",
+        err(&too_small)
+    );
+
+    // FAT16: at most 65,520 clusters of its cluster size (8 KiB here).
+    d.partitions[2].fs = FsKind::Fat16;
+    d.partitions[2].resize_limits = Some(ResizeLimits {
+        min: 5 * MIB,
+        max: 0xfff0 * 8192,
+    });
+    let p = plan(&inv(vec![d.clone()]), &[], RELEASE);
+    let info = &p.previews[0].resize[2];
+    assert_eq!(info.min, safe_minimum(5 * MIB));
+    assert_eq!(info.max, 0xfff0 * 8192);
+    assert!(plan(
+        &inv(vec![d.clone()]),
+        &[resize("disk5s3", 500 * MIB)],
+        RELEASE
+    )
+    .error
+    .is_none());
+    let too_big = plan(
+        &inv(vec![d.clone()]),
+        &[resize("disk5s3", 600 * MIB)],
+        RELEASE,
+    );
+    assert!(
+        err(&too_big)
+            .contains("At most 537 MB: FAT16 with this cluster size can't hold more clusters."),
+        "{}",
+        err(&too_big)
+    );
+
+    // FAT12 is never resized.
+    d.partitions[2].fs = FsKind::Fat12;
+    let p = plan(&inv(vec![d]), &[], RELEASE);
+    assert_eq!(
+        p.previews[0].resize[2].reason.as_deref(),
+        Some("FAT12 partitions can't be resized.")
+    );
 }
 
 /// On a physical disk the app can't read ext4/NTFS partitions: Resize

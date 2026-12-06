@@ -1,6 +1,8 @@
 //! Recognises ext2/3/4 and NTFS partitions that macOS can't name, by
 //! reading their first bytes, and asks the bundled tools (read-only) for
-//! the label, the space in use and how far they can shrink.
+//! the label, the space in use and how far they can shrink. FAT16/FAT32
+//! partitions are read too: their boot sector tells the FAT type and
+//! cluster size, which decide how far fatresize can resize them.
 //!
 //! Only partitions of unprotected disks are probed; nothing is written.
 //! Partitions that can't be read (a physical disk without administrator
@@ -23,7 +25,13 @@ fn worth_probing(p: &Partition) -> bool {
         && (p.filesystem.is_none()
             || matches!(
                 p.fs,
-                FsKind::Ntfs | FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4
+                FsKind::Ntfs
+                    | FsKind::Ext2
+                    | FsKind::Ext3
+                    | FsKind::Ext4
+                    | FsKind::Fat12
+                    | FsKind::Fat16
+                    | FsKind::Fat32
             ))
 }
 
@@ -87,6 +95,21 @@ pub fn enrich(inv: &mut Inventory) {
                 if let Some(min) = minimum {
                     p.free_space = p.free_space.or(Some(size.saturating_sub(min)));
                     p.resize_limits = Some(probe::limits(min, size));
+                }
+            } else if let Some(fat) = probe::parse_fat(&start) {
+                d.partitions[i].fs = fat.kind;
+                let id = d.partitions[i].id.clone();
+                let size = d.partitions[i].size;
+                let used = match d.partitions[i].free_space {
+                    // Mounted: macOS reports the free space.
+                    Some(free) => Some(size.saturating_sub(free)),
+                    None => query(commands::fs_limits(d, &id), d)
+                        .and_then(|o| probe::parse_fatresize_minimum(&o)),
+                };
+                let p = &mut d.partitions[i];
+                if let Some(used) = used {
+                    p.free_space = p.free_space.or(Some(size.saturating_sub(used)));
+                    p.resize_limits = probe::fat_limits(&fat, used);
                 }
             } else {
                 continue;

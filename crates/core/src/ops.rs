@@ -596,12 +596,13 @@ pub fn safe_minimum(os_minimum: u64) -> u64 {
 fn resize_unsupported(fs: FsKind) -> Option<String> {
     match fs {
         FsKind::Apfs | FsKind::HfsPlus => None,
-        // With the bundled resize2fs and ntfsresize.
+        // With the bundled resize2fs, ntfsresize and fatresize.
         FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 | FsKind::Ntfs => None,
-        FsKind::Exfat | FsKind::Fat32 | FsKind::Fat16 | FsKind::Fat12 => Some(format!(
-            "{} partitions can't be resized yet: macOS's diskutil does not support it.",
-            fs.label()
-        )),
+        FsKind::Fat16 | FsKind::Fat32 => None,
+        FsKind::Exfat => {
+            Some("exFAT partitions can't be resized yet: no tool can resize exFAT.".into())
+        }
+        FsKind::Fat12 => Some("FAT12 partitions can't be resized.".into()),
         FsKind::EfiSystem | FsKind::Recovery => {
             Some(format!("{} partitions can't be resized.", fs.label()))
         }
@@ -652,15 +653,22 @@ fn resize_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(u64, u64, u64)
             "macOS did not report how far this partition can be resized. Rescan and try again."
         }
         FsKind::Ntfs => "The space in use on this NTFS partition could not be read. Check it for errors, then rescan.",
+        FsKind::Fat16 | FsKind::Fat32 => "This FAT partition can't be resized: it could not be read, or its clusters are smaller than the resizer supports (FAT32 needs at least 4 KiB, FAT16 1 KiB). Check it for errors, then rescan.",
         _ => "The space in use on this partition could not be read, so it can't be resized safely. Rescan and try again.",
     })?;
     let current = sim.regions[idx].size;
-    let min = safe_minimum(limits.min).min(current);
+    // FAT keeps its type (FAT16 or FAT32): its own smallest and largest
+    // sizes (see `probe::fat_limits`).
+    let fat_min = crate::probe::fat_min_size(p.fs).unwrap_or(0);
+    let min = safe_minimum(limits.min).max(fat_min).min(current);
     let following = match sim.regions.get(idx + 1) {
         Some(r) if matches!(r.content, RegionContent::Free) => r.size,
         _ => 0,
     };
-    let max = current + max_new_partition_size(following);
+    let mut max = current + max_new_partition_size(following);
+    if commands::is_resizable_fat(p.fs) {
+        max = max.min(limits.max.max(current));
+    }
     Ok((current, min, max))
 }
 
@@ -952,13 +960,40 @@ fn simulate(
             if *size == current {
                 return Err("The partition already has this size.".into());
             }
+            let fs = d
+                .partitions
+                .iter()
+                .find(|p| p.id == *partition)
+                .map_or(FsKind::Unknown, |p| p.fs);
+            let fat_min = crate::probe::fat_min_size(fs);
             if *size < min {
+                if fat_min == Some(min) {
+                    return Err(format!(
+                        "The smallest size for {fs} is {}: smaller, it would have too few clusters and have to be converted to another FAT type.",
+                        format_bytes(min),
+                        fs = fs.label()
+                    ));
+                }
                 return Err(format!(
                     "The smallest safe size is {} (the space in use plus a safety margin).",
                     format_bytes(min)
                 ));
             }
             if *size > max {
+                let fat_max = d
+                    .partitions
+                    .iter()
+                    .find(|p| p.id == *partition)
+                    .and_then(|p| p.resize_limits)
+                    .filter(|_| commands::is_resizable_fat(fs))
+                    .map(|l| l.max);
+                if fat_max == Some(max) && max > current {
+                    return Err(format!(
+                        "At most {}: {} with this cluster size can't hold more clusters.",
+                        format_bytes(max),
+                        fs.label()
+                    ));
+                }
                 if max == current {
                     return Err(
                         "There is no free space right after this partition to grow into.".into(),
