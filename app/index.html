@@ -4,24 +4,24 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Fusabit Disks</title>
-    <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
-    <header class="topbar">
-      <div class="brand">
-        <picture>
-          <source srcset="/mark-dark.png" media="(prefers-color-scheme: dark)" />
-          <img src="/mark.png" alt="" width="22" height="22" />
-        </picture>
-        <span>Fusabit Disks</span>
+    <div id="app" class="app">
+      <header class="topbar">
+        <span class="wordmark">Fusabit Disks</span>
+        <span class="pill" id="readonly-pill">Read-only</span>
+        <div class="spacer"></div>
+        <div id="theme-slot"></div>
+        <button id="refresh" class="btn" type="button">Refresh</button>
+      </header>
+      <div class="layout">
+        <nav id="disk-list" class="sidebar" aria-label="Disks"></nav>
+        <main id="detail" class="detail"></main>
       </div>
-      <span class="pill" title="This version only reads disk information. It cannot change any disk.">Read-only</span>
-      <div class="spacer"></div>
-      <button id="refresh" type="button">Refresh</button>
-    </header>
-    <div class="layout">
-      <nav id="disk-list" class="sidebar" aria-label="Disks"></nav>
-      <main id="detail" class="detail"></main>
+      <footer class="statusbar">
+        <span id="status" class="status-text" aria-live="polite"></span>
+        <div id="corner-logo" class="corner-logo" aria-hidden="true"></div>
+      </footer>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

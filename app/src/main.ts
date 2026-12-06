@@ -1,34 +1,68 @@
+import "@fontsource/inter/400.css";
+import "@fontsource/inter/500.css";
+import "@fontsource/inter/600.css";
+import "@fontsource/space-grotesk/500.css";
+import "@fontsource/space-grotesk/700.css";
+import "./styles.css";
+
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { h } from "./dom";
 import { demoInventory } from "./demo";
+import { h } from "./dom";
 import {
+  bestUsedFor,
   diskTitle,
   formatBytes,
-  fsClass,
+  fsKind,
   fsLabel,
   locationLabel,
-  reasonText,
+  protectionSummary,
   schemeLabel,
 } from "./format";
+import { icon } from "./icons";
+import { runIntro } from "./logo";
+import { initTheme, themeSwitch } from "./theme";
+import { attachTooltip } from "./tooltip";
 import type { ApfsContainer, Disk, Inventory, Partition } from "./types";
 
+const APFS_TIP =
+  "macOS shows each APFS container as its own virtual disk, so its number doesn't follow the partition order.";
+const FREE_ID = "__free__";
+
+const appEl = document.getElementById("app")!;
 const listEl = document.getElementById("disk-list")!;
 const detailEl = document.getElementById("detail")!;
+const statusEl = document.getElementById("status")!;
 const refreshBtn = document.getElementById("refresh") as HTMLButtonElement;
 
 let inventory: Inventory | null = null;
-let selectedId: string | null = null;
+let selectedDiskId: string | null = null;
+/** Selected partition per disk (partition id, or FREE_ID). */
+const selectedPart = new Map<string, string>();
 const demo = !isTauri();
+
+// Theme first, so the first paint is right. Then start discovery and the
+// intro in parallel: the intro never waits for the disks.
+document.getElementById("theme-slot")!.replaceWith(themeSwitch(initTheme()));
+refreshBtn.prepend(icon("refresh"));
+refreshBtn.addEventListener("click", () => void load());
+void load();
+runIntro(appEl, document.getElementById("corner-logo")!);
 
 async function load(): Promise<void> {
   refreshBtn.disabled = true;
-  if (!inventory) detailEl.replaceChildren(h("p", { class: "muted center" }, "Reading disks…"));
+  if (!inventory) {
+    detailEl.replaceChildren(h("p", { class: "muted center" }, "Reading disks…"));
+    statusEl.textContent = "Reading disks…";
+  }
   try {
     inventory = demo ? demoInventory : await invoke<Inventory>("list_disks");
-    if (!inventory.disks.some((d) => d.id === selectedId)) {
-      selectedId = inventory.disks[0]?.id ?? null;
+    if (!inventory.disks.some((d) => d.id === selectedDiskId)) {
+      selectedDiskId = inventory.disks[0]?.id ?? null;
     }
     render();
+    const n = inventory.disks.length;
+    const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    statusEl.textContent = `${n} disk${n === 1 ? "" : "s"} · scanned at ${time} · Read-only: nothing is written to any disk`;
   } catch (err) {
     listEl.replaceChildren();
     detailEl.replaceChildren(
@@ -39,6 +73,7 @@ async function load(): Promise<void> {
         h("p", {}, String(err)),
       ),
     );
+    statusEl.textContent = "Disk scan failed";
   } finally {
     refreshBtn.disabled = false;
   }
@@ -47,21 +82,17 @@ async function load(): Promise<void> {
 function render(): void {
   if (!inventory) return;
   renderList(inventory);
-  const disk = inventory.disks.find((d) => d.id === selectedId);
+  const disk = inventory.disks.find((d) => d.id === selectedDiskId);
   detailEl.replaceChildren(
-    ...(demo ? [demoBanner()] : []),
+    ...(demo
+      ? [h("div", { class: "notice demo" }, "Demo data: running in a plain browser, not in the app. These are not your disks.")]
+      : []),
     disk ? renderDisk(disk) : h("p", { class: "muted center" }, "No disks found."),
     ...inventory.unattachedContainers.map(renderUnattached),
   );
 }
 
-function demoBanner(): HTMLElement {
-  return h(
-    "div",
-    { class: "notice demo" },
-    "Demo data — running in a plain browser, not in the app. These are not your disks.",
-  );
-}
+// ---------------------------------------------------------------- sidebar
 
 function renderList(inv: Inventory): void {
   const groups: [string, Disk[]][] = [
@@ -79,25 +110,27 @@ function renderList(inv: Inventory): void {
             "button",
             {
               type: "button",
-              class: `disk-item${d.id === selectedId ? " selected" : ""}`,
-              "aria-current": d.id === selectedId ? "true" : "false",
+              class: `disk-item${d.id === selectedDiskId ? " selected" : ""}`,
+              "aria-current": d.id === selectedDiskId ? "true" : "false",
               onclick: () => {
-                selectedId = d.id;
+                selectedDiskId = d.id;
                 render();
               },
             },
-            h("span", { class: "disk-item-title" }, diskTitle(d)),
             h(
               "span",
-              { class: "disk-item-sub" },
-              `${d.id} · ${formatBytes(d.size)}`,
-              d.protection.isProtected ? h("span", { class: "lock", title: "Protected" }, "Protected") : null,
+              { class: "disk-item-title" },
+              d.protection.isProtected ? icon("lock", "icon lock") : null,
+              h("span", { class: "ellipsis" }, diskTitle(d)),
             ),
+            h("span", { class: "disk-item-sub" }, `${d.id} · ${formatBytes(d.size)}`),
           ),
         ),
       ]),
   );
 }
+
+// ---------------------------------------------------------------- disk view
 
 function renderDisk(d: Disk): HTMLElement {
   const facts: [string, string][] = [
@@ -107,99 +140,264 @@ function renderDisk(d: Disk): HTMLElement {
     ["Connection", [locationLabel(d), d.bus].filter(Boolean).join(" · ")],
   ];
   if (d.blockSize) facts.push(["Block size", `${d.blockSize} bytes`]);
-  if (d.removable) facts.push(["Media", "Removable"]);
 
+  const selId = currentSelection(d);
   return h(
     "section",
     { class: "disk" },
     h("h1", {}, diskTitle(d)),
-    h(
-      "dl",
-      { class: "facts" },
-      ...facts.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]),
-    ),
+    h("dl", { class: "facts" }, ...facts.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
     d.protection.isProtected ? renderProtection(d) : null,
-    h("h2", {}, "Layout"),
-    renderMap(d),
+    h(
+      "div",
+      { class: "section-head" },
+      h("h2", {}, "Layout"),
+      d.protection.isProtected
+        ? h("span", { class: "locked-chip" }, icon("lock", "icon lock"), "Locked")
+        : null,
+    ),
+    renderMap(d, selId),
+    renderDetails(d, selId),
     h("h2", {}, "Partitions"),
-    renderTable(d),
+    renderTable(d, selId),
   );
 }
 
 function renderProtection(d: Disk): HTMLElement {
+  const { lines, systemMounts } = protectionSummary(d.protection.reasons);
   return h(
     "div",
-    { class: "notice protected" },
-    h("strong", {}, "Protected disk. Fusabit Disks will never change it."),
-    h("ul", {}, ...d.protection.reasons.map((r) => h("li", {}, reasonText(r)))),
-  );
-}
-
-function renderMap(d: Disk): HTMLElement {
-  const free = unpartitioned(d);
-  const narrow = (bytes: number) => (bytes / Math.max(d.size, 1) < 0.06 ? " narrow" : "");
-  const segs: HTMLElement[] = d.partitions.map((p) =>
+    { class: "notice protected", role: "note" },
     h(
       "div",
-      {
-        class: `seg ${fsClass(p)}${narrow(p.size)}`,
-        style: `flex-grow:${p.size}`,
-        title: `${p.id} — ${partitionName(p)} — ${formatBytes(p.size)}`,
-      },
-      h("span", { class: "seg-name" }, partitionName(p)),
-      h("span", { class: "seg-size" }, formatBytes(p.size)),
+      { class: "notice-title" },
+      icon("lock", "icon lock"),
+      h("strong", {}, "Protected disk: Fusabit Disks will never change it."),
     ),
+    h("ul", {}, ...lines.map((l) => h("li", {}, l))),
+    systemMounts.length > 1
+      ? h(
+          "details",
+          {},
+          h("summary", {}, "Show the mounted system volumes"),
+          h("ul", { class: "mono-list" }, ...systemMounts.map((m) => h("li", {}, h("code", {}, m)))),
+        )
+      : null,
   );
-  // Show leftover space only if it is visible at all (>0.5 % of the disk).
-  if (free > d.size * 0.005) {
-    segs.push(
-      h(
-        "div",
-        {
-          class: `seg free${narrow(free)}`,
-          style: `flex-grow:${free}`,
-          title: `Not in any partition — ${formatBytes(free)}`,
-        },
-        h("span", { class: "seg-name" }, "Unallocated"),
-        h("span", { class: "seg-size" }, formatBytes(free)),
-      ),
-    );
-  }
-  if (segs.length === 0) {
-    segs.push(h("div", { class: "seg free", style: "flex-grow:1" }, h("span", { class: "seg-name" }, "Empty — no partitions")));
-  }
-  return h("div", { class: "map", role: "img", "aria-label": `Layout of ${d.id}` }, ...segs);
 }
 
 function unpartitioned(d: Disk): number {
   return Math.max(0, d.size - d.partitions.reduce((n, p) => n + p.size, 0));
 }
 
+/** Leftover space is shown only when it is visible at all (>0.5 % of the disk). */
+function visibleFree(d: Disk): number {
+  const free = unpartitioned(d);
+  return free > d.size * 0.005 ? free : 0;
+}
+
+function currentSelection(d: Disk): string | null {
+  const ids = [...d.partitions.map((p) => p.id), ...(visibleFree(d) ? [FREE_ID] : [])];
+  const saved = selectedPart.get(d.id);
+  if (saved && ids.includes(saved)) return saved;
+  // Default: the largest partition, which is usually the interesting one.
+  const largest = [...d.partitions].sort((a, b) => b.size - a.size)[0];
+  return largest?.id ?? (ids.includes(FREE_ID) ? FREE_ID : null);
+}
+
+function select(d: Disk, id: string, focusMap = false): void {
+  selectedPart.set(d.id, id);
+  render();
+  if (focusMap) {
+    detailEl.querySelector<HTMLElement>(`.seg[data-id="${CSS.escape(id)}"]`)?.focus();
+  }
+}
+
 function partitionName(p: Partition): string {
   if (p.volumeName) return p.volumeName;
   if (p.apfsContainer) {
     const names = p.apfsContainer.volumes.filter((v) => !v.osInternal && v.name).map((v) => v.name);
-    return names.length > 0 ? names.join(", ") : "APFS container";
+    if (names.length > 0) return names.join(", ");
   }
-  return p.typeName ?? p.id;
+  return p.id;
 }
 
-function renderTable(d: Disk): HTMLElement {
+function renderMap(d: Disk, selId: string | null): HTMLElement {
+  const free = visibleFree(d);
+  const items: { id: string; size: number; el: HTMLElement }[] = d.partitions.map((p) => {
+    const kind = fsKind(p);
+    const name = partitionName(p);
+    return {
+      id: p.id,
+      size: p.size,
+      el: segment(d, p.id, p.size, `fs-${kind}`, fsLabel(p), name === p.id ? "" : name, selId),
+    };
+  });
+  if (free > 0) {
+    items.push({ id: FREE_ID, size: free, el: segment(d, FREE_ID, free, "free", "Unallocated", "", selId) });
+  }
+  if (items.length === 0) {
+    return h("div", { class: "map" }, h("div", { class: "seg free empty" }, h("span", { class: "seg-fs" }, "Empty: no partitions")));
+  }
+  const ids = items.map((i) => i.id);
+  const map = h("div", {
+    class: "map",
+    role: "listbox",
+    "aria-label": `Partitions of ${d.id}`,
+    "aria-orientation": "horizontal",
+    onkeydown: (e: Event) => {
+      const ke = e as KeyboardEvent;
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(ke.key)) return;
+      ke.preventDefault();
+      const cur = Math.max(0, ids.indexOf(selId ?? ""));
+      const next =
+        ke.key === "Home" ? 0 : ke.key === "End" ? ids.length - 1 : cur + (ke.key === "ArrowRight" ? 1 : -1);
+      if (next >= 0 && next < ids.length) select(d, ids[next], true);
+    },
+  });
+  map.append(...items.map((i) => i.el));
+  return map;
+}
+
+function segment(
+  d: Disk,
+  id: string,
+  size: number,
+  cls: string,
+  fs: string,
+  name: string,
+  selId: string | null,
+): HTMLElement {
+  const share = size / Math.max(d.size, 1);
+  const selected = id === selId;
+  const label = [fs, name, formatBytes(size)].filter(Boolean).join(", ");
+  return h(
+    "div",
+    {
+      class: `seg ${cls}${share < 0.06 ? " narrow" : ""}${selected ? " selected" : ""}`,
+      style: `flex-grow:${size}`,
+      role: "option",
+      "aria-selected": String(selected),
+      "aria-label": label,
+      title: label,
+      tabindex: selected ? "0" : "-1",
+      "data-id": id,
+      onclick: () => select(d, id, true),
+    },
+    h("span", { class: "seg-fs" }, fs),
+    h("span", { class: "seg-size" }, [formatBytes(size), name].filter(Boolean).join(" · ")),
+  );
+}
+
+// ---------------------------------------------------------------- details panel
+
+function renderDetails(d: Disk, selId: string | null): HTMLElement {
+  if (!selId) return h("div", { class: "details muted" }, "Select a partition in the map to see its details.");
+
+  if (selId === FREE_ID) {
+    const free = visibleFree(d);
+    return detailsCard(
+      "Unallocated space",
+      h("span", { class: "chip free-chip" }, "Free"),
+      [
+        ["Size", `${formatBytes(free)} (${free.toLocaleString("en-US")} bytes)`],
+        ["Contents", "Not part of any partition."],
+        ["Best used for", d.protection.isProtected ? "Nothing: this disk is protected." : "A new partition (coming in a later version)."],
+      ],
+    );
+  }
+
+  const p = d.partitions.find((x) => x.id === selId);
+  if (!p) return h("div", { class: "details muted" }, "Select a partition in the map to see its details.");
+  const kind = fsKind(p);
+  const c = p.apfsContainer;
+
+  let used: number | null = p.freeSpace != null ? Math.max(0, p.size - p.freeSpace) : null;
+  let usageNote = "";
+  if (c) {
+    used = c.volumes.reduce((n, v) => n + (v.capacityInUse ?? 0), 0);
+    usageNote = `Shared by ${c.volumes.length} APFS volume${c.volumes.length === 1 ? "" : "s"}`;
+  }
+
+  const rows: [string, string | HTMLElement][] = [
+    ["File system", fsLabel(p)],
+    ["Size", `${formatBytes(p.size)} (${p.size.toLocaleString("en-US")} bytes)`],
+    ["Used / free", used != null ? usageBar(used, p.size, usageNote) : p.mountPoint ? "Unknown" : "Unknown (not mounted)"],
+    [
+      "Mount point",
+      p.mountPoint ??
+        (c ? mountSummary(c) : "Not mounted"),
+    ],
+    ["Identifier", c ? `${p.id} → container ${c.id}` : p.id],
+    ["Partition type", p.typeName ?? "—"],
+    ["Best used for", bestUsedFor(p)],
+  ];
+  return detailsCard(p.volumeName ?? partitionName(p), h("span", { class: `chip fs-${kind}` }, fsLabel(p)), rows);
+}
+
+function mountSummary(c: ApfsContainer): string {
+  const mounted = c.volumes.filter((v) => v.mountPoint);
+  if (mounted.length === 0) return "No volume mounted";
+  const main = mounted.find((v) => v.mountPoint === "/") ?? mounted[0];
+  const more = mounted.length - 1;
+  return `${main.mountPoint} (${main.name ?? main.id})${more > 0 ? ` and ${more} more` : ""}`;
+}
+
+function usageBar(used: number, size: number, note: string): HTMLElement {
+  const pct = Math.min(100, Math.max(0, (used / Math.max(size, 1)) * 100));
+  const free = Math.max(0, size - used);
+  return h(
+    "div",
+    { class: "usage" },
+    h(
+      "div",
+      { class: "usage-bar", role: "img", "aria-label": `${pct.toFixed(0)} percent used` },
+      h("div", { class: "usage-fill", style: `width:${pct.toFixed(1)}%` }),
+    ),
+    h(
+      "span",
+      { class: "usage-text" },
+      `${formatBytes(used)} used · ${formatBytes(free)} free`,
+      note ? h("span", { class: "muted" }, ` · ${note}`) : null,
+    ),
+  );
+}
+
+function detailsCard(title: string, chip: HTMLElement, rows: [string, string | HTMLElement][]): HTMLElement {
+  return h(
+    "section",
+    { class: "details", "aria-label": "Partition details" },
+    h("div", { class: "details-head" }, h("h3", {}, title), chip),
+    h("dl", { class: "details-grid" }, ...rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
+  );
+}
+
+// ---------------------------------------------------------------- table
+
+function renderTable(d: Disk, selId: string | null): HTMLElement {
   const rows: HTMLElement[] = [];
   for (const p of d.partitions) {
+    const kind = fsKind(p);
+    const c = p.apfsContainer;
     rows.push(
       h(
         "tr",
-        {},
-        h("td", {}, h("span", { class: `swatch ${fsClass(p)}` }), h("code", {}, p.id)),
+        { class: p.id === selId ? "selected" : "", onclick: () => select(d, p.id) },
+        h(
+          "td",
+          { class: "id-cell" },
+          h("span", { class: `swatch fs-${kind}` }),
+          h("code", {}, p.id),
+          c ? h("span", { class: "container-link" }, " → container ", h("code", {}, c.id)) : null,
+        ),
         h("td", {}, p.volumeName ?? "—"),
         h("td", {}, fsLabel(p)),
         h("td", {}, p.typeName ?? "—"),
-        h("td", {}, p.mountPoint ?? (p.apfsContainer ? "" : "Not mounted")),
+        h("td", {}, p.mountPoint ?? (c ? "" : "Not mounted")),
         h("td", { class: "num" }, formatBytes(p.size)),
       ),
     );
-    if (p.apfsContainer) rows.push(...volumeRows(p.apfsContainer));
+    if (c) rows.push(...volumeRows(c));
   }
   if (rows.length === 0) {
     rows.push(h("tr", {}, h("td", { colspan: "6", class: "muted" }, "This disk has no partitions.")));
@@ -219,11 +417,26 @@ function renderTable(d: Disk): HTMLElement {
 }
 
 function volumeRows(c: ApfsContainer): HTMLElement[] {
+  const info = attachTooltip(
+    h("button", { type: "button", class: "info-btn", "aria-label": APFS_TIP }, icon("info")),
+    APFS_TIP,
+  );
   return [
     h(
       "tr",
       { class: "sub head" },
-      h("td", { colspan: "6" }, `APFS container ${c.id} · ${c.volumes.length} volume${c.volumes.length === 1 ? "" : "s"} share ${formatBytes(c.size)}`),
+      h(
+        "td",
+        { colspan: "6" },
+        h(
+          "span",
+          { class: "container-head" },
+          "APFS container ",
+          h("code", {}, c.id),
+          ` · ${c.volumes.length} volume${c.volumes.length === 1 ? "" : "s"} share ${formatBytes(c.size)}`,
+          info,
+        ),
+      ),
     ),
     ...c.volumes.map((v) =>
       h(
@@ -249,6 +462,3 @@ function renderUnattached(c: ApfsContainer): HTMLElement {
     h("div", { class: "table-wrap" }, h("table", { class: "parts" }, h("tbody", {}, ...volumeRows(c)))),
   );
 }
-
-refreshBtn.addEventListener("click", () => void load());
-void load();

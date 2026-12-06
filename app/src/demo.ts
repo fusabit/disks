@@ -21,9 +21,9 @@ export const demoInventory: Inventory = {
       blockSize: 512,
       protection: { isProtected: false, reasons: [] },
       partitions: [
-        { id: "disk4s1", size: 209_715_200, typeName: "EFI", filesystem: "MS-DOS FAT32", volumeName: "EFI", mountPoint: null, apfsContainer: null },
-        { id: "disk4s2", size: 500_000_000_000, typeName: "Microsoft Basic Data", filesystem: "ExFAT", volumeName: "BACKUP", mountPoint: "/Volumes/BACKUP", apfsContainer: null },
-        { id: "disk4s3", size: 300_000_000_000, typeName: "Linux Filesystem", filesystem: null, volumeName: null, mountPoint: null, apfsContainer: null },
+        { id: "disk4s1", size: 209_715_200, typeName: "EFI", filesystem: "MS-DOS FAT32", volumeName: "EFI", mountPoint: null, freeSpace: null, apfsContainer: null },
+        { id: "disk4s2", size: 500_000_000_000, typeName: "Microsoft Basic Data", filesystem: "ExFAT", volumeName: "BACKUP", mountPoint: "/Volumes/BACKUP", freeSpace: 312_000_000_000, apfsContainer: null },
+        { id: "disk4s3", size: 300_000_000_000, typeName: "Linux Filesystem", filesystem: null, volumeName: null, mountPoint: null, freeSpace: null, apfsContainer: null },
       ],
     },
     {
@@ -43,8 +43,8 @@ export const demoInventory: Inventory = {
         reasons: [{ kind: "bootDisk" }, { kind: "internal" }, { kind: "systemVolumeMounted", mountPoint: "/System/Volumes/Data" }],
       },
       partitions: [
-        { id: "disk0s1", size: 524_288_000, typeName: "Apple_APFS_ISC", filesystem: "APFS", volumeName: null, mountPoint: null, apfsContainer: { id: "disk1", size: 524_288_000, physicalStores: ["disk0s1"], volumes: [{ id: "disk1s1", name: "iSCPreboot", mountPoint: "/System/Volumes/iSCPreboot", capacityInUse: 6_201_344, osInternal: true }] } },
-        { id: "disk0s2", size: 494_384_795_648, typeName: "Apple_APFS", filesystem: "APFS", volumeName: null, mountPoint: null, apfsContainer: { id: "disk3", size: 494_384_795_648, physicalStores: ["disk0s2"], volumes: [
+        { id: "disk0s1", size: 524_288_000, typeName: "Apple_APFS_ISC", filesystem: "APFS", volumeName: null, mountPoint: null, freeSpace: null, apfsContainer: { id: "disk1", size: 524_288_000, physicalStores: ["disk0s1"], volumes: [{ id: "disk1s1", name: "iSCPreboot", mountPoint: "/System/Volumes/iSCPreboot", capacityInUse: 6_201_344, osInternal: true }] } },
+        { id: "disk0s2", size: 494_384_795_648, typeName: "Apple_APFS", filesystem: "APFS", volumeName: null, mountPoint: null, freeSpace: null, apfsContainer: { id: "disk3", size: 494_384_795_648, physicalStores: ["disk0s2"], volumes: [
           { id: "disk3s1", name: "Macintosh HD", mountPoint: "/", capacityInUse: 12_000_000_000, osInternal: false },
           { id: "disk3s5", name: "Data", mountPoint: "/System/Volumes/Data", capacityInUse: 150_000_000_000, osInternal: false },
         ] } },

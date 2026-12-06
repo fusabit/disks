@@ -46,35 +46,93 @@ export function locationLabel(d: Disk): string {
   }
 }
 
-export function reasonText(r: ProtectionReason): string {
-  switch (r.kind) {
-    case "bootDisk":
-      return "Your Mac is running from this disk.";
-    case "internal":
-      return "This is an internal disk.";
-    case "locationUnknown":
-      return "macOS did not report whether this disk is internal or external.";
-    case "systemVolumeMounted":
-      return `A macOS system volume is mounted from it (${r.mountPoint}).`;
+/**
+ * Short, human reasons. All mounted system volumes collapse into one line;
+ * their mount points are returned separately for an optional detail view.
+ */
+export function protectionSummary(reasons: ProtectionReason[]): { lines: string[]; systemMounts: string[] } {
+  const lines: string[] = [];
+  const systemMounts: string[] = [];
+  for (const r of reasons) {
+    switch (r.kind) {
+      case "bootDisk":
+        lines.push("Your Mac is running from this disk.");
+        break;
+      case "internal":
+        lines.push("It is an internal disk.");
+        break;
+      case "locationUnknown":
+        lines.push("macOS did not say whether it is internal or external.");
+        break;
+      case "systemVolumeMounted":
+        systemMounts.push(r.mountPoint);
+        break;
+    }
   }
+  if (systemMounts.length > 0) {
+    lines.push(
+      systemMounts.length === 1
+        ? "A macOS system volume is mounted from it."
+        : `${systemMounts.length} macOS system volumes are mounted from it.`,
+    );
+  }
+  return { lines, systemMounts };
 }
 
-/** A short colour class for the disk map, based on file system or type. */
-export function fsClass(p: Partition): string {
+/** File-system family; drives the colour token and the advice text. */
+export type FsKind = "apfs" | "ext4" | "ntfs" | "exfat" | "fat32" | "hfs" | "efi" | "unknown";
+
+export function fsKind(p: Partition): FsKind {
   const fs = (p.filesystem ?? "").toLowerCase();
   const type = (p.typeName ?? "").toLowerCase();
-  if (p.apfsContainer || fs.includes("apfs")) return "fs-apfs";
-  if (type === "efi") return "fs-efi";
-  if (fs.includes("exfat")) return "fs-exfat";
-  if (fs.includes("fat")) return "fs-fat";
-  if (fs.includes("ntfs") || type.includes("microsoft basic data")) return "fs-ntfs";
-  if (fs.includes("hfs") || type.includes("apple_hfs")) return "fs-hfs";
-  if (fs.includes("ext") || type.includes("linux")) return "fs-linux";
-  return "fs-other";
+  if (type === "efi") return "efi";
+  if (p.apfsContainer || fs.includes("apfs") || type.startsWith("apple_apfs")) return "apfs";
+  if (fs.includes("exfat")) return "exfat";
+  if (fs.includes("fat")) return "fat32";
+  if (fs.includes("ntfs")) return "ntfs";
+  if (fs.includes("hfs") || type === "apple_hfs") return "hfs";
+  if (fs.startsWith("ext") || type.includes("linux")) return "ext4";
+  return "unknown";
 }
 
 export function fsLabel(p: Partition): string {
-  if (p.filesystem) return p.filesystem;
-  if ((p.typeName ?? "").toLowerCase().includes("linux")) return "Linux (unreadable by macOS)";
-  return "Unknown";
+  switch (fsKind(p)) {
+    case "apfs":
+      return "APFS";
+    case "exfat":
+      return "exFAT";
+    case "fat32":
+      return "FAT32";
+    case "efi":
+      return "EFI (FAT32)";
+    case "ntfs":
+      return "NTFS";
+    case "hfs":
+      return "HFS+";
+    case "ext4":
+      return p.filesystem ?? "Linux";
+    case "unknown":
+      return p.filesystem ?? "Unknown";
+  }
+}
+
+export function bestUsedFor(p: Partition): string {
+  switch (fsKind(p)) {
+    case "apfs":
+      return "Macs only: macOS, Time Machine and everyday files on a Mac.";
+    case "exfat":
+      return "Sharing between Mac, Windows and Linux, including files over 4 GB.";
+    case "fat32":
+      return "Widest compatibility (cameras, TVs, older devices); files must be under 4 GB.";
+    case "efi":
+      return "Boot loaders only. Leave it alone and don't store files here.";
+    case "ntfs":
+      return "Windows disks. macOS can read NTFS but cannot write to it.";
+    case "hfs":
+      return "Older Macs and Time Machine on macOS before Big Sur.";
+    case "ext4":
+      return "Linux systems. macOS cannot read it without extra tools.";
+    case "unknown":
+      return "Unknown format. macOS can't read it; it may be empty or used by another system.";
+  }
 }

@@ -42,6 +42,8 @@ export interface Partition {
   filesystem: string | null;
   volumeName: string | null;
   mountPoint: string | null;
+  /** Free bytes when mounted and known; null = unknown. */
+  freeSpace: number | null;
   apfsContainer: ApfsContainer | null;
 }
 

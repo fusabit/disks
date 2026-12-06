@@ -1,0 +1,85 @@
+// Fusabit mark (from assets/fusabit-mark.svg, metadata stripped) and the
+// startup animation: intro in the centre, then a glide to the bottom-right
+// corner where it keeps rotating slowly. Colours come from CSS tokens.
+
+const MARK_SVG =
+  '<svg viewBox="0 0 64 64" class="mark" aria-hidden="true">' +
+  '<g class="ring"><g transform="rotate(-90 32 32)" fill="none" stroke-width="10">' +
+  '<circle class="seg seg1" cx="32" cy="32" r="22" stroke-dasharray="62 76.23" stroke-dashoffset="0"/>' +
+  '<circle class="seg seg2" cx="32" cy="32" r="22" stroke-dasharray="40 98.23" stroke-dashoffset="-64.7"/>' +
+  '<circle class="seg seg3" cx="32" cy="32" r="22" stroke-dasharray="28 110.23" stroke-dashoffset="-107.4"/>' +
+  "</g></g>" +
+  '<g class="f-mark" transform="translate(33.4 32) scale(0.46) translate(-32 -32)">' +
+  '<rect class="f-body" x="14" y="10" width="12" height="44" rx="3"/>' +
+  '<rect class="f-body" x="14" y="10" width="36" height="12" rx="3"/>' +
+  '<rect class="f-bit" x="30" y="30" width="12" height="12" rx="3"/>' +
+  "</g></svg>";
+
+export function createMark(): SVGSVGElement {
+  const t = document.createElement("template");
+  t.innerHTML = MARK_SVG;
+  return t.content.firstElementChild as SVGSVGElement;
+}
+
+const INTRO_HOLD_MS = 2000;
+const GLIDE_MS = 600;
+
+/**
+ * Runs the intro. Never delays the app: disk discovery is started by the
+ * caller before this, and any click or key press skips straight to the end.
+ */
+export function runIntro(app: HTMLElement, corner: HTMLElement): void {
+  const cornerMark = createMark();
+  corner.append(cornerMark);
+  let overlay: HTMLDivElement | null = null;
+  let done = false;
+  let holdTimer = 0;
+
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reduce) {
+    finish();
+    return;
+  }
+
+  overlay = document.createElement("div");
+  overlay.className = "intro";
+  const big = createMark();
+  big.classList.add("intro-mark");
+  overlay.append(big);
+  document.body.append(overlay);
+  app.classList.add("app-hidden");
+  corner.classList.add("corner-hidden");
+
+  holdTimer = window.setTimeout(glide, INTRO_HOLD_MS);
+  window.addEventListener("pointerdown", skip, true);
+  window.addEventListener("keydown", skip, true);
+
+  function glide(): void {
+    if (done) return;
+    const from = big.getBoundingClientRect();
+    const to = corner.getBoundingClientRect();
+    const scale = to.width / from.width;
+    const dx = to.left + to.width / 2 - (from.left + from.width / 2);
+    const dy = to.top + to.height / 2 - (from.top + from.height / 2);
+    big.style.transition = `transform ${GLIDE_MS}ms cubic-bezier(0.22, 0.8, 0.24, 1)`;
+    big.style.transform = `translate(${dx}px, ${dy}px) scale(${scale})`;
+    overlay?.classList.add("leaving");
+    app.classList.remove("app-hidden");
+    window.setTimeout(finish, GLIDE_MS);
+  }
+
+  function skip(): void {
+    finish();
+  }
+
+  function finish(): void {
+    if (done) return;
+    done = true;
+    window.clearTimeout(holdTimer);
+    window.removeEventListener("pointerdown", skip, true);
+    window.removeEventListener("keydown", skip, true);
+    overlay?.remove();
+    app.classList.remove("app-hidden");
+    corner.classList.remove("corner-hidden");
+  }
+}
