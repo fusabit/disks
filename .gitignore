@@ -29,3 +29,6 @@ app/dist/
 
 # macOS
 .DS_Store
+
+# Disk images made by scripts/make-test-disk.sh
+scratch/
