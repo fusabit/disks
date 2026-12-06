@@ -618,6 +618,7 @@ fn resize_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(u64, u64, u64)
         FsKind::Apfs | FsKind::HfsPlus => {
             "macOS did not report how far this partition can be resized. Rescan and try again."
         }
+        FsKind::Ntfs => "The space in use on this NTFS partition could not be read, or Windows has marked it for a check (after a resize, for example). Run chkdsk /f on it in Windows, then rescan.",
         _ => "The space in use on this partition could not be read, so it can't be resized safely. Rescan and try again.",
     })?;
     let current = sim.regions[idx].size;
