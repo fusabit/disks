@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Fusabit Disks</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <picture>
+          <source srcset="/mark-dark.png" media="(prefers-color-scheme: dark)" />
+          <img src="/mark.png" alt="" width="22" height="22" />
+        </picture>
+        <span>Fusabit Disks</span>
+      </div>
+      <span class="pill" title="This version only reads disk information. It cannot change any disk.">Read-only</span>
+      <div class="spacer"></div>
+      <button id="refresh" type="button">Refresh</button>
+    </header>
+    <div class="layout">
+      <nav id="disk-list" class="sidebar" aria-label="Disks"></nav>
+      <main id="detail" class="detail"></main>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
