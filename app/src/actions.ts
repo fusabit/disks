@@ -128,7 +128,6 @@ export function newPartitionDialog(opts: {
   const minFor = (f: NewFs) => ({ apfs: 64, fat32: 40, exfat: 8, hfsPlus: 16, ext4: 16, ntfs: 16 })[f] * MIB;
   let size = maxFor(fs);
   let name = "Untitled";
-  let valid = false;
 
   const fsHelp = h("span", {});
   const nameInput = h("input", { type: "text", class: "input", value: name, maxlength: "32", spellcheck: "false", "aria-label": "Name" }) as HTMLInputElement;
@@ -139,12 +138,15 @@ export function newPartitionDialog(opts: {
   const rest = h("div", { class: "size-rest" });
   const bar = h("div", { class: "size-bar" }, fill, rest, handle);
   const summary = h("p", { class: "summary-line", "aria-live": "polite" });
+  /** The size field holds typed text that `size` may not match exactly yet. */
+  let edited = false;
 
   function showSize(): void {
     const unit = size >= 1e9 ? "GB" : "MB";
     unitSelect.value = unit;
     const v = size / (unit === "GB" ? 1e9 : 1e6);
     sizeInput.value = unit === "GB" ? String(Math.round(v * 100) / 100) : String(Math.round(v));
+    edited = false;
   }
 
   function drawBar(): void {
@@ -205,7 +207,10 @@ export function newPartitionDialog(opts: {
     const v = parseFloat(sizeInput.value.replace(",", "."));
     if (Number.isFinite(v)) setSize(v * (unitSelect.value === "GB" ? 1e9 : 1e6), true);
   };
-  sizeInput.addEventListener("input", typed);
+  sizeInput.addEventListener("input", () => {
+    edited = true;
+    typed();
+  });
   sizeInput.addEventListener("blur", showSize);
   unitSelect.addEventListener("change", typed);
   nameInput.addEventListener("input", () => {
@@ -213,30 +218,18 @@ export function newPartitionDialog(opts: {
     validate();
   });
 
-  let seq = 0;
-  let timer: number | undefined;
   function op(): Operation {
     return { kind: "createPartition", disk: d.id, offset: free.offset, size, fs, name };
   }
-  function validate(): void {
-    valid = false;
-    dialog?.setDisabled("Add to Queue", true);
-    window.clearTimeout(timer);
-    timer = window.setTimeout(async () => {
-      const mine = ++seq;
-      const p = await opts.tryOp(op());
-      if (mine !== seq) return;
-      if (p.error) {
-        summary.className = "summary-line form-error";
-        summary.textContent = p.error.message;
-      } else {
-        valid = true;
-        summary.className = "summary-line";
-        summary.textContent = p.steps[p.steps.length - 1]?.summary ?? "";
-      }
-      dialog.setDisabled("Add to Queue", !valid);
-    }, 120);
-  }
+  let dialog: Dialog | undefined;
+  const check = liveCheck(summary, "Add to Queue", () => dialog, () => opts.tryOp(op()));
+  const validate = () => check.run();
+  /** Takes the typed size as it stands (also when the field still has focus). */
+  const commit = () => {
+    const v = parseFloat(sizeInput.value.replace(",", "."));
+    if (edited && Number.isFinite(v)) setSize(v * (unitSelect.value === "GB" ? 1e9 : 1e6));
+    name = nameInput.value;
+  };
 
   const setFs = (v: NewFs) => {
     const wasMax = size >= maxFor(fs);
@@ -252,7 +245,7 @@ export function newPartitionDialog(opts: {
     setSize(wasMax ? maxFor(fs) : size);
   };
 
-  const dialog: Dialog = openDialog({
+  dialog = openDialog({
     title: "New Partition",
     wide: true,
     body: [
@@ -271,7 +264,8 @@ export function newPartitionDialog(opts: {
         kind: "primary",
         disabled: true,
         action: async () => {
-          if (!valid) return false;
+          commit();
+          if (!(await check.now())) return false;
           const err = await opts.submit(op());
           if (err) {
             summary.className = "summary-line form-error";
@@ -283,9 +277,8 @@ export function newPartitionDialog(opts: {
       },
     ],
   });
-  nameInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && valid) dialog.el.querySelector<HTMLButtonElement>('button[data-label="Add to Queue"]')?.click();
-  });
+  submitOnEnter(nameInput, () => dialog, "Add to Queue", commit, check);
+  submitOnEnter(sizeInput, () => dialog, "Add to Queue", commit, check);
   setFs(fs);
   nameInput.focus();
   nameInput.select();
@@ -293,30 +286,46 @@ export function newPartitionDialog(opts: {
 
 // ---------------------------------------------------------------- format
 
-/** Live validation through core: `tryOp` plans the queue plus a candidate. */
+/** Live validation through core: `tryOp` plans the queue plus a candidate.
+ *  A pending check leaves the button as it is: disabling it while the
+ *  pointer is on its way (a field's blur re-checks) would swallow the click.
+ *  The button's action calls `now()`, which checks the latest values. */
 function liveCheck(summary: HTMLElement, button: string, getDialog: () => Dialog | undefined, plan: () => Promise<Plan>) {
   let seq = 0;
   let timer: number | undefined;
   let valid = false;
+  async function now(): Promise<boolean> {
+    window.clearTimeout(timer);
+    const mine = ++seq;
+    const p = await plan();
+    if (mine !== seq) return false;
+    valid = !p.error;
+    summary.className = p.error ? "summary-line form-error" : "summary-line";
+    summary.textContent = p.error ? p.error.message : (p.steps[p.steps.length - 1]?.summary ?? "");
+    getDialog()?.setDisabled(button, !valid);
+    return valid;
+  }
   return {
     get valid() {
       return valid;
     },
     run(): void {
       valid = false;
-      getDialog()?.setDisabled(button, true);
       window.clearTimeout(timer);
-      timer = window.setTimeout(async () => {
-        const mine = ++seq;
-        const p = await plan();
-        if (mine !== seq) return;
-        valid = !p.error;
-        summary.className = p.error ? "summary-line form-error" : "summary-line";
-        summary.textContent = p.error ? p.error.message : (p.steps[p.steps.length - 1]?.summary ?? "");
-        getDialog()?.setDisabled(button, !valid);
-      }, 120);
+      timer = window.setTimeout(() => void now(), 120);
     },
+    now,
   };
+}
+
+/** Enter in a field: same as clicking the button, even while it waits for a check. */
+function submitOnEnter(input: HTMLElement, getDialog: () => Dialog | undefined, button: string, commit: () => void, check: { now(): Promise<boolean> }): void {
+  input.addEventListener("keydown", async (e) => {
+    if (e.key !== "Enter" || e.isComposing) return;
+    e.preventDefault();
+    commit();
+    if (await check.now()) getDialog()?.el.querySelector<HTMLButtonElement>(`button[data-label="${button}"]`)?.click();
+  });
 }
 
 export function formatDialog(opts: {
@@ -368,7 +377,8 @@ export function formatDialog(opts: {
         kind: "danger",
         disabled: true,
         action: async () => {
-          if (!check.valid) return false;
+          name = nameInput.value;
+          if (!(await check.now())) return false;
           const err = await opts.submit(op());
           if (err) {
             summary.className = "summary-line form-error";
@@ -380,9 +390,7 @@ export function formatDialog(opts: {
       },
     ],
   });
-  nameInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && check.valid) dialog?.el.querySelector<HTMLButtonElement>('button[data-label="Add to Queue"]')?.click();
-  });
+  submitOnEnter(nameInput, () => dialog, "Add to Queue", () => (name = nameInput.value), check);
   setFs(fs);
   nameInput.focus();
   nameInput.select();
@@ -412,12 +420,15 @@ export function resizeDialog(opts: {
   const summary = h("p", { class: "summary-line", "aria-live": "polite" });
   let dialog: Dialog | undefined;
   const check = liveCheck(summary, "Add to Queue", () => dialog, () => opts.tryResize(size));
+  /** The size field holds typed text that `size` may not match exactly yet. */
+  let edited = false;
 
   function showSize(): void {
     const unit = size >= 1e9 ? "GB" : "MB";
     unitSelect.value = unit;
     const v = size / (unit === "GB" ? 1e9 : 1e6);
     sizeInput.value = unit === "GB" ? String(Math.round(v * 100) / 100) : String(Math.round(v));
+    edited = false;
   }
   function drawBar(): void {
     const pct = Math.min(100, (size / max) * 100);
@@ -468,8 +479,18 @@ export function resizeDialog(opts: {
     drawBar();
     check.run();
   };
-  sizeInput.addEventListener("input", typed);
-  sizeInput.addEventListener("blur", () => setSize(size));
+  /** Takes the typed size as it stands. A size out of range is kept as
+   *  typed, so the check says why instead of the size changing silently. */
+  const commit = () => {
+    if (!edited) return;
+    typed();
+    if (size >= min && size <= max) setSize(size);
+  };
+  sizeInput.addEventListener("input", () => {
+    edited = true;
+    typed();
+  });
+  sizeInput.addEventListener("blur", commit);
   unitSelect.addEventListener("change", typed);
 
   dialog = openDialog({
@@ -490,7 +511,8 @@ export function resizeDialog(opts: {
         kind: "primary",
         disabled: true,
         action: async () => {
-          if (!check.valid) return false;
+          commit();
+          if (!(await check.now())) return false;
           const err = await opts.submit(size);
           if (err) {
             summary.className = "summary-line form-error";
@@ -502,6 +524,7 @@ export function resizeDialog(opts: {
       },
     ],
   });
+  submitOnEnter(sizeInput, () => dialog, "Add to Queue", commit, check);
   showSize();
   drawBar();
   summary.textContent = "Drag the edge or type the new size.";
