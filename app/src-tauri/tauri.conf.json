@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "com.fusabit.disks",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "../scripts/build-fs-tools.sh && npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "../scripts/build-fs-tools.sh && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -56,6 +56,23 @@
           "x": 480,
           "y": 190
         }
+      },
+      "files": {
+        "Helpers/fs-tools/mke2fs": "../../target/fs-tools/bin/mke2fs",
+        "Helpers/fs-tools/e2fsck": "../../target/fs-tools/bin/e2fsck",
+        "Helpers/fs-tools/resize2fs": "../../target/fs-tools/bin/resize2fs",
+        "Helpers/fs-tools/tune2fs": "../../target/fs-tools/bin/tune2fs",
+        "Helpers/fs-tools/mkntfs": "../../target/fs-tools/bin/mkntfs",
+        "Helpers/fs-tools/ntfsresize": "../../target/fs-tools/bin/ntfsresize",
+        "Helpers/fs-tools/ntfsfix": "../../target/fs-tools/bin/ntfsfix",
+        "Helpers/fs-tools/ntfslabel": "../../target/fs-tools/bin/ntfslabel",
+        "Resources/third-party/NOTICES.md": "../../third-party/NOTICES.md",
+        "Resources/third-party/licenses/e2fsprogs-NOTICE.txt": "../../third-party/licenses/e2fsprogs-NOTICE.txt",
+        "Resources/third-party/licenses/e2fsprogs-libet-MIT.txt": "../../third-party/licenses/e2fsprogs-libet-MIT.txt",
+        "Resources/third-party/licenses/e2fsprogs-libuuid-COPYING.txt": "../../third-party/licenses/e2fsprogs-libuuid-COPYING.txt",
+        "Resources/third-party/licenses/ntfs-3g-AUTHORS.txt": "../../third-party/licenses/ntfs-3g-AUTHORS.txt",
+        "Resources/third-party/licenses/ntfs-3g-COPYING.LIB.txt": "../../third-party/licenses/ntfs-3g-COPYING.LIB.txt",
+        "Resources/third-party/licenses/ntfs-3g-COPYING.txt": "../../third-party/licenses/ntfs-3g-COPYING.txt"
       }
     }
   }
