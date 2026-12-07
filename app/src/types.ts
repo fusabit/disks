@@ -256,3 +256,11 @@ export interface AppInfo {
   build: string;
   dryRun: boolean;
 }
+
+/** The queue after a change (core::queue). */
+export interface Simplified {
+  ops: Operation[];
+  /** Earlier changes removed because they no longer have any effect. */
+  removed: number;
+  note: string | null;
+}

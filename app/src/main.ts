@@ -5,7 +5,7 @@ import "@fontsource/space-grotesk/500.css";
 import "@fontsource/space-grotesk/700.css";
 import "./styles.css";
 
-import { api, inApp, onMenu } from "./api";
+import { api, inApp, onDisksChanged, onMenu } from "./api";
 import { demoInventory } from "./demo";
 import { h } from "./dom";
 import { bestUsedFor, diskTitle, formatBytes, locationLabel, protectionSummary, schemeLabel, UNALLOCATED } from "./format";
@@ -41,6 +41,12 @@ let reading = false;
 let scannedAt: Date | null = null;
 /** Pending changes, in order. Nothing is written until Apply. */
 let queue: Operation[] = [];
+/** The queue before each change, so Undo also brings back changes a
+ *  later one made pointless (core::queue removed them). */
+let history: Operation[][] = [];
+/** "2 earlier changes removed because …", shown in the queue panel until
+ *  the queue changes again. */
+let queueNote: string | null = null;
 /** Moves a disconnection interrupted, by the disk's identifier now. */
 let interrupted = new Map<string, PendingMove>();
 /** The queue as planned by core against the last full scan. */
@@ -51,6 +57,10 @@ let selectedDiskId: string | null = null;
 let userPicked = false;
 /** Selected row per disk: a partition id, "new:<step>" or "free:<offset>". */
 const selectedRow = new Map<string, string>();
+/** Fits the map's labels again when its width changes. */
+const mapObserver = new ResizeObserver((entries) => {
+  for (const e of entries) fitLabels(e.target as HTMLElement);
+});
 const demo = !inApp;
 const view = loadViewPrefs();
 
@@ -69,6 +79,7 @@ document.addEventListener("contextmenu", (e) => {
   if (!t.closest("input, textarea")) e.preventDefault();
 });
 onMenu(onMenuItem);
+onDisksChanged(scheduleRescan);
 void start();
 runIntro(appEl, document.getElementById("corner-logo")!);
 
@@ -98,8 +109,25 @@ async function start(): Promise<void> {
   await load();
 }
 
+/** macOS reported a disk change: scan again once things settle (one
+ *  plug-in gives several events). While Apply, a read or a dialog runs,
+ *  the scan waits; Apply scans when it ends anyway. */
+let rescanTimer: number | undefined;
+let loading = false;
+function scheduleRescan(): void {
+  window.clearTimeout(rescanTimer);
+  rescanTimer = window.setTimeout(() => {
+    if (applying || reading || loading || dialogOpen() || detailEl.querySelector(".map-divider.dragging")) {
+      scheduleRescan();
+      return;
+    }
+    void load();
+  }, 800);
+}
+
 async function load(): Promise<void> {
   if (applying) return;
+  loading = true;
   refreshBtn.disabled = true;
   if (!inventory) {
     detailEl.replaceChildren(h("p", { class: "muted center" }, "Reading disks…"));
@@ -123,6 +151,7 @@ async function load(): Promise<void> {
     statusEl.textContent = "Disk scan failed";
     syncControls();
   } finally {
+    loading = false;
     refreshBtn.disabled = applying;
   }
 }
@@ -150,13 +179,27 @@ async function replan(): Promise<void> {
 export async function enqueue(op: Operation, select?: (p: Plan) => string | null): Promise<string | null> {
   const next = await api.plan([...queue, op]);
   if (next.error) return next.error.message;
-  queue = [...queue, op];
-  plan = next;
-  const key = select?.(next);
+  const planned = await addToQueue(op, next);
+  const key = select?.(planned);
   if (key) selectedRow.set(op.disk, key);
   selectedDiskId = op.disk;
   render();
   return null;
+}
+
+/** Queue `op` (already planned as `next` after the queue): core drops
+ *  earlier changes it makes pointless. Returns the plan of the new queue. */
+async function addToQueue(op: Operation, next: Plan): Promise<Plan> {
+  const s = demo ? { ops: [...queue, op], removed: 0, note: null } : await api.queueAdd(queue, op);
+  setQueue(s.ops, s.note);
+  plan = s.ops.length === queue.length && s.removed === 0 ? next : await api.plan(s.ops);
+  return plan;
+}
+
+function setQueue(next: Operation[], note: string | null = null): void {
+  history.push(queue);
+  queue = next;
+  queueNote = note;
 }
 
 /** Plan a candidate without queueing it (for live validation in dialogs). */
@@ -166,7 +209,8 @@ export function tryOperation(op: Operation): Promise<Plan> {
 
 function undo(): void {
   if (queue.length === 0 || applying) return;
-  queue = queue.slice(0, -1);
+  queue = history.pop() ?? queue.slice(0, -1);
+  queueNote = null;
   void replan().then(render);
 }
 
@@ -174,6 +218,8 @@ function discard(): void {
   if (queue.length === 0 || applying) return;
   confirmDiscard(queue.length, () => {
     queue = [];
+    history = [];
+    queueNote = null;
     void replan().then(render);
   });
 }
@@ -197,6 +243,8 @@ async function apply(): Promise<void> {
     },
     finished(next) {
       queue = next;
+      history = [];
+      queueNote = null;
       void load();
     },
   });
@@ -208,12 +256,15 @@ async function apply(): Promise<void> {
  *  this step"). */
 function rebindQueue(): void {
   if (!inventory) return;
-  queue = queue.map((op) => {
-    if (!("partition" in op) || op.partition == null || !("offset" in op) || op.offset == null) return op;
-    const d = inventory!.disks.find((x) => x.id === op.disk);
-    const p = d?.partitions.find((x) => x.offset === op.offset);
-    return p && p.id !== op.partition ? { ...op, partition: p.id } : op;
-  });
+  const rebind = (ops: Operation[]) =>
+    ops.map((op) => {
+      if (!("partition" in op) || op.partition == null || !("offset" in op) || op.offset == null) return op;
+      const d = inventory!.disks.find((x) => x.id === op.disk);
+      const p = d?.partitions.find((x) => x.offset === op.offset);
+      return p && p.id !== op.partition ? { ...op, partition: p.id } : op;
+    });
+  queue = rebind(queue);
+  history = history.map(rebind);
 }
 
 function resumeMove(d: Disk): void {
@@ -410,6 +461,7 @@ function render(): void {
   renderList(inventory);
   renderQueue();
   appEl.classList.toggle("show-ids", view.showIdentifiers);
+  mapObserver.disconnect();
   const disk = selectedDisk();
   detailEl.replaceChildren(
     ...(demo
@@ -610,6 +662,7 @@ function rowMenu(d: Disk, row: Row): MenuEntry[] {
       entries.push(
         { header: `${row.name} (new)` },
         { note: "Created when you press Apply." },
+        { label: "Delete Partition", danger: true, disabled: applying || row.step == null, onSelect: () => deleteNew(d, row) },
         { label: "Undo Last Change", disabled: !last || applying, onSelect: undo },
       );
       break;
@@ -668,36 +721,20 @@ function formatPartition(d: Disk, row: Row): void {
   });
 }
 
-/** Queue a resize. A resize of the same partition that was the last queued
- *  change is replaced, so dragging back and forth leaves one item. */
-function resizeOp(d: Disk, part: Partition, size: number, start?: number): { base: Operation[]; op: Operation; replace: boolean } {
-  const last = queue[queue.length - 1];
-  const replace = last?.kind === "resizePartition" && last.disk === d.id && last.partition === part.id;
-  const base = replace ? queue.slice(0, -1) : queue;
-  // A queued move that is replaced keeps its new start unless a new one
-  // is given.
-  const kept = replace && last.kind === "resizePartition" ? last.newStart : undefined;
-  const newStart = start ?? kept ?? null;
+/** A resize (and move, with `start`) of a partition from where the queue
+ *  leaves it. Core merges successive resizes of one partition into one
+ *  from its place now to the final one (none if it ends where it was). */
+function resizeOp(d: Disk, part: Partition, size: number, start?: number): Operation {
   const op: Operation = { kind: "resizePartition", disk: d.id, partition: part.id, offset: part.offset, size };
-  if (newStart != null && newStart !== part.offset) op.newStart = newStart;
-  return { base, op, replace };
+  if (start != null && start !== resizeInfoOf(d, part.id)?.start) op.newStart = start;
+  return op;
 }
 
 async function queueResize(d: Disk, part: Partition, size: number, start?: number): Promise<string | null> {
-  const { base, op, replace } = resizeOp(d, part, size, start);
-  const next = await api.plan([...base, op]);
-  if (next.error) {
-    // Dragged back to where it was before the queued resize: drop that item.
-    if (replace && next.error.message === "The partition already has this size and place.") {
-      queue = base;
-      await replan();
-      render();
-      return null;
-    }
-    return next.error.message;
-  }
-  queue = [...base, op];
-  plan = next;
+  const op = resizeOp(d, part, size, start);
+  const next = await api.plan([...queue, op]);
+  if (next.error) return next.error.message;
+  await addToQueue(op, next);
   selectedRow.set(d.id, part.id);
   selectedDiskId = d.id;
   render();
@@ -717,10 +754,7 @@ function resizePartition(d: Disk, row: Row): void {
     disk: d,
     part,
     info,
-    tryResize: (start, size) => {
-      const { base, op } = resizeOp(d, part, size, start);
-      return api.plan([...base, op]);
-    },
+    tryResize: (start, size) => api.plan([...queue, resizeOp(d, part, size, start)]),
     submit: ({ start, size }) => queueResize(d, part, size, start),
     recreate: recreateOf(d, part, info),
   });
@@ -747,7 +781,7 @@ function recreateOf(d: Disk, part: Partition, info: ResizeInfo) {
     submit: async ({ start, size }: { start: number; size: number }) => {
       const next = await api.plan([...queue, ...ops(start, size)]);
       if (next.error) return next.error.message;
-      queue = [...queue, ...ops(start, size)];
+      setQueue([...queue, ...ops(start, size)]);
       plan = next;
       selectedRow.set(d.id, `new:${queue.length - 1}`);
       selectedDiskId = d.id;
@@ -760,27 +794,7 @@ function recreateOf(d: Disk, part: Partition, info: ResizeInfo) {
 /** A physical disk only root can read: read its partitions through the
  *  helper (one administrator prompt, read-only), then open Resize. */
 async function readThenResize(d: Disk, part: Partition): Promise<void> {
-  if (applying || reading) return;
-  reading = true;
-  const before = statusEl.textContent;
-  statusEl.textContent = `Reading the partitions of ${d.id}…`;
-  syncControls();
-  let error: string | null = null;
-  try {
-    inventory = await api.inspect(d.id);
-    await replan();
-  } catch (err) {
-    error = String(err);
-  } finally {
-    reading = false;
-    statusEl.textContent = before;
-    render();
-  }
-  if (error) {
-    if (!error.startsWith("Cancelled")) alertDialog("Can't read this partition", error);
-    return;
-  }
-  const fresh = inventory?.disks.find((x) => x.id === d.id);
+  const fresh = await readDisk(d);
   const p = fresh?.partitions.find((x) => x.offset === part.offset && x.size === part.size);
   const row = fresh && p ? rowsOf(fresh).find((r) => r.kind === "existing" && r.key === p.id) : null;
   const info = fresh && p ? resizeInfoOf(fresh, p.id) : null;
@@ -803,6 +817,26 @@ function deletePartition(d: Disk, id: string): void {
   }).then((err) => {
     if (err) alertDialog("Can't delete this partition", err);
   });
+}
+
+/** Deleting a partition the queue would create takes it out of the queue. */
+function deleteNew(d: Disk, row: Row): void {
+  if (row.step == null || applying) return;
+  const step = row.step;
+  void (async () => {
+    let s;
+    try {
+      s = await api.queueRemoveCreated(queue, step);
+    } catch (err) {
+      alertDialog("Can't delete this new partition", String(err));
+      return;
+    }
+    setQueue(s.ops, s.note);
+    await replan();
+    const free = previewOf(d).regions.find((r) => r.content.kind === "free" && r.offset <= row.offset && row.offset < r.offset + r.size);
+    if (free) selectedRow.set(d.id, `free:${free.offset}`);
+    render();
+  })();
 }
 
 function firstFree(diskId: string): (p: Plan) => string | null {
@@ -885,6 +919,7 @@ function renderQueue(): void {
   if (queue.length === 0) {
     queueEl.replaceChildren(
       head,
+      ...(queueNote ? [h("p", { class: "queue-note", role: "status" }, queueNote)] : []),
       h("p", { class: "queue-empty" }, "No pending changes. Right-click a disk, a partition or free space to queue one."),
     );
     queueEl.classList.add("empty");
@@ -905,7 +940,11 @@ function renderQueue(): void {
       ),
     );
   });
-  queueEl.replaceChildren(head, h("ol", { class: "queue-list" }, ...items));
+  queueEl.replaceChildren(
+    head,
+    ...(queueNote ? [h("p", { class: "queue-note", role: "status" }, queueNote)] : []),
+    h("ol", { class: "queue-list" }, ...items),
+  );
 }
 
 // ---------------------------------------------------------------- disk view
@@ -1042,43 +1081,141 @@ function renderMap(d: Disk, key: string | null): HTMLElement {
       if (next >= 0 && next < keys.length) select(d, keys[next], true);
     },
   });
-  const segs = rows.map((r) => segment(d, r, key));
-  map.append(...segs);
+  // Each segment sits in a wrapper that takes its share of the width; the
+  // handles are positioned on the wrapper's own edges, so they sit
+  // exactly on the partition's edges at any width.
+  const wraps = rows.map((r) => h("div", { class: "seg-wrap", style: `flex-grow:${r.size}` }, segment(d, r, key)));
+  map.append(...wraps);
   // Both edges of every partition that can be resized or moved, with the
   // same limits as the Move/Resize dialog: the right edge resizes (end
   // moves), the left edge moves the start (end kept). Free space next to
   // an edge is shown changing; where there is none, it appears while
-  // dragging.
+  // dragging. Limits only root can read (a physical disk) are read when a
+  // drag starts.
   if (!lockReason(d)) {
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       if (row.kind !== "existing" || !row.part) continue;
       const info = resizeInfoOf(d, row.key);
-      if (!info || info.reason) continue;
-      const prev = rows[i - 1]?.kind === "free" ? { row: rows[i - 1], el: segs[i - 1] } : null;
-      const next = rows[i + 1]?.kind === "free" ? { row: rows[i + 1], el: segs[i + 1] } : null;
+      if (!info || (info.reason && !info.needsAdmin)) continue;
+      const prev = rows[i - 1]?.kind === "free" ? { row: rows[i - 1], el: wraps[i - 1] } : null;
+      const next = rows[i + 1]?.kind === "free" ? { row: rows[i + 1], el: wraps[i + 1] } : null;
       const end = info.start + info.current;
       // A fixed size (exFAT) has no edges: the dialog moves it.
-      const fixed = info.min === info.max && info.max === info.current;
-      if (!info.moveReason && !fixed && (info.minStart < info.start || info.start < end - info.min)) {
-        const edge = startDivider(d, map, row, info, segs[i], prev);
-        if (!prev) edge.classList.add(i > 0 ? "pair-start" : "edge-first");
-        segs[i].before(edge);
+      const fixed = !info.needsAdmin && info.min === info.max && info.max === info.current;
+      const canStart = info.needsAdmin || info.minStart < info.start || info.start < end - info.min;
+      if (!info.moveReason && !fixed && canStart) {
+        const edge = startDivider(d, map, row, info, wraps[i], prev);
+        edge.classList.add("at-start");
+        if (i > 0 && !prev) edge.classList.add("pair");
+        wraps[i].append(edge);
       }
-      if (info.min < info.max) {
-        const edge = divider(d, map, row, info, segs[i], next);
-        if (!next) edge.classList.add(i < rows.length - 1 ? "pair-end" : "edge-last");
-        segs[i].after(edge);
+      if (info.needsAdmin || info.min < info.max) {
+        const edge = divider(d, map, row, info, wraps[i], next);
+        edge.classList.add("at-end");
+        if (i < rows.length - 1 && !next) edge.classList.add("pair");
+        wraps[i].append(edge);
       }
     }
   }
+  requestAnimationFrame(() => fitLabels(map));
+  mapObserver.observe(map);
   return map;
+}
+
+/** Keeps every segment's text whole: what does not fit is left out step by
+ *  step (badges, the name after the size, the size, the file system), never
+ *  cut with "…". The full text stays in the tooltip. */
+function fitSegment(seg: HTMLElement): void {
+  const levels = ["fit-1", "fit-2", "fit-3", "fit-4"];
+  seg.classList.remove(...levels);
+  const overflows = () =>
+    [...seg.querySelectorAll<HTMLElement>(".seg-fs, .seg-size")].some((x) => x.offsetParent !== null && x.scrollWidth > x.clientWidth + 0.5);
+  for (const level of levels) {
+    if (!overflows()) return;
+    seg.classList.remove(...levels);
+    seg.classList.add(level);
+  }
+}
+
+function fitLabels(root: ParentNode): void {
+  root.querySelectorAll<HTMLElement>(".seg").forEach(fitSegment);
+}
+
+/** The size line of a segment: "300 MB · Data", or just the size where the
+ *  name does not fit (`.fit-2`). */
+function sizeLine(size: number, name: string): (string | HTMLElement)[] {
+  return [formatBytes(size), ...(name ? [h("span", { class: "seg-name" }, ` · ${name}`)] : [])];
+}
+
+function setSizeLine(wrap: HTMLElement, size: number, name: string): void {
+  const seg = wrap.querySelector<HTMLElement>(".seg");
+  const el = seg?.querySelector(".seg-size");
+  if (!seg || !el) return;
+  el.replaceChildren(...sizeLine(size, name));
+  fitSegment(seg);
 }
 
 /** Free space that appears next to a partition while one of its edges is
  *  dragged away from a neighbour (not part of the layout until queued). */
 function ghostFree(): HTMLElement {
-  return h("div", { class: "seg fs-free pending ghost", "aria-hidden": "true" }, h("span", { class: "seg-size" }));
+  return h(
+    "div",
+    { class: "seg-wrap ghost", "aria-hidden": "true" },
+    h("div", { class: "seg fs-free pending ghost" }, h("span", { class: "seg-size" })),
+  );
+}
+
+/** A partition whose limits only root can read: read the disk once (one
+ *  administrator prompt, read-only), then show its handles with the real
+ *  limits. Returns the scanned disk, or null if it was not read. */
+async function readDisk(d: Disk): Promise<Disk | null> {
+  if (applying || reading) return null;
+  reading = true;
+  const before = statusEl.textContent;
+  statusEl.textContent = `Reading the partitions of ${d.id}…`;
+  syncControls();
+  let error: string | null = null;
+  try {
+    inventory = await api.inspect(d.id);
+    await replan();
+  } catch (err) {
+    error = String(err);
+  } finally {
+    reading = false;
+    statusEl.textContent = before;
+    render();
+  }
+  if (error) {
+    if (!error.startsWith("Cancelled")) alertDialog("Can't read this partition", error);
+    return null;
+  }
+  return inventory?.disks.find((x) => x.id === d.id) ?? null;
+}
+
+/** A handle whose limits were unknown was grabbed: read them, then put the
+ *  focus on the same handle with the real limits (or say why it can't). */
+async function readThenDrag(d: Disk, part: Partition, which: "start" | "end"): Promise<void> {
+  const fresh = await readDisk(d);
+  const p = fresh?.partitions.find((x) => x.offset === part.offset && x.size === part.size);
+  if (!fresh || !p) return;
+  const info = resizeInfoOf(fresh, p.id);
+  if (!info || info.needsAdmin) return;
+  const attr = which === "start" ? "data-start-for" : "data-for";
+  const handle = detailEl.querySelector<HTMLElement>(`.map-divider[${attr}="${CSS.escape(p.id)}"]`);
+  if (!handle) {
+    alertDialog("Can't resize this partition", info.reason ?? info.moveReason ?? "There is no room to grow and nothing to shrink.");
+    return;
+  }
+  handle.focus();
+  const r = handle.getBoundingClientRect();
+  const tip = document.body.appendChild(h("div", { class: "map-tip", role: "status" }, `Ready: drag to resize (${formatBytes(info.min)} to ${formatBytes(info.max)})`));
+  tip.style.left = `${r.left + r.width / 2}px`;
+  tip.style.top = `${r.top}px`;
+  const remove = () => tip.remove();
+  window.setTimeout(remove, 4000);
+  handle.addEventListener("pointerdown", remove, { once: true });
+  handle.addEventListener("blur", remove, { once: true });
 }
 
 /** The left edge of a partition with free space before it: drag (or arrow
@@ -1116,7 +1253,9 @@ function startDivider(
     "aria-valuenow": String(info.start),
     "aria-valuetext": `${formatBytes(info.current)}`,
     "data-start-for": right.key,
-    title: `Drag to move the start of ${right.name} (its end stays; its data is copied)`,
+    title: info.needsAdmin
+      ? `Drag to move the start of ${right.name} (reads the partition first: asks for administrator rights)`
+      : `Drag to move the start of ${right.name} (its end stays; its data is copied)`,
   });
   let start = info.start;
   let tip: HTMLElement | null = null;
@@ -1127,14 +1266,12 @@ function startDivider(
     rightEl.style.flexGrow = String(size);
     if (!freeEl) {
       freeEl = ghostFree();
-      el.before(freeEl);
+      rightEl.before(freeEl);
     }
     freeEl.style.flexGrow = String(gap);
     freeEl.hidden = gap <= 0;
-    const sz = rightEl.querySelector(".seg-size");
-    if (sz) sz.textContent = `${formatBytes(size)} · ${right.name}`;
-    const fz = freeEl.querySelector(".seg-size");
-    if (fz) fz.textContent = formatBytes(gap);
+    setSizeLine(rightEl, size, right.name);
+    setSizeLine(freeEl, gap, "");
     el.setAttribute("aria-valuenow", String(s));
     el.setAttribute("aria-valuetext", formatBytes(size));
     tip ??= document.body.appendChild(h("div", { class: "map-tip", role: "status" }));
@@ -1164,6 +1301,10 @@ function startDivider(
   el.addEventListener("pointerdown", (e) => {
     e.preventDefault();
     e.stopPropagation();
+    if (info.needsAdmin) {
+      void readThenDrag(d, part, "start");
+      return;
+    }
     el.setPointerCapture(e.pointerId);
     el.classList.add("dragging");
     el.focus();
@@ -1189,6 +1330,10 @@ function startDivider(
     if (s == null) return;
     e.preventDefault();
     e.stopPropagation();
+    if (info.needsAdmin) {
+      void readThenDrag(d, part, "start");
+      return;
+    }
     const r = el.getBoundingClientRect();
     show(s, r.left + r.width / 2, r.top);
   });
@@ -1233,7 +1378,9 @@ function divider(
     "aria-valuenow": String(left.size),
     "aria-valuetext": formatBytes(left.size),
     "data-for": left.key,
-    title: `Drag to resize ${left.name} (${formatBytes(info.min)} to ${formatBytes(info.max)})`,
+    title: info.needsAdmin
+      ? `Drag to resize ${left.name} (reads the partition first: asks for administrator rights)`
+      : `Drag to resize ${left.name} (${formatBytes(info.min)} to ${formatBytes(info.max)})`,
   });
   let size = left.size;
   let tip: HTMLElement | null = null;
@@ -1242,14 +1389,12 @@ function divider(
     leftEl.style.flexGrow = String(n);
     if (!rightEl) {
       rightEl = ghostFree();
-      el.after(rightEl);
+      leftEl.after(rightEl);
     }
     rightEl.style.flexGrow = String(Math.max(0, total - n));
     rightEl.hidden = total - n <= 0;
-    const sz = leftEl.querySelector(".seg-size");
-    if (sz) sz.textContent = `${formatBytes(n)} · ${left.name}`;
-    const fz = rightEl.querySelector(".seg-size");
-    if (fz) fz.textContent = formatBytes(Math.max(0, total - n));
+    setSizeLine(leftEl, n, left.name);
+    setSizeLine(rightEl, Math.max(0, total - n), "");
     el.setAttribute("aria-valuenow", String(n));
     el.setAttribute("aria-valuetext", formatBytes(n));
     tip ??= document.body.appendChild(h("div", { class: "map-tip", role: "status" }));
@@ -1279,6 +1424,10 @@ function divider(
   el.addEventListener("pointerdown", (e) => {
     e.preventDefault();
     e.stopPropagation();
+    if (info.needsAdmin) {
+      void readThenDrag(d, part, "end");
+      return;
+    }
     el.setPointerCapture(e.pointerId);
     el.classList.add("dragging");
     el.focus();
@@ -1305,6 +1454,10 @@ function divider(
     if (n == null) return;
     e.preventDefault();
     e.stopPropagation();
+    if (info.needsAdmin) {
+      void readThenDrag(d, part, "end");
+      return;
+    }
     const r = el.getBoundingClientRect();
     show(n, r.left + r.width / 2, r.top);
   });
@@ -1319,12 +1472,10 @@ function divider(
 }
 
 function segment(d: Disk, row: Row, key: string | null): HTMLElement {
-  const share = row.size / Math.max(d.size, 1);
   const selected = row.key === key;
   const status = row.kind === "new" ? "new, pending" : row.pending ? "freed by a pending change" : "";
   const label = [row.fs.label, row.kind === "free" ? "" : row.name, formatBytes(row.size), status].filter(Boolean).join(", ");
   const classes = ["seg", `fs-${row.fs.key}`];
-  if (share < 0.06) classes.push("narrow");
   if (selected) classes.push("selected");
   if (row.kind === "new") classes.push("new");
   if (row.pending) classes.push("pending");
@@ -1334,7 +1485,6 @@ function segment(d: Disk, row: Row, key: string | null): HTMLElement {
     "div",
     {
       class: classes.join(" "),
-      style: `flex-grow:${row.size}`,
       role: "option",
       "aria-selected": String(selected),
       "aria-label": label,
@@ -1354,7 +1504,7 @@ function segment(d: Disk, row: Row, key: string | null): HTMLElement {
       row.resized ? h("span", { class: "badge" }, "Resize") : null,
       mountedBadge(row, "badge mounted"),
     ),
-    h("span", { class: "seg-size" }, [formatBytes(row.size), row.kind === "free" ? "" : row.name].filter(Boolean).join(" · ")),
+    h("span", { class: "seg-size" }, ...sizeLine(row.size, row.kind === "free" ? "" : row.name)),
   );
 }
 
@@ -1422,7 +1572,7 @@ function renderDetails(d: Disk, key: string | null): HTMLElement {
     ...(info && !info.reason && !lockReason(d)
       ? [["Resize range", `${formatBytes(info.min)} to ${formatBytes(info.max)}`] as [string, string]]
       : info?.needsAdmin && !lockReason(d)
-        ? [["Resize range", "Read when you choose Resize (needs administrator rights)"] as [string, string]]
+        ? [["Resize range", "Read when you drag an edge or choose Resize (needs administrator rights)"] as [string, string]]
         : []),
     ["Used / free", used != null ? usageBar(used, p.size, usageNote) : p.mountPoint ? "Unknown" : "Unknown (not mounted)"],
     ["Mount point", p.mountPoint ?? (c ? mountSummary(c) : "Not mounted")],

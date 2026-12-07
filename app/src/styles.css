@@ -325,12 +325,20 @@ h3 { font-size: 16px; font-weight: 700; margin: 0; }
 
 .map {
   display: flex;
-  gap: 4px;
+  gap: 6px;
   height: 64px;
 }
-.seg {
+/* Takes the segment's share of the width; the handles sit on its edges. */
+.seg-wrap {
+  position: relative;
+  display: flex;
   flex-basis: 0;
   min-width: 12px;
+}
+.seg-wrap[hidden] { display: none; }
+.seg {
+  flex: 1 1 0;
+  min-width: 0;
   border-radius: var(--radius);
   padding: 8px 10px;
   display: flex;
@@ -349,10 +357,16 @@ h3 { font-size: 16px; font-weight: 700; margin: 0; }
 .seg:focus-visible {
   box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent);
 }
-.seg-fs { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
-.seg-size { font-size: 11.5px; opacity: 0.9; overflow: hidden; text-overflow: ellipsis; }
-.seg.narrow { padding: 0; }
-.seg.narrow > * { display: none; }
+.seg-fs { font-weight: 600; overflow: hidden; }
+.seg-size { font-size: 11.5px; opacity: 0.9; overflow: hidden; }
+/* Text that does not fit is left out step by step, never cut with "…"
+   (fitSegment): badges, then the name after the size, then the size,
+   then everything (the tooltip keeps it all). */
+.seg.fit-1 .badge, .seg.fit-2 .badge, .seg.fit-3 .badge { display: none; }
+.seg.fit-2 .seg-name, .seg.fit-3 .seg-name { display: none; }
+.seg.fit-3 .seg-size { display: none; }
+.seg.fit-3, .seg.fit-4 { padding-left: 6px; padding-right: 6px; }
+.seg.fit-4 > * { display: none; }
 .seg.fs-free:hover { filter: none; border-color: var(--muted); }
 .seg.empty { cursor: default; flex-grow: 1; }
 
@@ -734,6 +748,7 @@ code.raw { font-size: 11.5px; }
 }
 .queue-panel:not(.empty) .queue-count { color: var(--accent-text); border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
 .queue-empty { margin: 6px 0 0; color: var(--muted); font-size: 12.5px; }
+.queue-note { margin: 6px 0 0; color: var(--muted); font-size: 12.5px; }
 .queue-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .queue-item { display: flex; gap: 10px; align-items: baseline; -webkit-user-select: text; user-select: text; }
 .queue-num {
@@ -1078,39 +1093,48 @@ select.input { padding-right: 6px; }
   opacity: 0.55;
   pointer-events: none;
 }
-/* Divider between a resizable partition and the free space after it. */
+/* Resize handles, on the exact edges of their own partition (inside its
+   .seg-wrap). The bar is centred on the edge; the grab area is 14 px, or,
+   where another partition is right next to it, stops halfway across the
+   6 px gap so neighbouring handles never overlap. */
 .map-divider {
-  flex: 0 0 10px;
-  margin: 0 -7px;
+  --edge: 7px;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 14px;
   z-index: 1;
-  align-self: stretch;
-  display: flex;
-  justify-content: center;
   cursor: ew-resize;
   touch-action: none;
   outline: none;
 }
+.map-divider.at-start { left: -7px; }
+.map-divider.at-end { right: -7px; }
+.map-divider.at-start.pair { left: -3px; width: 11px; --edge: 3px; }
+.map-divider.at-end.pair { right: -3px; width: 11px; --edge: 8px; }
 .map-divider::before {
   content: "";
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: calc(var(--edge) - 2px);
   width: 4px;
-  margin: 10px 0;
   border-radius: 2px;
   background: var(--text);
-  box-shadow: 0 0 0 2px var(--bg);
+  box-shadow: 0 0 0 1.5px var(--bg);
   opacity: 0.7;
   transition: opacity 120ms ease;
 }
 .map-divider:hover::before, .map-divider.dragging::before { opacity: 1; }
-/* Two partitions side by side: the end of the left one and the start of
-   the right one, each on its own partition's edge. */
-.map-divider.pair-end { margin: 0 -5px 0 -9px; }
-.map-divider.pair-start { margin: 0 -9px 0 -5px; }
-/* At the start or end of the disk: inside the map, on the partition. */
-.map-divider.edge-first { margin: 0 -14px 0 0; }
-.map-divider.edge-last { margin: 0 0 0 -14px; }
-.map-divider.pair-end::before, .map-divider.pair-start::before { width: 3px; }
+/* Hovering or dragging a handle highlights the partition it belongs to. */
+.seg-wrap:has(> .map-divider:hover) > .seg,
+.seg-wrap:has(> .map-divider.dragging) > .seg,
+.seg-wrap:has(> .map-divider:focus-visible) > .seg {
+  filter: brightness(1.08);
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent);
+}
 .seg.ghost { cursor: default; pointer-events: none; }
-.seg.ghost[hidden] { display: none; }
+.seg-wrap.ghost { pointer-events: none; }
 .map-divider:focus-visible::before { opacity: 1; box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent); }
 .map-tip {
   position: fixed;

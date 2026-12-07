@@ -4,7 +4,7 @@
 
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AppInfo, ApplyReport, CheckResult, Inventory, NameCheck, NewFs, Operation, PendingMove, Plan } from "./types";
+import type { AppInfo, ApplyReport, CheckResult, Inventory, NameCheck, NewFs, Operation, PendingMove, Plan, Simplified } from "./types";
 
 export const inApp = isTauri();
 
@@ -12,6 +12,10 @@ export const api = {
   listQuick: () => invoke<Inventory>("list_disks_quick"),
   list: () => invoke<Inventory>("list_disks"),
   plan: (ops: Operation[]) => invoke<Plan>("plan_operations", { ops }),
+  /** The queue with `op` added and earlier changes it makes pointless removed. */
+  queueAdd: (ops: Operation[], op: Operation) => invoke<Simplified>("queue_add", { ops, op }),
+  /** The queue without the new partition queued at `step`. */
+  queueRemoveCreated: (ops: Operation[], step: number) => invoke<Simplified>("queue_remove_created", { ops, step }),
   checkName: (fs: NewFs, name: string) => invoke<NameCheck>("check_name", { fs, name }),
   inspect: (disk: string) => invoke<Inventory>("inspect_disk", { disk }),
   check: (disk: string, partition: string | null) => invoke<CheckResult>("check_for_errors", { disk, partition }),
@@ -41,6 +45,12 @@ export interface Progress {
    *  `bytes` (copy and verification together). */
   done?: number;
   bytes?: number;
+}
+
+/** macOS reports a disk change (plugged in, removed, mounted, unmounted,
+ *  ejected). */
+export function onDisksChanged(cb: () => void): void {
+  if (inApp) void listen("disks-changed", () => cb());
 }
 
 export function onMenu(cb: (id: string) => void): void {

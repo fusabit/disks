@@ -4,7 +4,7 @@ use crate::safety::{assess, Protection};
 use crate::units::MIB;
 
 const DISK_SIZE: u64 = 2_147_483_648;
-const RELEASE: Policy = Policy {
+pub(crate) const RELEASE: Policy = Policy {
     allow_physical_writes: true,
 };
 const DEV: Policy = Policy {
@@ -83,7 +83,7 @@ pub(crate) fn test_image() -> Disk {
     d
 }
 
-fn inv(disks: Vec<Disk>) -> Inventory {
+pub(crate) fn inv(disks: Vec<Disk>) -> Inventory {
     Inventory {
         disks,
         unattached_containers: vec![],
@@ -99,11 +99,11 @@ fn free_regions(p: &DiskPreview) -> Vec<(u64, u64)> {
         .collect()
 }
 
-fn trailing_free_offset() -> u64 {
+pub(crate) fn trailing_free_offset() -> u64 {
     1_099_956_224 + 399_507_456
 }
 
-fn create(offset: u64, size: u64, fs: NewFs, name: &str) -> Operation {
+pub(crate) fn create(offset: u64, size: u64, fs: NewFs, name: &str) -> Operation {
     Operation::CreatePartition {
         disk: "disk5".into(),
         offset,
@@ -114,7 +114,7 @@ fn create(offset: u64, size: u64, fs: NewFs, name: &str) -> Operation {
     }
 }
 
-fn delete(p: &str) -> Operation {
+pub(crate) fn delete(p: &str) -> Operation {
     Operation::DeletePartition {
         disk: "disk5".into(),
         partition: p.into(),
@@ -122,7 +122,7 @@ fn delete(p: &str) -> Operation {
     }
 }
 
-fn format(p: &str, fs: NewFs, name: &str) -> Operation {
+pub(crate) fn format(p: &str, fs: NewFs, name: &str) -> Operation {
     Operation::FormatPartition {
         disk: "disk5".into(),
         partition: p.into(),
@@ -132,7 +132,7 @@ fn format(p: &str, fs: NewFs, name: &str) -> Operation {
     }
 }
 
-fn resize(p: &str, size: u64) -> Operation {
+pub(crate) fn resize(p: &str, size: u64) -> Operation {
     Operation::ResizePartition {
         disk: "disk5".into(),
         partition: p.into(),
@@ -143,7 +143,7 @@ fn resize(p: &str, size: u64) -> Operation {
 }
 
 /// The test image with resize limits as macOS reports them.
-fn image_with_limits() -> Disk {
+pub(crate) fn image_with_limits() -> Disk {
     let mut d = test_image();
     d.partitions[0].resize_limits = Some(ResizeLimits {
         min: 34_393_292,
@@ -152,7 +152,7 @@ fn image_with_limits() -> Disk {
     d
 }
 
-fn new_table(scheme: TableScheme) -> Operation {
+pub(crate) fn new_table(scheme: TableScheme) -> Operation {
     Operation::NewPartitionTable {
         disk: "disk5".into(),
         scheme,
@@ -921,6 +921,21 @@ fn unread_partitions_ask_for_admin_and_shrink_without_free_space() {
     let info = &p.previews[0].resize[0];
     assert!(info.needs_admin);
     assert_eq!(info.reason.as_deref(), Some(RESIZE_NEEDS_ADMIN));
+    // The map shows its handles at once: sizes unknown, the move range
+    // from the layout (free space after it), whatever macOS calls it.
+    assert_eq!((info.min, info.max), (info.current, info.current));
+    assert_eq!(info.move_reason, None);
+    assert_eq!(info.min_start, info.start);
+    let regions = &p.previews[0].regions;
+    let i = regions
+        .iter()
+        .position(|r| matches!(&r.content, RegionContent::Existing { partition } if partition == "disk5s1"))
+        .unwrap();
+    let after = match regions.get(i + 1) {
+        Some(r) if matches!(r.content, RegionContent::Free) => max_new_partition_size(r.size),
+        _ => 0,
+    };
+    assert_eq!(info.max_end, info.start + info.current + after);
     assert!(err(&plan(
         &inv(vec![d.clone()]),
         &[resize("disk5s1", 300 * MIB)],

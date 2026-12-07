@@ -1272,7 +1272,7 @@ export async function mountNow(opts: { disk: Disk; partition: string; name: stri
   const done = () => {
     if (!ended) {
       ended = true;
-      done();
+      opts.done();
     }
   };
   const failed = (e: unknown) =>

@@ -427,7 +427,7 @@ pub struct ResizeInfo {
 
 /// Why a partition's resize limits are not known yet on a physical disk.
 pub const RESIZE_NEEDS_ADMIN: &str =
-    "Fusabit Disks needs administrator rights to read how much of this partition is in use. Choose Resize to read it.";
+    "Fusabit Disks needs administrator rights to read how much of this partition is in use. Drag an edge or choose Resize to read it.";
 
 /// One validated step, ready to show in the queue and confirmation dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -648,6 +648,11 @@ fn move_unsupported(d: &Disk, sim: &DiskPreview, id: &str, fs: FsKind) -> Option
         ),
         _ => return Some(format!("{} partitions can't be moved.", fs.label())),
     }
+    layout_move_unsupported(d, sim, id)
+}
+
+/// Why no partition at this place could be moved, whatever its file system.
+fn layout_move_unsupported(d: &Disk, sim: &DiskPreview, id: &str) -> Option<String> {
     if !sim.offsets_known {
         return Some("macOS did not report where the partitions start.".into());
     }
@@ -788,6 +793,7 @@ fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
             move_reason,
             needs_admin: false,
         },
+        Err(reason) if reason == RESIZE_NEEDS_ADMIN => unread_info(d, sim, id),
         Err(reason) => {
             let (start, current) = sim
                 .existing(id)
@@ -805,6 +811,49 @@ fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
                 reason: Some(reason),
             }
         }
+    }
+}
+
+/// A partition whose limits only root can read (a physical disk): its
+/// size limits are unknown (`min` = `max` = `current`), but where it could
+/// move is known from the layout, so the map shows both handles at once and
+/// the app reads the limits when a drag starts. An unknown file system
+/// there is one macOS can't name (ext, NTFS, FAT): its move range comes
+/// from the layout alone; reading it says whether it can move at all.
+fn unread_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
+    let (idx, start, current) = sim.existing(id).map_or((None, 0, 0), |i| {
+        (Some(i), sim.regions[i].offset, sim.regions[i].size)
+    });
+    let fs = d
+        .partitions
+        .iter()
+        .find(|p| p.id == id)
+        .map_or(FsKind::Unknown, |p| p.fs);
+    let move_reason = if fs == FsKind::Unknown {
+        layout_move_unsupported(d, sim, id)
+    } else {
+        move_unsupported(d, sim, id, fs)
+    };
+    let free = |i: Option<usize>| {
+        i.and_then(|i| sim.regions.get(i))
+            .filter(|r| matches!(r.content, RegionContent::Free))
+    };
+    let after = free(idx.map(|i| i + 1)).map_or(0, |r| max_new_partition_size(r.size));
+    let before = free(idx.and_then(|i| i.checked_sub(1)));
+    let movable = move_reason.is_none();
+    ResizeInfo {
+        partition: id.into(),
+        current,
+        min: current,
+        max: current,
+        reason: Some(RESIZE_NEEDS_ADMIN.into()),
+        start,
+        min_start: before
+            .filter(|_| movable)
+            .map_or(start, |r| round_up_mib(r.offset).min(start)),
+        max_end: start + current + after,
+        move_reason,
+        needs_admin: true,
     }
 }
 

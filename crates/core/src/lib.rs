@@ -11,6 +11,7 @@ pub mod fs_kind;
 pub mod model;
 pub mod ops;
 pub mod probe;
+pub mod queue;
 pub mod safety;
 pub mod table;
 pub mod units;

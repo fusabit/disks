@@ -114,6 +114,36 @@ fn plan_operations(state: State<'_, AppState>, ops: Vec<Operation>) -> Result<Pl
     Ok(ops::plan(inv, &ops, policy()))
 }
 
+/// Add `op` to the queue and drop earlier changes it makes pointless
+/// (`core::queue::add`). Pure; changes nothing on any disk.
+#[tauri::command]
+fn queue_add(
+    state: State<'_, AppState>,
+    ops: Vec<Operation>,
+    op: Operation,
+) -> Result<fusabit_core::queue::Simplified, String> {
+    let guard = state.inventory.lock().unwrap();
+    let inv = guard
+        .as_ref()
+        .ok_or("The disks have not been scanned yet.")?;
+    Ok(fusabit_core::queue::add(inv, &ops, op, policy()))
+}
+
+/// Remove a queued new partition (step `step`): deleting it before Apply.
+/// Pure.
+#[tauri::command]
+fn queue_remove_created(
+    state: State<'_, AppState>,
+    ops: Vec<Operation>,
+    step: usize,
+) -> Result<fusabit_core::queue::Simplified, String> {
+    let guard = state.inventory.lock().unwrap();
+    let inv = guard
+        .as_ref()
+        .ok_or("The disks have not been scanned yet.")?;
+    fusabit_core::queue::remove_created(inv, &ops, step, policy())
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NameCheck {
@@ -876,6 +906,15 @@ pub fn run() {
         .manage(AppState::default())
         .setup(|app| {
             app.set_menu(menu::build(app.handle())?)?;
+            // Disks plugged in or removed, volumes mounted, unmounted or
+            // ejected (also from Finder): the UI scans again.
+            #[cfg(target_os = "macos")]
+            {
+                let handle = app.handle().clone();
+                let _ = fusabit_platform::macos::disk_events::watch(move || {
+                    let _ = handle.emit("disks-changed", ());
+                });
+            }
             timing("setup");
             Ok(())
         })
@@ -892,6 +931,8 @@ pub fn run() {
             list_disks_quick,
             list_disks,
             plan_operations,
+            queue_add,
+            queue_remove_created,
             check_name,
             check_for_errors,
             inspect_disk,
