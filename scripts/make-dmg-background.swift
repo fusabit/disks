@@ -1,5 +1,6 @@
 // Draws the background of the .dmg window (660 × 400 points, the window
-// size in tauri.conf.json) in the website's dark colours: the Fusabit mark
+// size in tauri.conf.json) in the website's dark colours, with light cards
+// behind the two icons for Finder's black labels: the Fusabit mark
 // and wordmark, an arrow from the app (180, 190) to Applications (480, 190),
 // and one line of help. Writes 1× and 2× PNGs; scripts/make-dmg-background.sh
 // joins them into app/src-tauri/dmg-background.tiff.
@@ -37,6 +38,10 @@ let muted = color(0xA9AFBC)
 let accent = color(0x2B5CFF)
 let accentText = color(0x8FA9FF)
 let segGrey = color(0x8A91A0)
+// Light theme tokens, for the two cards: Finder draws the icon labels in
+// black, which must be readable.
+let lightBg = color(0xF6F7F9)
+let lightLine = color(0xDCE0E7)
 
 func font(_ path: String, _ size: CGFloat, fallback: NSFont.Weight) -> CTFont {
     if let data = try? Data(contentsOf: URL(fileURLWithPath: path)) as CFData,
@@ -106,14 +111,17 @@ func render(scale: CGFloat) -> Data {
     ctx.setFillColor(bg)
     ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
 
-    // Two soft panels behind the icons (Finder centres them at y 190).
+    // Two light cards behind the icons, centred on them (Finder centres
+    // the 128-point icons at y 190 and draws the black label under them,
+    // to about y 282): from Finder y 100 to 306, so icon and label sit
+    // inside with a margin all round.
     for cx in [180.0, 480.0] as [CGFloat] {
-        let r = CGRect(x: cx - 88, y: h - 190 - 92, width: 176, height: 184)
+        let r = CGRect(x: cx - 88, y: h - 306, width: 176, height: 206)
         let p = CGPath(roundedRect: r, cornerWidth: 18, cornerHeight: 18, transform: nil)
-        ctx.setFillColor(surface)
+        ctx.setFillColor(lightBg)
         ctx.addPath(p)
         ctx.fillPath()
-        ctx.setStrokeColor(line)
+        ctx.setStrokeColor(lightLine)
         ctx.setLineWidth(1)
         ctx.addPath(p)
         ctx.strokePath()

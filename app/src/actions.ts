@@ -134,6 +134,49 @@ function fsKey(fs: NewFs): FsKey {
 const MB = 1e6;
 
 /** 1, 2 or 5 × 10ⁿ MB (decimal, like the sizes shown), about 1/200 of the range. */
+/** One label above a size bar: its text and where its segment ends (in %
+ *  of the bar). An empty text hides it. */
+interface BarLabel {
+  el: HTMLElement;
+  end: number;
+  text: string;
+}
+
+const LABEL_GAP = 10;
+
+/** Puts each label so it ends where its segment ends; then shifts labels
+ *  that would overlap the next one or leave the bar (labels in order, left
+ *  to right). */
+function placeLabels(row: HTMLElement, labels: BarLabel[]): void {
+  for (const l of labels) {
+    l.el.textContent = l.text;
+    l.el.hidden = !l.text;
+  }
+  const width = row.clientWidth;
+  if (!width) {
+    requestAnimationFrame(() => row.isConnected && placeLabels(row, labels));
+    return;
+  }
+  const shown = labels.filter((l) => l.text);
+  const w = shown.map((l) => l.el.offsetWidth);
+  const left = shown.map((l, i) => (l.end / 100) * width - w[i]);
+  // From the right: never past the bar's end or into the next label.
+  for (let i = shown.length - 1; i >= 0; i--) {
+    const limit = i === shown.length - 1 ? width : left[i + 1] - LABEL_GAP;
+    left[i] = Math.min(left[i], limit - w[i]);
+  }
+  // From the left: never before the bar's start or into the label before.
+  for (let i = 0; i < shown.length; i++) {
+    const limit = i === 0 ? 0 : left[i - 1] + w[i - 1] + LABEL_GAP;
+    left[i] = Math.max(left[i], limit);
+  }
+  shown.forEach((l, i) => (l.el.style.left = `${left[i]}px`));
+}
+
+function labelRow(...labels: HTMLElement[]): HTMLElement {
+  return h("div", { class: "size-labels", "aria-hidden": "true" }, ...labels);
+}
+
 export function snapStep(max: number): number {
   const target = Math.max(1, max / MB / 200);
   const p = 10 ** Math.floor(Math.log10(target));
@@ -162,6 +205,9 @@ export function newPartitionDialog(opts: {
   const fill = h("div", { class: "size-fill" });
   const handle = h("div", { class: "size-handle", role: "slider", tabindex: "0", "aria-label": "Partition size" });
   const rest = h("div", { class: "size-rest" });
+  const sizeLabel = h("span", { class: "size-label" });
+  const restLabel = h("span", { class: "size-label free" });
+  const labels = labelRow(sizeLabel, restLabel);
   const bar = h("div", { class: "size-bar" }, fill, rest, handle);
   const summary = h("p", { class: "summary-line", "aria-live": "polite" });
   /** The size field holds typed text that `size` may not match exactly yet. */
@@ -179,15 +225,21 @@ export function newPartitionDialog(opts: {
     const max = maxFor(fs);
     const pct = max > 0 ? Math.min(100, (size / max) * 100) : 0;
     fill.className = `size-fill fs-${fsKey(fs)} new`;
+    fill.style.left = "0";
     fill.style.width = `${pct}%`;
+    rest.style.left = `${pct}%`;
     rest.style.width = `${100 - pct}%`;
+    rest.hidden = pct >= 100;
     handle.style.left = `${pct}%`;
     handle.setAttribute("aria-valuemin", String(minFor(fs)));
     handle.setAttribute("aria-valuemax", String(max));
     handle.setAttribute("aria-valuenow", String(size));
     handle.setAttribute("aria-valuetext", formatBytes(size));
-    fill.textContent = pct > 18 ? formatBytes(size) : "";
-    rest.textContent = 100 - pct > 18 ? `${formatBytes(Math.max(0, free.size - size))} stays free` : "";
+    const left = Math.max(0, free.size - size);
+    placeLabels(labels, [
+      { el: sizeLabel, end: pct, text: formatBytes(size) },
+      { el: restLabel, end: 100, text: left > 0 ? `${formatBytes(left)} stays free` : "" },
+    ]);
   }
 
   function setSize(bytes: number, fromTyping = false): void {
@@ -273,6 +325,7 @@ export function newPartitionDialog(opts: {
       field("File system", segmented("File system", FS_OPTIONS, fs, setFs), fsHelp),
       nameFld.el,
       field("Size", h("div", { class: "size-row" }, sizeInput, unitSelect), "Type a size, or drag the edge in the bar below."),
+      labels,
       bar,
       summary,
       h("p", { class: "muted small" }, "The partition is only queued. Nothing is written until you press Apply and confirm."),
@@ -460,6 +513,10 @@ export function resizeDialog(opts: {
   const left = h("div", { class: "size-handle", role: "slider", tabindex: canMove ? "0" : "-1", "aria-label": "Start of the partition" });
   const right = h("div", { class: "size-handle", role: "slider", tabindex: "0", "aria-label": "End of the partition" });
   if (!canMove) left.hidden = true;
+  const beforeLabel = h("span", { class: "size-label free" });
+  const sizeLabel = h("span", { class: "size-label" });
+  const afterLabel = h("span", { class: "size-label free" });
+  const labels = labelRow(beforeLabel, sizeLabel, afterLabel);
   const bar = h("div", { class: "size-bar" }, before, fill, rest, left, right);
   const summary = h("p", { class: "summary-line", "aria-live": "polite" });
   let dialog: Dialog | undefined;
@@ -482,10 +539,15 @@ export function resizeDialog(opts: {
     const pct = (n: number) => Math.min(100, Math.max(0, (n / span) * 100));
     const b = pct(start - lo);
     const f = Math.min(100 - b, pct(size));
+    const a = Math.max(0, 100 - b - f);
+    before.style.left = "0";
     before.style.width = `${b}%`;
+    fill.style.left = `${b}%`;
     fill.style.width = `${f}%`;
-    rest.style.width = `${Math.max(0, 100 - b - f)}%`;
+    rest.style.left = `${b + f}%`;
+    rest.style.width = `${a}%`;
     before.hidden = b <= 0;
+    rest.hidden = a <= 0;
     left.style.left = `${b}%`;
     right.style.left = `${b + f}%`;
     for (const [el, now, lo2, hi2] of [
@@ -498,9 +560,12 @@ export function resizeDialog(opts: {
     }
     left.setAttribute("aria-valuetext", `${formatBytes(start - lo)} free before it`);
     right.setAttribute("aria-valuetext", formatBytes(size));
-    fill.textContent = f > 18 ? formatBytes(size) : "";
-    before.textContent = b > 18 ? `${formatBytes(start - lo)} free` : "";
-    rest.textContent = 100 - b - f > 18 ? `${formatBytes(Math.max(0, hi - start - size))} free` : "";
+    const freeAfter = Math.max(0, hi - start - size);
+    placeLabels(labels, [
+      { el: beforeLabel, end: b, text: start > lo ? `${formatBytes(start - lo)} free before it` : "" },
+      { el: sizeLabel, end: b + f, text: formatBytes(size) },
+      { el: afterLabel, end: 100, text: freeAfter > 0 ? `${formatBytes(freeAfter)} free after it` : "" },
+    ]);
   }
   /** Sets start and size within the limits; starts snap to whole MiB. */
   function place(s: number, n: number, keep: "end" | "size" | "start"): void {
@@ -620,6 +685,7 @@ export function resizeDialog(opts: {
         field("Free space after", afterInput),
         field("Unit", unitSelect),
       ),
+      labels,
       bar,
       h("p", { class: "muted small" }, `Smallest: ${formatBytes(min)} (the space in use plus a safety margin) · Largest here: ${formatBytes(maxAt(start))}. Drag either edge, or drag the partition to move it.`),
       h("p", { class: "muted small" }, moveNote),
