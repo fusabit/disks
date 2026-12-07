@@ -93,6 +93,18 @@ fn run(args: &[String], log: &mut Log) -> u8 {
             }
             Event::Step { step, state } => log.line(&format!("step {}: {state:?}", step + 1)),
             Event::Command { command } => log.line(&format!("run: {command}")),
+            Event::Changed { step, change } => {
+                log.line(&format!("step {}: changed: {change}", step + 1))
+            }
+            Event::Progress { step, done, total } => {
+                if done == total {
+                    log.line(&format!(
+                        "step {}: copied and verified {total} bytes",
+                        step + 1
+                    ))
+                }
+            }
+            Event::Note { message } => log.line(&format!("note: {message}")),
             Event::Refused { message } => log.line(&format!("refused: {message}")),
             Event::Details { partitions } => log.line(&format!(
                 "read the details of {} partition(s)",

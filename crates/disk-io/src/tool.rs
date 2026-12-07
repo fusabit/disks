@@ -56,6 +56,12 @@ pub enum ToolError {
         command: String,
         output: String,
     },
+    /// The device was in use (EBUSY, "Resource busy"): the command could
+    /// not open it. Never damage to the file system.
+    Busy {
+        command: String,
+        output: String,
+    },
     /// The command ran and failed.
     Failed {
         command: String,
@@ -73,6 +79,12 @@ impl std::fmt::Display for ToolError {
                 "macOS refused this change for lack of administrator rights. \
                  This step changed nothing.\n{command}\n{output}"
             ),
+            ToolError::Busy { command, output } => write!(
+                f,
+                "{command} could not open the partition because macOS was using it \
+                 (Resource busy). This is not damage to the file system, and this \
+                 command changed nothing.\n{output}"
+            ),
             ToolError::Failed { command, output } => write!(f, "{command} failed:\n{output}"),
             ToolError::Io(e) => write!(f, "could not start the tool: {e}"),
         }
@@ -87,7 +99,7 @@ impl std::error::Error for ToolError {}
 fn subcommand_writes(program: Program, args: &[String]) -> Option<bool> {
     let first = args.first()?.as_str();
     match program {
-        Program::PartitionTable => return matches!(first, "add" | "edit").then_some(true),
+        Program::PartitionTable => return matches!(first, "add" | "edit" | "move").then_some(true),
         Program::Bundled(tool) => return bundled_writes(tool, args),
         Program::Diskutil => {}
     }
@@ -242,6 +254,14 @@ pub fn check(cmd: &ToolCommand, disk: &Disk, policy: Policy) -> Result<(), ToolE
     Ok(())
 }
 
+/// The tool could not open the device because it was in use. Tools then
+/// often add alarming words ("Volume is corrupt. You should run chkdsk.");
+/// the cause is the busy device, not the file system.
+pub fn is_busy(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("resource busy") || t.contains("device busy")
+}
+
 fn needs_admin(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
     [
@@ -259,13 +279,23 @@ fn needs_admin(text: &str) -> bool {
 /// when they report problems (`success == false`); a failing write is an
 /// error.
 pub fn run(cmd: &ToolCommand, disk: &Disk, policy: Policy) -> Result<ToolOutput, ToolError> {
+    run_with_progress(cmd, disk, policy, &mut |_, _| {})
+}
+
+/// [`run`], with `progress(done, total)` for long commands (a move).
+pub fn run_with_progress(
+    cmd: &ToolCommand,
+    disk: &Disk,
+    policy: Policy,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<ToolOutput, ToolError> {
     check(cmd, disk, policy)?;
     let path = match cmd.program {
         Program::Diskutil => std::path::PathBuf::from(cmd.program.path().unwrap_or_default()),
         Program::Bundled(tool) => bundled_tool_path(tool)?,
         Program::PartitionTable => {
             #[cfg(unix)]
-            return crate::raw::write_table(cmd, disk);
+            return crate::raw::write_table(cmd, disk, progress);
             #[cfg(not(unix))]
             return Err(ToolError::Refused(
                 "table writes are not supported here yet".into(),
@@ -302,6 +332,12 @@ pub fn run(cmd: &ToolCommand, disk: &Disk, policy: Policy) -> Result<ToolOutput,
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     };
+    if !output.success && is_busy(&output.text()) {
+        return Err(ToolError::Busy {
+            command: cmd.display(),
+            output: output.text(),
+        });
+    }
     if !output.success && needs_admin(&output.text()) {
         return Err(ToolError::NeedsAdmin {
             command: cmd.display(),
@@ -738,6 +774,58 @@ mod tests {
             assert!(p.is_absolute());
             assert!(p.to_string_lossy().contains("fs-tools"));
         }
+    }
+
+    #[test]
+    fn a_busy_device_is_its_own_error() {
+        assert!(is_busy("Error opening '/dev/disk6s1': Resource busy\nVolume is corrupt. You should run chkdsk."));
+        assert!(!is_busy("The volume was found corrupt"));
+        let e = ToolError::Busy {
+            command: "ntfsfix -d /dev/disk6s1".into(),
+            output: String::new(),
+        };
+        assert!(e.to_string().contains("not damage"));
+    }
+
+    #[test]
+    fn moves_are_validated() {
+        let mut d = image();
+        d.size = 2_147_483_648;
+        let p = |args: &[&str]| crate::raw::parse(&table(args), &d).map(|_| ());
+        p(&[
+            "move", "disk5", "GPT", "20971520", "1048576", "10485760", "fat",
+        ])
+        .unwrap();
+        assert!(
+            p(&["move", "disk5", "GPT", "1048576", "1048576", "10485760", "-"])
+                .unwrap_err()
+                .contains("nothing")
+        );
+        assert!(
+            p(&["move", "disk5", "GPT", "20971520", "1000", "10485760", "-"])
+                .unwrap_err()
+                .contains("aligned")
+        );
+        assert!(p(&["move", "disk5", "GPT", "20971520", "1048576", "10485760", "apfs"]).is_err());
+        assert!(p(&[
+            "move",
+            "disk5",
+            "GPT",
+            "20971520",
+            "2147483136",
+            "10485760",
+            "-"
+        ])
+        .unwrap_err()
+        .contains("does not fit"));
+        check(
+            &table(&[
+                "move", "disk5", "GPT", "20971520", "1048576", "10485760", "-",
+            ]),
+            &d,
+            DEV,
+        )
+        .unwrap();
     }
 
     #[test]

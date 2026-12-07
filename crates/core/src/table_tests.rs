@@ -464,3 +464,54 @@ fn a_logical_partition_keeps_clear_of_the_next_one_and_of_primaries() {
     assert_eq!(mbr_entry(&w[1].1, 1), (0x05, 150_000, 52_048));
     assert_eq!(mbr_entry(&w[1].1, 0), (0x07, 2048, 100_000));
 }
+
+// ---------------------------------------------------------------- moves
+
+#[test]
+fn mbr_move_changes_start_and_size_only() {
+    let before = mbr(&[(0x0C, 2048, 600_000), (0x07, 1_000_000, 400_000)]);
+    // Left into the free space after the first partition.
+    let moved = mbr_move(&before, DISK, 1_000_000, 604_160, 400_000).unwrap();
+    assert_eq!(mbr_entry(&moved, 1), (0x07, 604_160, 400_000));
+    assert_eq!(mbr_entry(&moved, 0), (0x0C, 2048, 600_000));
+    assert_eq!(moved[..470], before[..470], "only the start and size");
+    assert_eq!(moved[478..], before[478..]);
+    // Never onto another partition, the extended one included.
+    assert!(mbr_move(&before, DISK, 1_000_000, 500_000, 400_000)
+        .unwrap_err()
+        .contains("overlap"));
+    let ext = mbr(&[
+        (0x0C, 2048, 600_000),
+        (0x07, 1_000_000, 400_000),
+        (0x05, 1_500_000, 100_000),
+    ]);
+    assert!(mbr_move(&ext, DISK, 1_000_000, 1_200_000, 400_000)
+        .unwrap_err()
+        .contains("overlap"));
+    assert!(mbr_move(&before, DISK, 1_000_000, 0, 400_000).is_err());
+    assert!(mbr_move(&before, DISK, 4096, 604_160, 400_000)
+        .unwrap_err()
+        .contains("no partition"));
+}
+
+#[test]
+fn gpt_move_changes_both_copies_and_keeps_the_rest() {
+    let g = gpt(DISK, &[(2048, 409_599), (819_200, 1_228_799)]);
+    let up = gpt_move(&g.primary, &g.entries, &g.backup, 819_200, 411_648, 821_247).unwrap();
+    let e = &up.entries[128..256];
+    assert_eq!(u64_at(e, 32), 411_648);
+    assert_eq!(u64_at(e, 40), 821_247);
+    assert_eq!(e[0..32], g.entries[128..160], "type and unique GUID kept");
+    assert_eq!(e[48..], g.entries[176..256], "attributes and name kept");
+    assert_eq!(up.entries[..128], g.entries[..128]);
+    assert!(header_ok(&up.primary_header, &up.entries));
+    assert!(header_ok(&up.backup_header, &up.entries));
+    let mv = |first, nf, nl| gpt_move(&g.primary, &g.entries, &g.backup, first, nf, nl);
+    assert!(mv(819_200, 400_000, 800_000)
+        .unwrap_err()
+        .contains("overlap"));
+    assert!(mv(2048, 10, 400_000).unwrap_err().contains("usable"));
+    assert!(mv(12_345, 411_648, 500_000)
+        .unwrap_err()
+        .contains("no partition"));
+}

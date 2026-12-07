@@ -111,6 +111,25 @@ pub enum Event {
     Command {
         command: String,
     },
+    /// A command of `step` finished and changed the disk as described
+    /// (plain words). The report lists these also when a later command
+    /// fails, so it never says "nothing was changed" when something was.
+    Changed {
+        step: usize,
+        change: String,
+    },
+    /// A long command of `step` (moving a partition's data) is under way:
+    /// `done` of `total` bytes copied and verified.
+    Progress {
+        step: usize,
+        done: u64,
+        total: u64,
+    },
+    /// Something the user should know after the run (e.g. a partition
+    /// left unmounted because its step failed).
+    Note {
+        message: String,
+    },
     /// [`Task::Inspect`]: what was read.
     Details {
         partitions: Vec<PartitionDetails>,

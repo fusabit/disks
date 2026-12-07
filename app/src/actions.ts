@@ -419,109 +419,210 @@ export function formatDialog(opts: {
 
 // ---------------------------------------------------------------- resize
 
+/** Move/Resize, like GParted: free space before, new size and free space
+ *  after. The partition can grow or move into free space on either side
+ *  (left only for file systems that can be moved; `info.moveReason` says
+ *  why not). Only queues the change. */
 export function resizeDialog(opts: {
   disk: Disk;
   part: Partition;
   info: ResizeInfo;
-  tryResize: (size: number) => Promise<Plan>;
-  submit: Submit<number>;
+  tryResize: (start: number, size: number) => Promise<Plan>;
+  submit: Submit<{ start: number; size: number }>;
 }): void {
   const { disk: d, part, info } = opts;
-  const { min, max } = info;
+  const { min } = info;
+  const canMove = !info.moveReason && info.minStart < info.start;
+  // The span the partition may cover: free space before (if it can move)
+  // and after it.
+  const lo = canMove ? info.minStart : info.start;
+  const hi = Math.max(info.maxEnd, info.start + info.current);
+  const span = Math.max(1, hi - lo);
+  let start = info.start;
   let size = info.current;
-  const step = snapStep(max);
+  const step = snapStep(span);
+  /** The largest size at a start (at the current start: core's maximum,
+   *  which also knows FAT's limits). */
+  const maxAt = (s: number) => (s === info.start ? info.max : hi - s);
 
-  const sizeInput = h("input", { type: "text", class: "input size-input", inputmode: "decimal", "aria-label": "New size" }) as HTMLInputElement;
+  const input = (label: string) => h("input", { type: "text", class: "input size-input", inputmode: "decimal", "aria-label": label }) as HTMLInputElement;
+  const beforeInput = input("Free space before");
+  const sizeInput = input("New size");
+  const afterInput = input("Free space after");
   const unitSelect = h("select", { class: "input unit", "aria-label": "Unit" }, h("option", { value: "MB" }, "MB"), h("option", { value: "GB" }, "GB")) as HTMLSelectElement;
-  const fill = h("div", { class: `size-fill fs-${part.fs.key}` });
+  if (!canMove) {
+    beforeInput.disabled = true;
+    beforeInput.title = info.moveReason ?? "There is no free space before this partition.";
+  }
+  const before = h("div", { class: "size-rest size-before" });
+  const fill = h("div", { class: `size-fill fs-${part.fs.key}`, title: canMove ? "Drag to move the partition" : "" });
   const rest = h("div", { class: "size-rest" });
-  const minMark = h("div", { class: "size-min", title: "Smallest safe size" });
-  const handle = h("div", { class: "size-handle", role: "slider", tabindex: "0", "aria-label": "New partition size" });
-  const bar = h("div", { class: "size-bar" }, fill, rest, minMark, handle);
+  const left = h("div", { class: "size-handle", role: "slider", tabindex: canMove ? "0" : "-1", "aria-label": "Start of the partition" });
+  const right = h("div", { class: "size-handle", role: "slider", tabindex: "0", "aria-label": "End of the partition" });
+  if (!canMove) left.hidden = true;
+  const bar = h("div", { class: "size-bar" }, before, fill, rest, left, right);
   const summary = h("p", { class: "summary-line", "aria-live": "polite" });
   let dialog: Dialog | undefined;
-  const check = liveCheck(summary, "Add to Queue", () => dialog, () => opts.tryResize(size));
-  /** The size field holds typed text that `size` may not match exactly yet. */
+  const check = liveCheck(summary, "Add to Queue", () => dialog, () => opts.tryResize(start, size));
   let edited = false;
 
-  function showSize(): void {
-    const unit = size >= 1e9 ? "GB" : "MB";
-    unitSelect.value = unit;
-    const v = size / (unit === "GB" ? 1e9 : 1e6);
-    sizeInput.value = unit === "GB" ? String(Math.round(v * 100) / 100) : String(Math.round(v));
+  const unit = () => (unitSelect.value === "GB" ? 1e9 : 1e6);
+  const shown = (n: number) => {
+    const v = n / unit();
+    return unit() === 1e9 ? String(Math.round(v * 100) / 100) : String(Math.round(v));
+  };
+  function showFields(): void {
+    unitSelect.value = span >= 1e10 ? "GB" : "MB";
+    beforeInput.value = shown(start - lo);
+    sizeInput.value = shown(size);
+    afterInput.value = shown(Math.max(0, hi - start - size));
     edited = false;
   }
   function drawBar(): void {
-    const pct = Math.min(100, (size / max) * 100);
-    fill.style.width = `${pct}%`;
-    rest.style.width = `${100 - pct}%`;
-    handle.style.left = `${pct}%`;
-    minMark.style.left = `${(min / max) * 100}%`;
-    handle.setAttribute("aria-valuemin", String(min));
-    handle.setAttribute("aria-valuemax", String(max));
-    handle.setAttribute("aria-valuenow", String(size));
-    handle.setAttribute("aria-valuetext", formatBytes(size));
-    fill.textContent = pct > 18 ? formatBytes(size) : "";
-    rest.textContent = 100 - pct > 18 ? `${formatBytes(max - size)} free after it` : "";
+    const pct = (n: number) => Math.min(100, Math.max(0, (n / span) * 100));
+    const b = pct(start - lo);
+    const f = Math.min(100 - b, pct(size));
+    before.style.width = `${b}%`;
+    fill.style.width = `${f}%`;
+    rest.style.width = `${Math.max(0, 100 - b - f)}%`;
+    before.hidden = b <= 0;
+    left.style.left = `${b}%`;
+    right.style.left = `${b + f}%`;
+    for (const [el, now, lo2, hi2] of [
+      [left, start, lo, start + size - min],
+      [right, size, min, maxAt(start)],
+    ] as const) {
+      el.setAttribute("aria-valuemin", String(lo2));
+      el.setAttribute("aria-valuemax", String(hi2));
+      el.setAttribute("aria-valuenow", String(now));
+    }
+    left.setAttribute("aria-valuetext", `${formatBytes(start - lo)} free before it`);
+    right.setAttribute("aria-valuetext", formatBytes(size));
+    fill.textContent = f > 18 ? formatBytes(size) : "";
+    before.textContent = b > 18 ? `${formatBytes(start - lo)} free` : "";
+    rest.textContent = 100 - b - f > 18 ? `${formatBytes(Math.max(0, hi - start - size))} free` : "";
   }
-  function setSize(bytes: number, fromTyping = false): void {
-    size = bytes >= max ? max : bytes <= min ? min : Math.round(bytes / MB) * MB;
-    if (!fromTyping) showSize();
+  /** Sets start and size within the limits; starts snap to whole MiB. */
+  function place(s: number, n: number, keep: "end" | "size" | "start"): void {
+    const end = start + size;
+    let ns = Math.round(s / MIB) * MIB;
+    if (ns < lo) ns = lo;
+    if (ns !== info.start && ns % MIB) ns = Math.ceil(ns / MIB) * MIB;
+    if (keep === "end") {
+      ns = Math.min(ns, end - min);
+      if (ns < lo || !canMove) ns = canMove ? lo : info.start;
+      // A start within a step of where it is stays there.
+      if (Math.abs(ns - info.start) < MIB) ns = info.start;
+      start = ns;
+      size = end - start;
+    } else if (keep === "size") {
+      if (!canMove) return;
+      ns = Math.min(ns, hi - n);
+      if (Math.abs(ns - info.start) < MIB) ns = info.start;
+      start = Math.max(lo, ns);
+    } else {
+      size = n >= maxAt(start) ? maxAt(start) : n <= min ? min : Math.round(n / MB) * MB;
+    }
+    showFields();
     drawBar();
     check.run();
   }
-  const snapped = (bytes: number) => (max - bytes < step / 2 ? max : bytes - min < step / 2 ? min : Math.round(bytes / step) * step);
-  const fromPointer = (e: PointerEvent) => {
+  const snapped = (n: number) => Math.round(n / step) * step;
+  let drag: { what: "left" | "right" | "move"; grab: number } | null = null;
+  const at = (e: PointerEvent) => {
     const r = bar.getBoundingClientRect();
-    setSize(snapped(Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * max));
+    return lo + Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * span;
   };
   bar.addEventListener("pointerdown", (e) => {
+    const x = at(e);
+    const near = (b: number) => Math.abs(x - b) < span / 50;
+    const what = near(start + size) ? "right" : canMove && near(start) ? "left" : canMove && x > start && x < start + size ? "move" : "right";
+    drag = { what, grab: x - start };
     bar.setPointerCapture(e.pointerId);
-    handle.focus();
-    fromPointer(e);
+    (what === "left" ? left : right).focus();
+    if (what === "right") place(start, snapped(x) - start, "start");
   });
   bar.addEventListener("pointermove", (e) => {
-    if (bar.hasPointerCapture(e.pointerId)) fromPointer(e);
+    if (!drag || !bar.hasPointerCapture(e.pointerId)) return;
+    const x = at(e);
+    if (drag.what === "right") place(start, snapped(x) - start, "start");
+    else if (drag.what === "left") place(snapped(x), size, "end");
+    else place(snapped(x - drag.grab), size, "size");
   });
-  handle.addEventListener("keydown", (e) => {
-    const k = step * (e.shiftKey ? 10 : 1);
-    const moves: Record<string, number> = { ArrowRight: k, ArrowUp: k, ArrowLeft: -k, ArrowDown: -k };
-    if (e.key in moves) setSize(snapped(size + moves[e.key]));
-    else if (e.key === "Home") setSize(min);
-    else if (e.key === "End") setSize(max);
-    else return;
-    e.preventDefault();
-  });
-  const typed = () => {
-    const v = parseFloat(sizeInput.value.replace(",", "."));
-    if (!Number.isFinite(v)) return;
-    // Typed sizes are checked as typed, so too small or too large is said.
-    size = Math.round(v * (unitSelect.value === "GB" ? 1e9 : 1e6));
+  bar.addEventListener("pointerup", () => (drag = null));
+  const keys = (el: HTMLElement, f: (delta: number, key: string) => void) =>
+    el.addEventListener("keydown", (e) => {
+      const k = step * (e.shiftKey ? 10 : 1);
+      const moves: Record<string, number> = { ArrowRight: k, ArrowUp: k, ArrowLeft: -k, ArrowDown: -k };
+      if (e.key in moves) f(moves[e.key], e.key);
+      else if (e.key === "Home" || e.key === "End") f(0, e.key);
+      else return;
+      e.preventDefault();
+    });
+  keys(right, (delta, key) => place(start, key === "Home" ? min : key === "End" ? maxAt(start) : snapped(size + delta), "start"));
+  keys(left, (delta, key) => place(key === "Home" ? lo : key === "End" ? start + size - min : snapped(start + delta), size, "end"));
+
+  const num = (el: HTMLInputElement) => {
+    const v = parseFloat(el.value.replace(",", "."));
+    return Number.isFinite(v) ? Math.round(v * unit()) : null;
+  };
+  /** Typed values are checked as typed, so out of range is said. Free
+   *  space before moves the partition (its size stays); the size and free
+   *  space after move its end. */
+  const typed = (which: "before" | "size" | "after") => {
+    const v = which === "before" ? num(beforeInput) : which === "size" ? num(sizeInput) : num(afterInput);
+    if (v == null) return;
+    if (which === "before") {
+      const s = lo + v;
+      start = Math.abs(s - info.start) < MIB ? info.start : Math.round(s / MIB) * MIB;
+    } else if (which === "size") size = v;
+    else size = hi - start - v;
     drawBar();
     check.run();
   };
-  /** Takes the typed size as it stands. A size out of range is kept as
-   *  typed, so the check says why instead of the size changing silently. */
+  let lastTyped: "before" | "size" | "after" = "size";
   const commit = () => {
     if (!edited) return;
-    typed();
-    if (size >= min && size <= max) setSize(size);
+    typed(lastTyped);
+    if (start >= lo && size >= min && size <= maxAt(start) && start + size <= hi) showFields();
   };
-  sizeInput.addEventListener("input", () => {
-    edited = true;
-    typed();
+  for (const [el, which] of [
+    [beforeInput, "before"],
+    [sizeInput, "size"],
+    [afterInput, "after"],
+  ] as const) {
+    el.addEventListener("input", () => {
+      edited = true;
+      lastTyped = which;
+      typed(which);
+    });
+    el.addEventListener("blur", commit);
+  }
+  unitSelect.addEventListener("change", () => {
+    beforeInput.value = shown(start - lo);
+    sizeInput.value = shown(size);
+    afterInput.value = shown(Math.max(0, hi - start - size));
   });
-  sizeInput.addEventListener("blur", commit);
-  unitSelect.addEventListener("change", typed);
 
+  const moveNote = canMove
+    ? "Moving copies the partition's data block by block; it can take a long time."
+    : info.moveReason ?? "There is no free space right before this partition, so its start stays where it is.";
   dialog = openDialog({
-    title: "Resize Partition",
+    title: "Move/Resize Partition",
     wide: true,
     body: [
-      h("p", { class: "muted small" }, `${part.displayName} · ${part.fs.label} · now ${formatBytes(info.current)} on ${diskTitle(d)}. The start stays where it is; the end moves.`),
-      field("New size", h("div", { class: "size-row" }, sizeInput, unitSelect), "Type a size, or drag the edge in the bar below."),
+      h("p", { class: "muted small" }, `${part.displayName} · ${part.fs.label} · now ${formatBytes(info.current)} on ${diskTitle(d)}.`),
+      h(
+        "div",
+        { class: "size-fields" },
+        field("Free space before", beforeInput),
+        field("New size", sizeInput),
+        field("Free space after", afterInput),
+        field("Unit", unitSelect),
+      ),
       bar,
-      h("p", { class: "muted small" }, `Smallest: ${formatBytes(min)} (the space in use plus a safety margin) · Largest: ${formatBytes(max)}`),
+      h("p", { class: "muted small" }, `Smallest: ${formatBytes(min)} (the space in use plus a safety margin) · Largest here: ${formatBytes(maxAt(start))}. Drag either edge, or drag the partition to move it.`),
+      h("p", { class: "muted small" }, moveNote),
       summary,
       h("p", { class: "muted small" }, "The change is only queued. Nothing is written until you press Apply and confirm. Back up important data first."),
     ],
@@ -534,7 +635,7 @@ export function resizeDialog(opts: {
         action: async () => {
           commit();
           if (!(await check.now())) return false;
-          const err = await opts.submit(size);
+          const err = await opts.submit({ start, size });
           if (err) {
             summary.className = "summary-line form-error";
             summary.textContent = err;
@@ -545,10 +646,10 @@ export function resizeDialog(opts: {
       },
     ],
   });
-  submitOnEnter(sizeInput, () => dialog, "Add to Queue", commit, check);
-  showSize();
+  for (const el of [beforeInput, sizeInput, afterInput]) submitOnEnter(el, () => dialog, "Add to Queue", commit, check);
+  showFields();
   drawBar();
-  summary.textContent = "Drag the edge or type the new size.";
+  summary.textContent = canMove ? "Drag an edge or the partition, or type the sizes." : "Drag the edge or type the new size.";
   sizeInput.focus();
   sizeInput.select();
 }
@@ -790,11 +891,20 @@ export function applyChanges(opts: {
     h("summary", {}, "Show the exact commands"),
     h("pre", { class: "pre" }, plan.steps.flatMap((s, i) => [`# ${i + 1}. ${s.summary}`, ...s.commands]).join("\n")),
   );
+  const moves = queue.some((o) => o.kind === "resizePartition" && o.newStart != null);
+  const moveWarning = moves
+    ? h(
+        "p",
+        { class: "warn-box apply-warning" },
+        "Moving a partition copies all of its data block by block. This can take a long time (on a slow USB stick, an hour or more). Don't remove the disk, let the Mac sleep or turn it off until it is done: an interrupted move destroys the data on that partition.",
+      )
+    : null;
   const dialog = openDialog({
     title: plan.steps.length === 1 ? "Apply 1 change" : `Apply ${plan.steps.length} changes`,
     wide: true,
     body: [
       ...groups,
+      moveWarning,
       commands,
       h("p", { class: "question" }, "Are you sure you want to apply these changes? This operation cannot be undone."),
     ],
@@ -814,10 +924,19 @@ export function applyChanges(opts: {
     const steps = plan.steps.map((s) => stepItem(s.summary));
     const items = steps.map((s) => s.li);
     const status = h("p", { class: "busy" }, h("span", { class: "spinner", "aria-hidden": "true" }), "Applying… Don't disconnect the disk.");
-    dialog.setBody(h("ol", { class: "steps" }, ...items), status);
+    const barFill = h("div", {});
+    const copied = h("p", { class: "muted small", "aria-live": "polite" });
+    const copy = h("div", { hidden: true }, h("div", { class: "apply-progress-bar", role: "progressbar", "aria-label": "Moving data" }, barFill), copied);
+    dialog.setBody(h("ol", { class: "steps" }, ...items), status, copy);
     dialog.setButtons([]);
     const stop = onProgress((p: Progress) => {
       steps[p.step]?.set(p.state as StepState);
+      if (p.done != null && p.bytes) {
+        const pct = Math.floor((p.done / p.bytes) * 100);
+        copy.hidden = p.done >= p.bytes;
+        barFill.style.width = `${pct}%`;
+        copied.textContent = `Moving data: ${pct}% (copying, then verifying ${formatBytes(p.bytes / 2)}). Don't remove the disk.`;
+      }
     });
     api
       .apply(queue)
@@ -846,11 +965,30 @@ export function applyChanges(opts: {
           else if (i === r.completed && r.error) s.set("failed", r.error);
           else if (i > r.completed) s.set("skipped");
         });
+        // Exactly what was changed, step by step, also when a step failed.
+        const changed = r.changes.length
+          ? h(
+              "section",
+              { class: "apply-group" },
+              h("h3", {}, "What was changed"),
+              h("ul", {}, ...r.changes.map((c) => h("li", {}, `Step ${c.step + 1}: ${c.change}`))),
+            )
+          : null;
+        const notes = r.notes.map((n) => h("p", { class: "muted" }, n));
         if (r.error) {
           const notRun = queue.length - r.completed - 1;
+          const failedChanged = r.changes.some((c) => c.step === r.completed);
+          const headline =
+            r.changes.length === 0
+              ? "The change failed. Nothing on the disk was changed."
+              : r.completed === 0
+                ? "The change failed part-way. Some of it was already done (see below)."
+                : `Stopped after ${r.completed} of ${queue.length} changes.${failedChanged ? " The step that failed had already changed the disk (see below)." : ""}`;
           dialog.setBody(
             h("ol", { class: "steps" }, ...items),
-            h("p", { class: "result bad" }, r.completed === 0 ? "The change failed. Nothing was changed." : `Stopped after ${r.completed} of ${queue.length} changes.`),
+            h("p", { class: "result bad" }, headline),
+            changed,
+            ...notes,
             r.needsAdmin ? h("p", {}, ADMIN_HELP) : null,
             notRun > 0 ? h("p", { class: "muted" }, `The ${notRun === 1 ? "next change was" : `${notRun} later changes were`} not run and ${notRun === 1 ? "has" : "have"} been removed from the queue.`) : null,
             h("p", { class: "muted" }, "The disks are scanned again so you see their real state."),
@@ -859,12 +997,14 @@ export function applyChanges(opts: {
           dialog.setBody(
             h("ol", { class: "steps" }, ...items),
             h("p", { class: "result ok" }, queue.length === 1 ? "The change was applied." : `All ${queue.length} changes were applied.`),
+            changed,
+            ...notes,
           );
         }
       })
       .catch((e) => {
         // Refused before anything ran (e.g. the disk changed since planning).
-        dialog.setBody(h("p", { class: "result bad" }, "Nothing was applied."), h("p", { class: "error-text" }, String(e)));
+        dialog.setBody(h("p", { class: "result bad" }, "Nothing was applied. Nothing on the disk was changed."), h("p", { class: "error-text" }, String(e)));
       })
       .finally(() => {
         void stop.then((f) => f());

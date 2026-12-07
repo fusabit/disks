@@ -348,7 +348,12 @@ function resizeInfoOf(d: Disk, partition: string): ResizeInfo | null {
 /** Resize… is offered: the range is known and not empty, or it can be read
  *  first (a physical disk only root can read). */
 function canOfferResize(info: ResizeInfo | null): boolean {
-  return !!info && (info.needsAdmin || (!info.reason && info.min < info.max));
+  return !!info && (info.needsAdmin || (!info.reason && (info.min < info.max || canMoveLeft(info))));
+}
+
+/** There is free space before the partition and it can move into it. */
+function canMoveLeft(info: ResizeInfo): boolean {
+  return !info.moveReason && info.minStart < info.start;
 }
 
 function pendingCount(diskId: string): number {
@@ -587,19 +592,25 @@ function formatPartition(d: Disk, row: Row): void {
 
 /** Queue a resize. A resize of the same partition that was the last queued
  *  change is replaced, so dragging back and forth leaves one item. */
-function resizeOp(d: Disk, part: Partition, size: number): { base: Operation[]; op: Operation; replace: boolean } {
+function resizeOp(d: Disk, part: Partition, size: number, start?: number): { base: Operation[]; op: Operation; replace: boolean } {
   const last = queue[queue.length - 1];
   const replace = last?.kind === "resizePartition" && last.disk === d.id && last.partition === part.id;
   const base = replace ? queue.slice(0, -1) : queue;
-  return { base, op: { kind: "resizePartition", disk: d.id, partition: part.id, offset: part.offset, size }, replace };
+  // A queued move that is replaced keeps its new start unless a new one
+  // is given.
+  const kept = replace && last.kind === "resizePartition" ? last.newStart : undefined;
+  const newStart = start ?? kept ?? null;
+  const op: Operation = { kind: "resizePartition", disk: d.id, partition: part.id, offset: part.offset, size };
+  if (newStart != null && newStart !== part.offset) op.newStart = newStart;
+  return { base, op, replace };
 }
 
-async function queueResize(d: Disk, part: Partition, size: number): Promise<string | null> {
-  const { base, op, replace } = resizeOp(d, part, size);
+async function queueResize(d: Disk, part: Partition, size: number, start?: number): Promise<string | null> {
+  const { base, op, replace } = resizeOp(d, part, size, start);
   const next = await api.plan([...base, op]);
   if (next.error) {
     // Dragged back to where it was before the queued resize: drop that item.
-    if (replace && next.error.message === "The partition already has this size.") {
+    if (replace && next.error.message === "The partition already has this size and place.") {
       queue = base;
       await replan();
       render();
@@ -623,16 +634,16 @@ function resizePartition(d: Disk, row: Row): void {
     void readThenResize(d, part);
     return;
   }
-  if (!info || info.reason || info.min >= info.max) return;
+  if (!canOfferResize(info) || !info) return;
   resizeDialog({
     disk: d,
     part,
     info,
-    tryResize: (size) => {
-      const { base, op } = resizeOp(d, part, size);
+    tryResize: (start, size) => {
+      const { base, op } = resizeOp(d, part, size, start);
       return api.plan([...base, op]);
     },
-    submit: (size) => queueResize(d, part, size),
+    submit: ({ start, size }) => queueResize(d, part, size, start),
   });
 }
 
@@ -905,8 +916,120 @@ function renderMap(d: Disk, key: string | null): HTMLElement {
       if (!info || info.reason || info.min >= info.max) continue;
       segs[i].after(divider(d, map, left, right, info, segs[i], segs[i + 1]));
     }
+    // And between free space and a partition that can move into it.
+    for (let i = rows.length - 2; i >= 0; i--) {
+      const [free, right] = [rows[i], rows[i + 1]];
+      if (free.kind !== "free" || right.kind !== "existing" || !right.part) continue;
+      const info = resizeInfoOf(d, right.key);
+      if (!info || info.reason || !canMoveLeft(info)) continue;
+      segs[i].after(startDivider(d, map, free, right, info, segs[i], segs[i + 1]));
+    }
   }
   return map;
+}
+
+/** The left edge of a partition with free space before it: drag (or arrow
+ *  keys) to move its start; its end stays, so it grows or shrinks.
+ *  Releasing only queues the change (a move: its data will be copied). */
+function startDivider(d: Disk, map: HTMLElement, free: Row, right: Row, info: ResizeInfo, freeEl: HTMLElement, rightEl: HTMLElement): HTMLElement {
+  const part = right.part!;
+  const end = info.start + info.current;
+  const total = free.size + right.size;
+  const MIB = 1048576;
+  const step = Math.max(MIB, Math.round(snapStep(d.size) / MIB) * MIB);
+  const lo = info.minStart;
+  const hi = end - info.min;
+  const snap = (s: number) => {
+    if (Math.abs(s - info.start) < step / 2) return info.start;
+    if (s - lo < step / 2) return lo;
+    return Math.min(hi, Math.max(lo, Math.round(s / step) * step));
+  };
+  const el = h("div", {
+    class: "map-divider",
+    role: "separator",
+    tabindex: "0",
+    "aria-orientation": "vertical",
+    "aria-label": `Move the start of ${right.name}`,
+    "aria-valuemin": String(lo),
+    "aria-valuemax": String(hi),
+    "aria-valuenow": String(info.start),
+    "aria-valuetext": `${formatBytes(info.current)}`,
+    "data-start-for": right.key,
+    title: `Drag to move the start of ${right.name} into the free space before it (its data is copied)`,
+  });
+  let start = info.start;
+  let tip: HTMLElement | null = null;
+  const show = (s: number, x: number, y: number) => {
+    start = s;
+    const size = end - s;
+    const gap = Math.max(0, total - size);
+    rightEl.style.flexGrow = String(size);
+    freeEl.style.flexGrow = String(gap);
+    const sz = rightEl.querySelector(".seg-size");
+    if (sz) sz.textContent = `${formatBytes(size)} · ${right.name}`;
+    const fz = freeEl.querySelector(".seg-size");
+    if (fz) fz.textContent = formatBytes(gap);
+    el.setAttribute("aria-valuenow", String(s));
+    el.setAttribute("aria-valuetext", formatBytes(size));
+    tip ??= document.body.appendChild(h("div", { class: "map-tip", role: "status" }));
+    tip.textContent = `${right.name}: ${formatBytes(size)}${s !== info.start ? " (moved: data is copied)" : ""}`;
+    tip.style.left = `${x}px`;
+    tip.style.top = `${y}px`;
+  };
+  const commit = () => {
+    tip?.remove();
+    tip = null;
+    el.classList.remove("dragging");
+    if (start === info.start) return;
+    void queueResize(d, part, end - start, start).then((err) => {
+      if (err) {
+        alertDialog("Can't move this partition", err);
+        render();
+      } else {
+        detailEl.querySelector<HTMLElement>(`.map-divider[data-start-for="${CSS.escape(right.key)}"]`)?.focus();
+      }
+    });
+  };
+  let startX = 0;
+  el.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    el.setPointerCapture(e.pointerId);
+    el.classList.add("dragging");
+    el.focus();
+    startX = e.clientX;
+  });
+  el.addEventListener("pointermove", (e) => {
+    if (!el.hasPointerCapture(e.pointerId)) return;
+    const width = map.getBoundingClientRect().width;
+    const s = snap(info.start + ((e.clientX - startX) / Math.max(width, 1)) * d.size);
+    show(s, e.clientX, el.getBoundingClientRect().top);
+  });
+  el.addEventListener("pointerup", (e) => {
+    if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    commit();
+  });
+  el.addEventListener("keydown", (e) => {
+    const k = step * (e.shiftKey ? 10 : 1);
+    let s: number | null = null;
+    if (e.key === "ArrowRight") s = snap(start + k);
+    else if (e.key === "ArrowLeft") s = snap(start - k);
+    else if (e.key === "Home") s = lo;
+    else if (e.key === "End") s = info.start;
+    if (s == null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const r = el.getBoundingClientRect();
+    show(s, r.left + r.width / 2, r.top);
+  });
+  el.addEventListener("keyup", (e) => {
+    if (["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) commit();
+  });
+  el.addEventListener("blur", () => {
+    tip?.remove();
+    tip = null;
+  });
+  return el;
 }
 
 /** Drag (or arrow keys) to resize; sizes update live, snapping to round MB.

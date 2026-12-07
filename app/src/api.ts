@@ -26,6 +26,10 @@ export interface Progress {
   total: number;
   summary: string;
   state: "running" | "done" | "failed";
+  /** Bytes copied and verified so far while a partition is moved, of
+   *  `bytes` (copy and verification together). */
+  done?: number;
+  bytes?: number;
 }
 
 export function onMenu(cb: (id: string) => void): void {

@@ -169,6 +169,30 @@ pub fn mbr_edit(
     new_sectors: Option<u64>,
     kind: Option<EntryKind>,
 ) -> Result<Vec<u8>, String> {
+    mbr_change(sector0, disk_sectors, start, start, new_sectors, kind)
+}
+
+/// Moves the primary entry that starts at block `start` to `new_start`,
+/// with `sectors` blocks (Move/Resize; the data is copied by the caller).
+/// It must not overlap any other entry, the extended partition included.
+pub fn mbr_move(
+    sector0: &[u8],
+    disk_sectors: u64,
+    start: u64,
+    new_start: u64,
+    sectors: u64,
+) -> Result<Vec<u8>, String> {
+    mbr_change(sector0, disk_sectors, start, new_start, Some(sectors), None)
+}
+
+fn mbr_change(
+    sector0: &[u8],
+    disk_sectors: u64,
+    start: u64,
+    new_start: u64,
+    new_sectors: Option<u64>,
+    kind: Option<EntryKind>,
+) -> Result<Vec<u8>, String> {
     if sector0.len() < 512 || sector0[510] != 0x55 || sector0[511] != 0xAA {
         return Err("the disk has no valid MBR".into());
     }
@@ -194,6 +218,10 @@ pub fn mbr_edit(
     if sectors == 0 {
         return Err("invalid partition size".into());
     }
+    if new_start == 0 || new_start > u32::MAX as u64 {
+        return Err("invalid partition position".into());
+    }
+    let start = new_start;
     let end = start + sectors;
     if end > disk_sectors || end > u32::MAX as u64 + 1 {
         return Err("the partition does not fit on the disk (MBR is limited to 2 TiB)".into());
@@ -206,6 +234,7 @@ pub fn mbr_edit(
     if let Some(k) = kind {
         e[4] = k.mbr_type().ok_or("APFS needs a GPT partition table.")?;
     }
+    e[8..12].copy_from_slice(&(start as u32).to_le_bytes());
     e[12..16].copy_from_slice(&(sectors as u32).to_le_bytes());
     Ok(out)
 }
@@ -493,6 +522,48 @@ pub fn gpt_edit(
     new_last: Option<u64>,
     kind: Option<EntryKind>,
 ) -> Result<GptUpdate, String> {
+    gpt_change(
+        primary_header,
+        entries,
+        backup_header,
+        first,
+        first,
+        new_last,
+        kind,
+    )
+}
+
+/// Moves the entry whose first block is `first` to `new_first..=new_last`
+/// (Move/Resize; the data is copied by the caller). Type, GUIDs, name and
+/// attributes stay; both copies and checksums are updated.
+pub fn gpt_move(
+    primary_header: &[u8],
+    entries: &[u8],
+    backup_header: &[u8],
+    first: u64,
+    new_first: u64,
+    new_last: u64,
+) -> Result<GptUpdate, String> {
+    gpt_change(
+        primary_header,
+        entries,
+        backup_header,
+        first,
+        new_first,
+        Some(new_last),
+        None,
+    )
+}
+
+fn gpt_change(
+    primary_header: &[u8],
+    entries: &[u8],
+    backup_header: &[u8],
+    first: u64,
+    new_first: u64,
+    new_last: Option<u64>,
+    kind: Option<EntryKind>,
+) -> Result<GptUpdate, String> {
     let h = primary_header;
     let size = u32_at(h, 12) as usize;
     let count = u32_at(h, 80) as usize;
@@ -523,6 +594,10 @@ pub fn gpt_edit(
     }
     let (slot, current_last) = slot.ok_or("no partition starts at that position")?;
     let last = new_last.unwrap_or(current_last);
+    let first = new_first;
+    if first < u64_at(h, 40) {
+        return Err("the partition would start outside the usable area of the disk".into());
+    }
     if last < first || last > u64_at(h, 48) {
         return Err("the partition would end outside the usable area of the disk".into());
     }
@@ -534,6 +609,7 @@ pub fn gpt_edit(
     if let Some(k) = kind {
         e[0..16].copy_from_slice(&k.gpt_type());
     }
+    e[32..40].copy_from_slice(&first.to_le_bytes());
     e[40..48].copy_from_slice(&last.to_le_bytes());
     let entries_crc = crc32(&new_entries[..used]);
     let finish = |hdr: &[u8]| -> Vec<u8> {

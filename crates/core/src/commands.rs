@@ -104,7 +104,9 @@ pub enum Program {
     /// Our own partition-table writer inside `disk-io` (no external
     /// program), with start and size in bytes (see [`crate::table`]):
     /// `add <disk> <GPT|MBR> <start> <size> <kind> <name>` and
-    /// `edit <disk> <GPT|MBR> <start> <new size|-> <kind|->`.
+    /// `edit <disk> <GPT|MBR> <start> <new size|-> <kind|->`, and
+    /// `move <disk> <GPT|MBR> <from> <to> <length> <fat|ntfs|->`: copies a
+    /// partition's data block by block (verified), then moves its entry.
     PartitionTable,
     /// A tool bundled in the app; `disk-io` finds it inside the bundle.
     Bundled(FsTool),
@@ -183,6 +185,12 @@ pub fn device_target(arg: &str) -> Option<&str> {
 
 /// Stands for "the partition that starts at `offset`", resolved at Apply
 /// time after a rescan (identifiers change when the table changes).
+/// The partition number in an identifier (`disk4s3` → 3).
+pub fn partition_number(id: &str) -> Option<u32> {
+    let (_, n) = id.strip_prefix("disk")?.split_once('s')?;
+    n.parse().ok()
+}
+
 pub fn offset_placeholder(offset: u64) -> String {
     format!("{OFFSET_PLACEHOLDER}{offset}>")
 }
@@ -242,6 +250,108 @@ impl ToolCommand {
                 *a = a.replace(&ph, id);
             }
         }
+    }
+
+    /// What this command changed on the disk, in plain words, once it has
+    /// run successfully; `None` for commands that change nothing on it
+    /// (checks, unmounting, mounting). Used for the report after Apply,
+    /// which lists every change also when a later command failed.
+    pub fn change(&self) -> Option<String> {
+        if !self.writes {
+            return None;
+        }
+        let a: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        let size = |s: &str| {
+            s.trim_end_matches('B')
+                .parse::<u64>()
+                .map_or(s.to_string(), crate::units::format_bytes)
+        };
+        let dev = |d: &str| device_target(d).unwrap_or(d).to_string();
+        let last = a.last().copied().unwrap_or("");
+        let text = match (self.program, a.as_slice()) {
+            (Program::Diskutil, ["unmountDisk" | "unmount" | "mount" | "mountDisk", ..]) => {
+                return None
+            }
+            (Program::Diskutil, ["eraseVolume", "free", _, p]) => format!("deleted partition {p}"),
+            (Program::Diskutil, ["eraseVolume", fs, _, p]) => {
+                format!("erased {p} and formatted it as {fs}")
+            }
+            (Program::Diskutil, ["addPartition", after, fs, _, sz]) => {
+                format!("added a {fs} partition of {} after {after}", size(sz))
+            }
+            (Program::Diskutil, ["apfs", "deleteContainer", c, ..]) => {
+                format!("deleted APFS container {c}")
+            }
+            (Program::Diskutil, ["apfs", "resizeContainer", p, sz]) => {
+                format!("resized APFS container {p} to {}", size(sz))
+            }
+            (Program::Diskutil, ["resizeVolume", p, sz]) => format!("resized {p} to {}", size(sz)),
+            (Program::Diskutil, ["repairVolume", p]) => format!("repaired {p}"),
+            (Program::Diskutil, ["repairDisk", d]) => format!("repaired the partition map of {d}"),
+            (Program::Diskutil, ["eraseDisk" | "partitionDisk", d, ..]) => {
+                format!("erased {d} and wrote a new partition table")
+            }
+            (Program::PartitionTable, ["add", d, _, start, sz, ..]) => format!(
+                "added a partition table entry on {d} at byte {start} ({})",
+                size(sz)
+            ),
+            (Program::PartitionTable, ["edit", d, _, start, sz, kind]) => {
+                let mut what = Vec::new();
+                if *sz != "-" {
+                    what.push(format!("size {}", size(sz)));
+                }
+                if *kind != "-" {
+                    what.push(format!("type {kind}"));
+                }
+                format!(
+                    "changed the partition table entry on {d} at byte {start}: {}",
+                    what.join(", ")
+                )
+            }
+            (Program::PartitionTable, ["move", d, _, from, to, len, _]) => format!(
+                "moved a partition on {d} ({}) from byte {from} to byte {to}: data copied and verified, table entry updated",
+                size(len)
+            ),
+            (Program::Bundled(FsTool::Mke2fs), _) => {
+                format!("made an ext4 file system on {}", dev(last))
+            }
+            (Program::Bundled(FsTool::Mkntfs), _) => {
+                format!("made an NTFS file system on {}", dev(last))
+            }
+            (Program::Bundled(FsTool::E2fsck), _) => {
+                format!("checked and fixed the ext file system on {}", dev(last))
+            }
+            (Program::Bundled(FsTool::Resize2fs), [d]) => {
+                format!("grew the ext file system on {} to fill its partition", dev(d))
+            }
+            (Program::Bundled(FsTool::Resize2fs), [d, sz]) => format!(
+                "resized the ext file system on {} to {}",
+                dev(d),
+                size(&(sz.trim_end_matches('K').parse::<u64>().unwrap_or(0) * 1024).to_string())
+            ),
+            (Program::Bundled(FsTool::Ntfsresize), _) => match a.iter().position(|x| *x == "-s") {
+                Some(i) => format!(
+                    "resized the NTFS file system on {} to {}",
+                    dev(last),
+                    size(a.get(i + 1).copied().unwrap_or(""))
+                ),
+                None => format!("grew the NTFS file system on {} to fill its partition", dev(last)),
+            },
+            (Program::Bundled(FsTool::Ntfsfix), _) => format!(
+                "checked the NTFS file system on {} and marked it clean",
+                dev(last)
+            ),
+            (Program::Bundled(FsTool::Fatresize), _) => match a.iter().position(|x| *x == "-s") {
+                Some(i) => format!(
+                    "resized the FAT file system on {} to {}",
+                    dev(last),
+                    size(a.get(i + 1).copied().unwrap_or(""))
+                ),
+                None => format!("resized the FAT file system on {}", dev(last)),
+            },
+            _ => format!("ran {}", self.display()),
+        };
+        Some(text)
     }
 
     /// Shell-style rendering for dry runs and logs, e.g.
@@ -580,7 +690,6 @@ pub fn for_operation(
                         ),
                     ];
                     cmds.extend(make);
-                    cmds.push(ToolCommand::new(id, true, &["mountDisk", id]).optional());
                     return Ok(cmds);
                 }
             };
@@ -637,7 +746,6 @@ pub fn for_operation(
                     start,
                     block_of(d),
                 ));
-                cmds.push(ToolCommand::new(id, true, &["mountDisk", id]).optional());
                 return Ok(cmds);
             }
             match container_of(d, partition) {
@@ -668,6 +776,18 @@ pub fn for_operation(
         }
 
         Operation::ResizePartition {
+            partition,
+            size,
+            new_start: Some(to),
+            ..
+        } if d
+            .partitions
+            .iter()
+            .any(|p| p.id == *partition && p.offset.is_some_and(|o| o != *to)) =>
+        {
+            move_commands(d, before, partition, *size, *to)
+        }
+        Operation::ResizePartition {
             partition, size, ..
         } if is_ext(fs_of(d, partition)) || fs_of(d, partition) == crate::FsKind::Ntfs => {
             let p = d
@@ -683,7 +803,6 @@ pub fn for_operation(
             let scheme = disk_scheme(d)?;
             let unmount = ToolCommand::new(id, true, &["unmountDisk", id]);
             let table = table_edit(d, scheme, start, Some(size), None);
-            let mount = ToolCommand::new(id, true, &["mountDisk", id]).optional();
             let ext = is_ext(p.fs);
             let fsck = |dev: &str| ToolCommand {
                 ok_exit: &[0, 1],
@@ -721,7 +840,6 @@ pub fn for_operation(
                     cmds.push(ntfs_resize(&dev, None));
                     cmds.push(ntfs_clean(id, &offset_placeholder(start)));
                 }
-                cmds.push(mount);
                 Ok(cmds)
             } else {
                 // Shrink: the file system first, then the entry.
@@ -745,7 +863,6 @@ pub fn for_operation(
                     // backup boot sector at the end of the partition.
                     cmds.push(ntfs_clean(id, &offset_placeholder(start)));
                 }
-                cmds.push(mount);
                 Ok(cmds)
             }
         }
@@ -785,7 +902,6 @@ pub fn for_operation(
                 cmds.push(fatresize(&block_device(partition)));
                 cmds.push(table);
             }
-            cmds.push(ToolCommand::new(id, true, &["mountDisk", id]).optional());
             Ok(cmds)
         }
         Operation::ResizePartition {
@@ -811,7 +927,6 @@ pub fn for_operation(
             // macOS mounts NTFS read-only; it must be unmounted to fix it.
             ToolCommand::new(id, true, &["unmount", p]).optional(),
             ToolCommand::bundled(id, FsTool::Ntfsfix, true, &[&block_device(p)]),
-            ToolCommand::new(id, true, &["mount", p]).optional(),
         ]),
         Operation::Repair {
             partition: Some(p), ..
@@ -829,6 +944,108 @@ pub fn for_operation(
             Ok(vec![cmd])
         }
     }
+}
+
+/// Move/Resize: shrink in place first (if smaller), check the file system
+/// (read-only), copy its data to `to` and move the table entry (one
+/// `move` command in `disk-io`, verified block by block), check the copy,
+/// then grow in place at `to` (if larger).
+fn move_commands(
+    d: &Disk,
+    before: &DiskPreview,
+    partition: &str,
+    size: u64,
+    to: u64,
+) -> Result<Vec<ToolCommand>, String> {
+    let id = d.id.as_str();
+    let p = d
+        .partitions
+        .iter()
+        .find(|p| p.id == partition)
+        .ok_or_else(|| format!("{partition} is not on this disk."))?;
+    let from = p
+        .offset
+        .ok_or_else(|| format!("macOS did not report where {partition} starts."))?;
+    let block = block_of(d);
+    let size = size / block * block;
+    let scheme = disk_scheme(d)?;
+    let tag = match p.fs {
+        crate::FsKind::Fat16 | crate::FsKind::Fat32 => "fat",
+        crate::FsKind::Ntfs => "ntfs",
+        fs if is_ext(fs) || fs == crate::FsKind::HfsPlus => "-",
+        fs => return Err(format!("{} partitions can't be moved.", fs.label())),
+    };
+    // Read-only: a damaged file system is never moved, and the copy is
+    // checked the same way.
+    let check = |target: &str| match p.fs {
+        fs if is_ext(fs) => {
+            ToolCommand::bundled(id, FsTool::E2fsck, false, &["-f", "-n", &device(target)])
+        }
+        crate::FsKind::Ntfs => ToolCommand::bundled(
+            id,
+            FsTool::Ntfsresize,
+            false,
+            &["-f", "-c", "-P", &block_device(target)],
+        ),
+        _ => ToolCommand::new(id, false, &["verifyVolume", target]),
+    };
+    let mut cmds = Vec::new();
+    let mut len = p.size / block * block;
+    if size < len {
+        let shrink = Operation::ResizePartition {
+            disk: id.into(),
+            partition: partition.into(),
+            offset: Some(from),
+            size,
+            new_start: None,
+        };
+        cmds.extend(for_operation(&shrink, d, before)?);
+        len = size;
+    }
+    let source = if cmds.is_empty() {
+        partition.to_string()
+    } else {
+        offset_placeholder(from)
+    };
+    cmds.push(ToolCommand::new(id, true, &["unmountDisk", id]));
+    cmds.push(check(&source));
+    cmds.push(ToolCommand::table(
+        id,
+        &[
+            "move",
+            id,
+            scheme,
+            &from.to_string(),
+            &to.to_string(),
+            &len.to_string(),
+            tag,
+        ],
+    ));
+    let moved = offset_placeholder(to);
+    cmds.push(check(&moved));
+    if size > len {
+        // Grow at the new place, as if the partition had always been there.
+        let mut d2 = d.clone();
+        let q = d2
+            .partitions
+            .iter_mut()
+            .find(|q| q.id == partition)
+            .expect("found above");
+        q.id = moved.clone();
+        q.offset = Some(to);
+        q.size = len;
+        let grow = Operation::ResizePartition {
+            disk: id.into(),
+            partition: moved.clone(),
+            offset: Some(to),
+            size,
+            new_start: None,
+        };
+        cmds.extend(for_operation(&grow, &d2, before)?);
+    } else if p.fs == crate::FsKind::Ntfs {
+        cmds.push(ntfs_clean(id, &moved));
+    }
+    Ok(cmds)
 }
 
 /// Read-only check of a partition (its file system) or of the whole disk
@@ -887,6 +1104,13 @@ pub fn fs_limits(d: &Disk, partition: &str) -> Option<ToolCommand> {
     } else {
         None
     }
+}
+
+/// Mounts one partition again after Apply (only partitions that were
+/// mounted before, or are new). Optional: macOS can't mount every file
+/// system.
+pub fn mount_partition(disk: &str, partition: &str) -> ToolCommand {
+    ToolCommand::new(disk, true, &["mount", partition]).optional()
 }
 
 /// Read-only: the NTFS volume label (`ntfslabel <device>` prints it).

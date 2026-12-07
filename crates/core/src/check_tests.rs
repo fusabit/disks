@@ -234,3 +234,18 @@ fn permission_failures_are_never_reported_as_corruption() {
     assert!(!says_no_permission(VERIFY_BROKEN));
     assert!(!says_no_permission(E2FSCK_BROKEN));
 }
+
+/// What ntfsfix printed on the USB stick when macOS had remounted it.
+const NTFSFIX_BUSY: &str =
+    "Error opening '/dev/disk6s1': Resource busy\nVolume is corrupt. You should run chkdsk.";
+
+#[test]
+fn a_busy_device_is_never_reported_as_damage() {
+    assert!(says_busy(NTFSFIX_BUSY));
+    assert_eq!(volume_status(false, NTFSFIX_BUSY), CheckStatus::NotChecked);
+    assert_eq!(
+        message_for(CheckStatus::NotChecked, NTFSFIX_BUSY),
+        NOT_CHECKED_BUSY
+    );
+    assert!(!says_busy(VERIFY_BROKEN));
+}

@@ -76,6 +76,11 @@ fn verify_item(d: &Disk, partition: Option<&Partition>, policy: Policy) -> check
             check::NOT_CHECKED_PERMISSION.into(),
             output,
         ),
+        Err(ToolError::Busy { output, .. }) => (
+            check::CheckStatus::NotChecked,
+            check::NOT_CHECKED_BUSY.into(),
+            output,
+        ),
         Err(e) => (
             check::CheckStatus::NotChecked,
             format!("Not checked: {e}"),

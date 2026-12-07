@@ -4,14 +4,99 @@
 //! found again by where it starts (macOS renumbers identifiers when a table
 //! changes), protection is assessed again, and the single step is planned
 //! again by `core`. The first failure stops the run.
+//!
+//! For the whole run, macOS is kept from mounting the partitions of the
+//! disks being changed (DiskArbitration declines it; see
+//! `fusabit_platform::macos::mount_guard`): after a table write macOS
+//! re-reads the table and would otherwise mount a partition between two
+//! commands, which then fail with "Resource busy". Only while `diskutil`
+//! itself formats, adds or resizes (it mounts what it made) are mounts let
+//! through. At the end, partitions that were mounted before the run, and
+//! new ones, are mounted again; a partition whose step failed is not.
 
 use std::collections::BTreeSet;
 
+use fusabit_core::commands::{self, Program, ToolCommand};
 use fusabit_core::ops::{self, Operation, Policy};
-use fusabit_core::{assess, commands, Disk, Inventory};
+use fusabit_core::{assess, Disk, FsKind, Inventory};
 use fusabit_disk_io::tool::{self as diskio, ToolError};
 
 use crate::protocol::{Event, StepState};
+
+const MIB: u64 = 1024 * 1024;
+
+/// Keeps macOS from mounting a disk's partitions while it lives.
+trait Hold {
+    fn allow(&self, allow: bool);
+    fn declined(&self) -> Vec<String>;
+}
+
+#[cfg(target_os = "macos")]
+impl Hold for fusabit_platform::macos::mount_guard::MountGuard {
+    fn allow(&self, allow: bool) {
+        fusabit_platform::macos::mount_guard::MountGuard::allow(self, allow)
+    }
+    fn declined(&self) -> Vec<String> {
+        fusabit_platform::macos::mount_guard::MountGuard::declined(self)
+    }
+}
+
+fn hold(disk: &str) -> Result<Box<dyn Hold>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        fusabit_platform::macos::mount_guard::MountGuard::new(disk)
+            .map(|g| Box::new(g) as Box<dyn Hold>)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = disk;
+        Err("not supported on this system".into())
+    }
+}
+
+/// diskutil commands that mount what they make or need the volume
+/// mounted: mounts are let through while they run.
+fn lets_mount(cmd: &ToolCommand) -> bool {
+    cmd.program == Program::Diskutil
+        && cmd.writes
+        && !matches!(
+            cmd.args.first().map(String::as_str),
+            Some("unmount" | "unmountDisk" | "mount" | "mountDisk")
+        )
+}
+
+/// Where a partition starts, before and after the run.
+fn mounted_starts(inv: &Inventory, allowed: &BTreeSet<String>) -> Vec<(String, u64)> {
+    inv.disks
+        .iter()
+        .filter(|d| allowed.contains(&d.id))
+        .flat_map(|d| {
+            d.partitions.iter().filter_map(move |p| {
+                (p.mount_point.is_some() && p.fs != FsKind::Apfs)
+                    .then_some(())
+                    .and(p.offset)
+                    .map(|o| (d.id.clone(), o))
+            })
+        })
+        .collect()
+}
+
+fn all_starts(inv: &Inventory, allowed: &BTreeSet<String>) -> Vec<(String, u64)> {
+    inv.disks
+        .iter()
+        .filter(|d| allowed.contains(&d.id))
+        .flat_map(|d| {
+            d.partitions
+                .iter()
+                .filter_map(move |p| p.offset.map(|o| (d.id.clone(), o)))
+        })
+        .collect()
+}
+
+fn near(list: &[(String, u64)], disk: &str, offset: u64) -> bool {
+    list.iter()
+        .any(|(d, o)| d == disk && o.abs_diff(offset) < MIB)
+}
 
 /// Runs `ops` (from [`crate::validate::validate`]) on the disks `allowed`.
 /// `scan` is called before every step after the first; `first` is the scan
@@ -26,28 +111,85 @@ pub fn run(
     emit: &mut dyn FnMut(Event),
 ) {
     emit(Event::Started { steps: ops.len() });
+    // Mounted before the run (partition starts), and every start.
+    let mut was_mounted = mounted_starts(&first, allowed);
+    let mut known = all_starts(&first, allowed);
+    let mut holds: Vec<(String, Box<dyn Hold>)> = Vec::new();
+    for disk in allowed {
+        match hold(disk) {
+            Ok(h) => holds.push((disk.clone(), h)),
+            Err(e) => eprintln!("fusabit-helper: can't hold {disk} unmounted: {e}"),
+        }
+    }
+    let allow = |holds: &[(String, Box<dyn Hold>)], disk: &str, yes: bool| {
+        for (d, h) in holds {
+            if d == disk {
+                h.allow(yes);
+            }
+        }
+    };
+    // Partitions moved by earlier steps: (disk, old start, new start).
+    let mut moves: Vec<(String, u64, u64)> = Vec::new();
     let mut current = first;
     let mut completed = 0;
     let mut error = None;
     let mut needs_admin = false;
+    // The partition (disk, start) of the step that failed.
+    let mut failed_at: Option<(String, u64)> = None;
     for (i, queued) in ops.iter().enumerate() {
         emit(Event::Step {
             step: i,
             state: StepState::Running,
         });
+        let mut op = queued.clone();
+        // A partition an earlier step moved is found at its new start.
+        if let Operation::ResizePartition {
+            disk,
+            offset: Some(o),
+            ..
+        }
+        | Operation::DeletePartition {
+            disk,
+            offset: Some(o),
+            ..
+        }
+        | Operation::FormatPartition {
+            disk,
+            offset: Some(o),
+            ..
+        }
+        | Operation::Repair {
+            disk,
+            offset: Some(o),
+            ..
+        } = &mut op
+        {
+            for (d, from, to) in &moves {
+                if d == disk && *o == *from {
+                    *o = *to;
+                }
+            }
+        }
+        let target_start = match &op {
+            Operation::CreatePartition { offset, .. } => Some(*offset),
+            Operation::ResizePartition { offset, .. }
+            | Operation::DeletePartition { offset, .. }
+            | Operation::FormatPartition { offset, .. }
+            | Operation::Repair { offset, .. } => *offset,
+            Operation::NewPartitionTable { .. } => None,
+        };
         let result = (|| -> Result<(), ToolError> {
             let refuse = |m: String| ToolError::Refused(m);
             if i > 0 {
                 current = scan().map_err(refuse)?;
             }
-            let id = queued.disk();
-            if !allowed.contains(id) {
+            let id = op.disk().to_string();
+            if !allowed.contains(&id) {
                 return Err(refuse(format!(
                     "{id} is not one of the disks in the request"
                 )));
             }
-            let mut disk = find(&current, id).map_err(refuse)?;
-            let mut op = queued.clone();
+            let mut disk = find(&current, &id).map_err(refuse)?;
             op.rebind(&disk).map_err(refuse)?;
             let check = ops::plan(&current, std::slice::from_ref(&op), policy);
             if let Some(e) = check.error {
@@ -57,17 +199,49 @@ pub fn run(
                 commands::for_operation(&op, &disk, &ops::current_layout(&disk)).map_err(refuse)?;
             for mut cmd in cmds {
                 if let Some((_, offset)) = cmd.offset_placeholder() {
-                    // A partition an earlier command of this step created:
-                    // wait for macOS to list it, then use its identifier.
-                    let (fresh, new_id) = wait_for_partition(scan, id, offset).map_err(refuse)?;
+                    // A partition an earlier command of this step created
+                    // or moved: wait for macOS to list it, then use its
+                    // identifier.
+                    let (fresh, new_id) = wait_for_partition(scan, &id, offset).map_err(refuse)?;
                     disk = fresh;
                     cmd.resolve_placeholder(offset, &new_id);
                 }
                 emit(Event::Command {
                     command: cmd.display(),
                 });
-                match diskio::run(&cmd, &disk, policy) {
-                    Ok(_) => {}
+                let opens = lets_mount(&cmd);
+                if opens {
+                    allow(&holds, &id, true);
+                }
+                let mut last = 0u64;
+                let out = diskio::run_with_progress(&cmd, &disk, policy, &mut |done, total| {
+                    // About every 1%, and at the end.
+                    if done == total || done - last >= total / 100 {
+                        last = done;
+                        emit(Event::Progress {
+                            step: i,
+                            done,
+                            total,
+                        });
+                    }
+                });
+                if opens {
+                    allow(&holds, &id, false);
+                }
+                match out {
+                    Ok(out) if !out.success && !cmd.writes && !cmd.optional => {
+                        // A read-only check before (or after) a change
+                        // found problems: stop here.
+                        return Err(ToolError::Failed {
+                            command: cmd.display(),
+                            output: out.text(),
+                        });
+                    }
+                    Ok(_) => {
+                        if let Some(change) = cmd.change() {
+                            emit(Event::Changed { step: i, change });
+                        }
+                    }
                     Err(e) if cmd.optional => {
                         eprintln!("fusabit-helper: optional command failed: {e}");
                     }
@@ -79,6 +253,22 @@ pub fn run(
         match result {
             Ok(()) => {
                 completed += 1;
+                if let Operation::ResizePartition {
+                    disk,
+                    offset: Some(from),
+                    new_start: Some(to),
+                    ..
+                } = &op
+                {
+                    if from != to {
+                        moves.push((disk.clone(), *from, *to));
+                        for (d, o) in was_mounted.iter_mut().chain(known.iter_mut()) {
+                            if d == disk && o.abs_diff(*from) < MIB {
+                                *o = *to;
+                            }
+                        }
+                    }
+                }
                 emit(Event::Step {
                     step: i,
                     state: StepState::Done,
@@ -91,15 +281,80 @@ pub fn run(
                 });
                 needs_admin = matches!(e, ToolError::NeedsAdmin { .. });
                 error = Some(e.to_string());
+                failed_at = target_start.map(|o| (op.disk().to_string(), o));
                 break;
             }
         }
     }
+    for (disk, h) in &holds {
+        let declined = h.declined();
+        if !declined.is_empty() {
+            eprintln!(
+                "fusabit-helper: kept {disk} unmounted; declined mounts of {}",
+                declined.join(", ")
+            );
+        }
+    }
+    drop(holds);
+    remount(
+        allowed,
+        policy,
+        scan,
+        &was_mounted,
+        &known,
+        failed_at.as_ref(),
+        emit,
+    );
     emit(Event::Finished {
         completed,
         error,
         needs_admin,
     });
+}
+
+/// Mounts again what was mounted before the run, and new partitions, but
+/// not the partition of a failed step (its file system may be half
+/// changed; it is left for the user to check).
+fn remount(
+    allowed: &BTreeSet<String>,
+    policy: Policy,
+    scan: &dyn Fn() -> Result<Inventory, String>,
+    was_mounted: &[(String, u64)],
+    known: &[(String, u64)],
+    failed_at: Option<&(String, u64)>,
+    emit: &mut dyn FnMut(Event),
+) {
+    let Ok(inv) = scan() else {
+        return;
+    };
+    for d in inv.disks.iter().filter(|d| allowed.contains(&d.id)) {
+        let Ok(disk) = find(&inv, &d.id) else {
+            continue;
+        };
+        for p in &disk.partitions {
+            let Some(o) = p.offset else { continue };
+            if p.mount_point.is_some() || matches!(p.fs, FsKind::Apfs | FsKind::Unallocated) {
+                continue;
+            }
+            let wanted = near(was_mounted, &d.id, o) || !near(known, &d.id, o);
+            if !wanted {
+                continue;
+            }
+            if failed_at.is_some_and(|(fd, fo)| fd == &d.id && fo.abs_diff(o) < MIB) {
+                emit(Event::Note {
+                    message: format!(
+                        "{} was left unmounted because its step failed. Check it for errors before using it.",
+                        p.id
+                    ),
+                });
+                continue;
+            }
+            let cmd = commands::mount_partition(&d.id, &p.id);
+            if let Err(e) = diskio::run(&cmd, &disk, policy) {
+                eprintln!("fusabit-helper: could not mount {} again: {e}", p.id);
+            }
+        }
+    }
 }
 
 /// The disk from a scan, with protection assessed again here.
@@ -124,7 +379,6 @@ fn wait_for_partition(
     disk: &str,
     offset: u64,
 ) -> Result<(Disk, String), String> {
-    const MIB: u64 = 1024 * 1024;
     for attempt in 0..20 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -143,6 +397,6 @@ fn wait_for_partition(
         }
     }
     Err(format!(
-        "macOS did not list the new partition on {disk} (at byte {offset}). Nothing more was changed; rescan to see the disk as it is."
+        "macOS did not list the partition on {disk} at byte {offset}. Rescan to see the disk as it is."
     ))
 }

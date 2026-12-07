@@ -136,6 +136,7 @@ fn resize(p: &str, size: u64) -> Operation {
         partition: p.into(),
         offset: None,
         size,
+        new_start: None,
     }
 }
 
@@ -284,7 +285,6 @@ fn free_space_before_the_first_partition_is_written_directly() {
             "diskutil unmountDisk disk5",
             "fusabit-write-table add disk5 GPT 1048576 99999744 basic X",
             "diskutil eraseVolume ExFAT X <partition at byte 1048576>",
-            "diskutil mountDisk disk5",
         ]
     );
 }
@@ -572,7 +572,7 @@ fn resize_limits_are_enforced() {
     );
     assert_eq!(
         e(&[resize("disk5s1", 600_813_568)]),
-        "The partition already has this size."
+        "The partition already has this size and place."
     );
     assert_eq!(
         e(&[resize("disk5s2", 300_000_000)]),
@@ -1073,4 +1073,119 @@ fn empty_names_show_in_the_summary_and_the_commands() {
         "{}",
         f.steps[0].summary
     );
+}
+
+fn move_to(p: &str, start: u64, size: u64) -> Operation {
+    Operation::ResizePartition {
+        disk: "disk5".into(),
+        partition: p.into(),
+        offset: None,
+        size,
+        new_start: Some(start),
+    }
+}
+
+/// disk5s2 deleted: free space before the ext4 partition disk5s3.
+fn ext4_after_free_space() -> (Disk, Vec<Operation>) {
+    let mut d = test_image();
+    d.partitions[2].fs = FsKind::Ext4;
+    d.partitions[2].resize_limits = Some(ResizeLimits {
+        min: 50 * MIB,
+        max: 0,
+    });
+    (d, vec![delete("disk5s2")])
+}
+
+#[test]
+fn a_partition_moves_left_into_free_space_before_it() {
+    let (d, mut ops) = ext4_after_free_space();
+    let p = plan(&inv(vec![d.clone()]), &ops, RELEASE);
+    let info = p.previews[0]
+        .resize
+        .iter()
+        .find(|r| r.partition == "disk5s3")
+        .unwrap();
+    assert_eq!(info.start, 1_099_956_224);
+    assert_eq!(
+        info.min_start, 600_834_048,
+        "the start of the free space, on a MiB"
+    );
+    assert!(info.max_end > info.start + info.current);
+    assert_eq!(info.move_reason, None);
+
+    // Move left and grow over the whole span.
+    let size = info.max_end - info.min_start;
+    ops.push(move_to("disk5s3", info.min_start, size));
+    let p = plan(&inv(vec![d.clone()]), &ops, RELEASE);
+    assert!(p.error.is_none(), "{:?}", p.error);
+    let s = &p.steps[1].summary;
+    assert!(
+        s.contains("move partition") && s.contains("to the left") && s.contains("grow"),
+        "{s}"
+    );
+    let r = p.previews[0]
+        .regions
+        .iter()
+        .find(|r| matches!(&r.content, RegionContent::Existing { partition } if partition == "disk5s3"))
+        .unwrap();
+    assert_eq!((r.offset, r.size), (info.min_start, size));
+
+    // Move only: same size, free space after it.
+    let mut only = ops[..1].to_vec();
+    only.push(move_to("disk5s3", info.min_start, 399_507_456));
+    let p = plan(&inv(vec![d.clone()]), &only, RELEASE);
+    assert!(p.error.is_none(), "{:?}", p.error);
+    assert!(!p.steps[1].summary.contains("grow"));
+    let free = free_regions(&p.previews[0]);
+    assert!(free.iter().any(|&(o, _)| o == info.min_start + 399_507_456));
+}
+
+#[test]
+fn moves_are_checked() {
+    let (d, ops) = ext4_after_free_space();
+    let with = |op: Operation| {
+        let mut all = ops.clone();
+        all.push(op);
+        plan(&inv(vec![d.clone()]), &all, RELEASE)
+    };
+    // Not on a whole MiB, before the free space, past the end, too small.
+    assert!(err(&with(move_to("disk5s3", 600_834_048 + 4096, 300 * MIB))).contains("whole MiB"));
+    assert!(err(&with(move_to("disk5s3", 500 * MIB, 300 * MIB))).contains("earliest"));
+    assert!(err(&with(move_to("disk5s3", 600_834_048, DISK_SIZE))).contains("At most"));
+    assert!(err(&with(move_to("disk5s3", 600_834_048, 10 * MIB))).contains("smallest"));
+    // No free space before it.
+    let p = plan(
+        &inv(vec![d.clone()]),
+        &[move_to("disk5s3", 600_834_048, 300 * MIB)],
+        RELEASE,
+    );
+    assert!(
+        err(&p).contains("no free space right before"),
+        "{}",
+        err(&p)
+    );
+    // APFS can't move, exFAT can't even resize.
+    let mut d2 = test_image();
+    d2.partitions[0].resize_limits = Some(ResizeLimits {
+        min: 34_393_292,
+        max: 600_813_568,
+    });
+    let p = plan(&inv(vec![d2]), &[], RELEASE);
+    assert!(p.previews[0].resize[0]
+        .move_reason
+        .as_deref()
+        .unwrap()
+        .contains("APFS"));
+    // Logical MBR partitions can't move.
+    let mut mbr = d.clone();
+    mbr.scheme = PartitionScheme::Mbr;
+    mbr.partitions[2].id = "disk5s5".into();
+    let p = plan(&inv(vec![mbr]), &[delete("disk5s2")], RELEASE);
+    let info = p.previews[0]
+        .resize
+        .iter()
+        .find(|r| r.partition == "disk5s5")
+        .unwrap();
+    assert!(info.move_reason.as_deref().unwrap().contains("extended"));
+    assert_eq!(info.min_start, info.start);
 }

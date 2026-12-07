@@ -104,7 +104,15 @@ export type Operation =
   | { kind: "deletePartition"; disk: string; partition: string; offset?: number | null }
   | { kind: "repair"; disk: string; partition: string | null; offset?: number | null }
   | { kind: "formatPartition"; disk: string; partition: string; offset?: number | null; fs: NewFs; name: string }
-  | { kind: "resizePartition"; disk: string; partition: string; offset?: number | null; size: number };
+  | {
+      kind: "resizePartition";
+      disk: string;
+      partition: string;
+      offset?: number | null;
+      size: number;
+      /** Move/Resize: the new start in bytes; absent keeps the start. */
+      newStart?: number | null;
+    };
 
 export type RegionContent =
   | { kind: "existing"; partition: string }
@@ -141,6 +149,13 @@ export interface ResizeInfo {
   max: number;
   /** Set when the partition can't be resized. */
   reason: string | null;
+  /** Where it starts now, the earliest start and latest end it may get
+   *  (free space before and after it). */
+  start: number;
+  minStart: number;
+  maxEnd: number;
+  /** Set when it can't be moved (minStart = start then). */
+  moveReason: string | null;
   /** A physical disk only root can read: Resize first reads the partition
    *  through the helper (administrator prompt), then resizes as usual. */
   needsAdmin: boolean;
@@ -189,6 +204,10 @@ export interface ApplyReport {
   needsAdmin: boolean;
   /** The administrator prompt was cancelled; nothing ran. */
   cancelled: boolean;
+  /** Every change made, in order, also when a later step failed. Empty:
+   *  nothing on the disk was changed. */
+  changes: { step: number; summary: string; change: string }[];
+  notes: string[];
 }
 
 export interface AppInfo {

@@ -272,6 +272,20 @@ struct Progress {
     summary: String,
     /// "running", "done" or "failed"
     state: &'static str,
+    /// Bytes copied and verified so far while a partition is moved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    done: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<u64>,
+}
+
+/// One change the helper made, with the step it belongs to.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Change {
+    step: usize,
+    summary: String,
+    change: String,
 }
 
 #[derive(Serialize, Default)]
@@ -287,6 +301,11 @@ struct ApplyReport {
     needs_admin: bool,
     /// The administrator prompt was cancelled; nothing ran.
     cancelled: bool,
+    /// Every change made, in order: also those of a step that failed
+    /// later. Empty means nothing on the disk was changed.
+    changes: Vec<Change>,
+    /// Things to know after the run (e.g. a partition left unmounted).
+    notes: Vec<String>,
 }
 
 /// Run the queue, in order, after the user confirmed. Rescans before each
@@ -354,6 +373,11 @@ fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
     };
 
     let total = plan.steps.len();
+    let summary_of = |step: usize| {
+        plan.steps
+            .get(step)
+            .map_or(String::new(), |s| s.summary.clone())
+    };
     let mut on_event = |ev: &Event| match ev {
         Event::Step { step, state } => {
             let _ = app.emit(
@@ -361,19 +385,41 @@ fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
                 Progress {
                     step: *step,
                     total,
-                    summary: plan
-                        .steps
-                        .get(*step)
-                        .map_or(String::new(), |s| s.summary.clone()),
+                    summary: summary_of(*step),
                     state: match state {
                         StepState::Running => "running",
                         StepState::Done => "done",
                         StepState::Failed => "failed",
                     },
+                    done: None,
+                    bytes: None,
+                },
+            );
+        }
+        Event::Progress {
+            step,
+            done,
+            total: bytes,
+        } => {
+            let _ = app.emit(
+                "apply-progress",
+                Progress {
+                    step: *step,
+                    total,
+                    summary: summary_of(*step),
+                    state: "running",
+                    done: Some(*done),
+                    bytes: Some(*bytes),
                 },
             );
         }
         Event::Command { command } => report.commands.push(command.clone()),
+        Event::Changed { step, change } => report.changes.push(Change {
+            step: *step,
+            summary: summary_of(*step),
+            change: change.clone(),
+        }),
+        Event::Note { message } => report.notes.push(message.clone()),
         _ => {}
     };
     let outcome = helper_client::run(&request, launch, &prompt, &mut on_event);
@@ -395,8 +441,14 @@ fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
             report.cancelled = true;
             Ok(report)
         }
-        helper_client::Outcome::Refused(m) => Err(m),
-        helper_client::Outcome::Failed(m) => Err(m),
+        helper_client::Outcome::Refused(m) if report.changes.is_empty() => Err(m),
+        helper_client::Outcome::Failed(m) if report.changes.is_empty() => Err(m),
+        // The helper changed something and then ended without a normal
+        // report: show the error together with what was changed.
+        helper_client::Outcome::Refused(m) | helper_client::Outcome::Failed(m) => {
+            report.error = Some(m);
+            Ok(report)
+        }
     }
 }
 

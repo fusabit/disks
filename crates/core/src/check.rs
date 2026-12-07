@@ -62,7 +62,7 @@ fn says_unsupported(output: &str) -> bool {
 pub fn disk_status(success: bool, output: &str) -> CheckStatus {
     if success {
         CheckStatus::Ok
-    } else if says_unsupported(output) || says_no_permission(output) {
+    } else if says_unsupported(output) || says_no_permission(output) || says_busy(output) {
         CheckStatus::NotChecked
     } else {
         CheckStatus::Problems
@@ -82,6 +82,16 @@ pub fn says_no_permission(output: &str) -> bool {
     .iter()
     .any(|t| lower.contains(t))
 }
+
+/// The check could not open the device because it was in use ("Resource
+/// busy"). Never a sign of damage either.
+pub fn says_busy(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    lower.contains("resource busy") || lower.contains("device busy")
+}
+
+pub const NOT_CHECKED_BUSY: &str =
+    "Not checked: the partition was in use (Resource busy). This is not a sign of damage; try again.";
 
 pub const NOT_CHECKED_PERMISSION: &str =
     "Not checked: administrator rights are needed to read this disk.";
@@ -203,6 +213,7 @@ pub fn table_item(problems: &[String], what_was_checked: &str) -> CheckItem {
 pub fn message_for(status: CheckStatus, output: &str) -> String {
     match status {
         CheckStatus::Ok => NO_PROBLEMS.into(),
+        CheckStatus::NotChecked if says_busy(output) => NOT_CHECKED_BUSY.into(),
         CheckStatus::NotChecked if says_no_permission(output) => NOT_CHECKED_PERMISSION.into(),
         CheckStatus::NotChecked => NOT_CHECKED_FS.into(),
         CheckStatus::Problems => last_error_line(output)

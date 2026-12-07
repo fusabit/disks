@@ -204,13 +204,18 @@ pub enum Operation {
         fs: NewFs,
         name: String,
     },
-    /// Grow or shrink a partition; its start stays where it is.
+    /// Grow or shrink a partition, and move it when `new_start` is set
+    /// (Move/Resize, like GParted): its data is copied block by block to
+    /// the new start, into free space before or after it.
     ResizePartition {
         disk: String,
         partition: String,
         #[serde(default)]
         offset: Option<u64>,
         size: u64,
+        /// The new start in bytes; `None` keeps the start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_start: Option<u64>,
     },
 }
 
@@ -404,6 +409,13 @@ pub struct ResizeInfo {
     pub min: u64,
     pub max: u64,
     pub reason: Option<String>,
+    /// Where the partition starts now, and the earliest start and latest
+    /// end it may get (free space before and after it). `min_start` =
+    /// `start` when it can't be moved (`move_reason` says why).
+    pub start: u64,
+    pub min_start: u64,
+    pub max_end: u64,
+    pub move_reason: Option<String>,
     /// The limits can't be read without administrator rights (a physical
     /// disk): the app reads them through the helper when the user asks to
     /// resize, then plans again.
@@ -613,8 +625,48 @@ fn resize_unsupported(fs: FsKind) -> Option<String> {
     }
 }
 
-/// (current, min, max) for resizing `id` in the simulated layout.
-fn resize_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(u64, u64, u64), String> {
+/// Why a partition can't be moved (Move/Resize), if it can't. Moving
+/// copies its data block by block through `disk-io`; the file system must
+/// not store where its partition starts (or we fix the copy: FAT's and
+/// NTFS's "hidden sectors").
+fn move_unsupported(d: &Disk, sim: &DiskPreview, id: &str, fs: FsKind) -> Option<String> {
+    match fs {
+        FsKind::HfsPlus | FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 | FsKind::Ntfs => {}
+        FsKind::Fat16 | FsKind::Fat32 => {}
+        FsKind::Apfs => return Some(
+            "APFS containers can't be moved: macOS keeps them in use. They can still be resized."
+                .into(),
+        ),
+        _ => return Some(format!("{} partitions can't be moved.", fs.label())),
+    }
+    if !sim.offsets_known {
+        return Some("macOS did not report where the partitions start.".into());
+    }
+    if sim.scheme == SimScheme::Mbr && commands::partition_number(id).is_some_and(|n| n > 4) {
+        return Some("Partitions inside an extended partition can't be moved yet.".into());
+    }
+    if d.block_size.is_some_and(|b| b > 4096 || MIB % b != 0) {
+        return Some("The disk's block size is not supported for moving.".into());
+    }
+    None
+}
+
+/// How far a partition can be resized and moved in the simulated layout.
+#[derive(Debug, Clone, Copy)]
+struct Range {
+    start: u64,
+    current: u64,
+    min: u64,
+    /// The largest size at the current start.
+    max: u64,
+    min_start: u64,
+    max_end: u64,
+    /// FAT's own largest size, if any.
+    fat_max: Option<u64>,
+}
+
+/// The resize range, with the move range (and why it can't move).
+fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<String>), String> {
     let p = d
         .partitions
         .iter()
@@ -665,30 +717,67 @@ fn resize_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(u64, u64, u64)
         Some(r) if matches!(r.content, RegionContent::Free) => r.size,
         _ => 0,
     };
-    let mut max = current + max_new_partition_size(following);
+    let start = sim.regions[idx].offset;
+    let max_end = start + current + max_new_partition_size(following);
+    let mut max = max_end - start;
+    let mut fat_max = None;
     if commands::is_resizable_fat(p.fs) {
         max = max.min(limits.max.max(current));
+        fat_max = Some(limits.max.max(current));
     }
-    Ok((current, min, max))
-}
-
-fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
-    match resize_range(d, sim, id) {
-        Ok((current, min, max)) => ResizeInfo {
-            partition: id.into(),
+    let move_reason = move_unsupported(d, sim, id, p.fs);
+    let min_start = match idx.checked_sub(1).map(|i| &sim.regions[i]) {
+        Some(r) if move_reason.is_none() && matches!(r.content, RegionContent::Free) => {
+            round_up_mib(r.offset).min(start)
+        }
+        _ => start,
+    };
+    let max_end = if move_reason.is_none() {
+        max_end
+    } else {
+        start + max
+    };
+    Ok((
+        Range {
+            start,
             current,
             min,
             max,
+            min_start,
+            max_end,
+            fat_max,
+        },
+        move_reason,
+    ))
+}
+
+fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
+    match move_range(d, sim, id) {
+        Ok((r, move_reason)) => ResizeInfo {
+            partition: id.into(),
+            current: r.current,
+            min: r.min,
+            max: r.max,
             reason: None,
+            start: r.start,
+            min_start: r.min_start,
+            max_end: r.max_end,
+            move_reason,
             needs_admin: false,
         },
         Err(reason) => {
-            let current = sim.existing(id).map_or(0, |i| sim.regions[i].size);
+            let (start, current) = sim
+                .existing(id)
+                .map_or((0, 0), |i| (sim.regions[i].offset, sim.regions[i].size));
             ResizeInfo {
                 partition: id.into(),
                 current,
                 min: current,
                 max: current,
+                start,
+                min_start: start,
+                max_end: start + current,
+                move_reason: Some(reason.clone()),
                 needs_admin: reason == RESIZE_NEEDS_ADMIN,
                 reason: Some(reason),
             }
@@ -954,12 +1043,48 @@ fn simulate(
         }
 
         Operation::ResizePartition {
-            partition, size, ..
+            partition,
+            size,
+            new_start,
+            ..
         } => {
-            let (current, min, max) = resize_range(d, sim, partition)?;
-            if *size == current {
-                return Err("The partition already has this size.".into());
+            let (r, move_reason) = move_range(d, sim, partition)?;
+            let Range {
+                start,
+                current,
+                min,
+                ..
+            } = r;
+            let to = new_start.unwrap_or(start);
+            let moves = to != start;
+            if *size == current && !moves {
+                return Err("The partition already has this size and place.".into());
             }
+            if moves {
+                if let Some(why) = move_reason {
+                    return Err(why);
+                }
+                if to % MIB != 0 {
+                    return Err("A moved partition must start on a whole MiB.".into());
+                }
+                if to < r.min_start {
+                    return Err(if r.min_start == start {
+                        "There is no free space right before this partition to move into.".into()
+                    } else {
+                        format!(
+                            "It can start at {} at the earliest (the free space before it).",
+                            format_bytes(r.min_start)
+                        )
+                    });
+                }
+            }
+            // The largest size at the new start.
+            let max = if moves {
+                let room = r.max_end.saturating_sub(to);
+                r.fat_max.map_or(room, |f| room.min(f))
+            } else {
+                r.max
+            };
             let fs = d
                 .partitions
                 .iter()
@@ -980,18 +1105,17 @@ fn simulate(
                 ));
             }
             if *size > max {
-                let fat_max = d
-                    .partitions
-                    .iter()
-                    .find(|p| p.id == *partition)
-                    .and_then(|p| p.resize_limits)
-                    .filter(|_| commands::is_resizable_fat(fs))
-                    .map(|l| l.max);
-                if fat_max == Some(max) && max > current {
+                if r.fat_max == Some(max) && max > current {
                     return Err(format!(
                         "At most {}: {} with this cluster size can't hold more clusters.",
                         format_bytes(max),
                         fs.label()
+                    ));
+                }
+                if moves {
+                    return Err(format!(
+                        "At most {} fits at this start (up to the free space after it).",
+                        format_bytes(max)
                     ));
                 }
                 if max == current {
@@ -1001,23 +1125,40 @@ fn simulate(
                 }
                 return Err(format!("At most {} fits here.", format_bytes(max)));
             }
-            let idx = sim.existing(partition).expect("checked by resize_range");
-            let start = sim.regions[idx].offset;
-            let free_end = match sim.regions.get(idx + 1) {
-                Some(r) if matches!(r.content, RegionContent::Free) => {
-                    let end = r.offset + r.size;
+            let idx = sim.existing(partition).expect("checked by move_range");
+            // The span the partition and the free space around it cover.
+            let mut lo = start;
+            let mut hi = start + current;
+            if let Some(next) = sim.regions.get(idx + 1) {
+                if matches!(next.content, RegionContent::Free) {
+                    hi = next.offset + next.size;
                     sim.regions.remove(idx + 1);
-                    end
                 }
-                _ => start + current,
-            };
+            }
+            let mut idx = idx;
+            if idx > 0 && matches!(sim.regions[idx - 1].content, RegionContent::Free) {
+                lo = sim.regions[idx - 1].offset;
+                sim.regions.remove(idx - 1);
+                idx -= 1;
+            }
+            sim.regions[idx].offset = to;
             sim.regions[idx].size = *size;
-            if free_end > start + size {
+            if to + size < hi {
                 sim.regions.insert(
                     idx + 1,
                     Region {
-                        offset: start + size,
-                        size: free_end - start - size,
+                        offset: to + size,
+                        size: hi - to - size,
+                        content: RegionContent::Free,
+                    },
+                );
+            }
+            if lo < to {
+                sim.regions.insert(
+                    idx,
+                    Region {
+                        offset: lo,
+                        size: to - lo,
                         content: RegionContent::Free,
                     },
                 );
@@ -1026,13 +1167,39 @@ fn simulate(
             if !sim.resized.contains(partition) {
                 sim.resized.push(partition.clone());
             }
+            let name = partition_name(d, partition);
+            if !moves {
+                return Ok(format!(
+                    "{}: {} partition {} from {} to {}",
+                    d.id,
+                    if *size > current { "grow" } else { "shrink" },
+                    name,
+                    format_bytes(current),
+                    format_bytes(*size)
+                ));
+            }
+            let direction = if to < start { "left" } else { "right" };
+            let by = format_bytes(start.abs_diff(to));
+            let sized = match (*size).cmp(&current) {
+                std::cmp::Ordering::Equal => String::new(),
+                std::cmp::Ordering::Greater => {
+                    format!(
+                        " and grow it from {} to {}",
+                        format_bytes(current),
+                        format_bytes(*size)
+                    )
+                }
+                std::cmp::Ordering::Less => {
+                    format!(
+                        " and shrink it from {} to {}",
+                        format_bytes(current),
+                        format_bytes(*size)
+                    )
+                }
+            };
             Ok(format!(
-                "{}: {} partition {} from {} to {}",
-                d.id,
-                if *size > current { "grow" } else { "shrink" },
-                partition_name(d, partition),
-                format_bytes(current),
-                format_bytes(*size)
+                "{}: move partition {name} {by} to the {direction}{sized} (its data is copied block by block)",
+                d.id
             ))
         }
 
