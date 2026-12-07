@@ -186,6 +186,24 @@ fn mbr_stick_and_blank_disk_image() {
 }
 
 #[test]
+fn an_empty_gpt_is_named_by_diskutil_info() {
+    // `diskutil list` gives an empty Content for a GPT without partitions.
+    let mut list = parse_list(LIST).unwrap();
+    let entry = list
+        .all_disks_and_partitions
+        .iter_mut()
+        .find(|e| e.device_identifier == "disk6")
+        .unwrap();
+    entry.content = Some(String::new());
+    let mut infos = all_infos();
+    infos.get_mut("disk6").unwrap().content = Some("GUID_partition_scheme".into());
+    let inv = build_inventory(&list, &infos, &HashMap::new());
+    let d6 = inv.disks.iter().find(|d| d.id == "disk6").unwrap();
+    assert_eq!(d6.scheme, PartitionScheme::Gpt);
+    assert!(d6.partitions.is_empty());
+}
+
+#[test]
 fn missing_info_makes_disk_protected() {
     let mut infos = all_infos();
     infos.remove("disk4");

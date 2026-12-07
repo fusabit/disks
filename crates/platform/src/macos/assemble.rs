@@ -190,7 +190,13 @@ pub fn build_inventory(
             })
             .collect();
 
-        let mut scheme = scheme_from_content(entry.content.as_deref());
+        // `diskutil list` leaves the content empty for a GPT without
+        // partitions; `diskutil info` still names it.
+        let mut scheme = scheme_from_content(
+            non_empty(&entry.content)
+                .or_else(|| info.and_then(|i| non_empty(&i.content)))
+                .as_deref(),
+        );
         // A file system directly on the whole disk (no partition table).
         let whole_disk_volume = non_empty(&entry.volume_name).is_some()
             || non_empty(&entry.mount_point).is_some()

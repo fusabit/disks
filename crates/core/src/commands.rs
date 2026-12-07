@@ -5,17 +5,17 @@
 //! scripts/make-test-disk.sh):
 //! - `addPartition` needs an existing partition to follow, works only on
 //!   GPT, and does not accept `R` (rest of disk) as a size;
-//! - the first partition on an empty table therefore uses `partitionDisk`;
-//! - `eraseDisk free … MBR` writes no table macOS recognises, so an empty
-//!   MBR is made by partitioning with one placeholder partition and
-//!   deleting it;
+//! - `partitionDisk` and `eraseDisk` add an EFI System partition on GPT,
+//!   and `addPartition` picks its own start and size: neither is used.
+//!   New tables are written empty by our own table writer (`new`, like
+//!   GParted), and every new partition is our own table entry, exactly
+//!   where the preview puts it, then formatted (`eraseVolume`, or the
+//!   bundled `mke2fs`/`mkntfs`);
 //! - `eraseVolume free` deletes a partition; an APFS partition is deleted
 //!   with `apfs deleteContainer`;
 //! - APFS is only allowed on GPT;
-//! - `addPartition` can't add to a non-empty MBR disk, nor fill free space
-//!   before the first partition. There we add the table entry ourselves
-//!   (`crate::table`, written by `disk-io` while the disk is unmounted),
-//!   then format the new partition with `eraseVolume`;
+//! - our table entries are written by `disk-io` (`crate::table`) while
+//!   the disk is unmounted;
 //! - macOS renumbers partition identifiers after such a change (and after
 //!   `eraseVolume`), so later commands refer to the new partition by where
 //!   it starts (see [`offset_placeholder`]); Apply resolves it after a
@@ -49,9 +49,8 @@
 //! limits in `crate::probe::fat_limits` keep the type.
 
 use crate::model::Disk;
-use crate::ops::{DiskPreview, NewFs, Operation, RegionContent, SimScheme, TableScheme, MIN_FREE};
+use crate::ops::{DiskPreview, NewFs, Operation, RegionContent, SimScheme, TableScheme};
 use crate::table::EntryKind;
-use crate::units::MIB;
 
 /// File-system tools bundled inside the app (`Contents/Helpers/fs-tools/`),
 /// never taken from `PATH`, Homebrew or MacPorts.
@@ -288,8 +287,11 @@ impl ToolCommand {
             (Program::Diskutil, ["resizeVolume", p, sz]) => format!("resized {p} to {}", size(sz)),
             (Program::Diskutil, ["repairVolume", p]) => format!("repaired {p}"),
             (Program::Diskutil, ["repairDisk", d]) => format!("repaired the partition map of {d}"),
-            (Program::Diskutil, ["eraseDisk" | "partitionDisk", d, ..]) => {
-                format!("erased {d} and wrote a new partition table")
+            (Program::Diskutil, ["eraseDisk", .., d] | ["partitionDisk", d, ..]) => {
+                format!("erased all partitions on {d} and wrote a new partition table")
+            }
+            (Program::PartitionTable, ["new", _, scheme]) => {
+                format!("erased all partitions and wrote a new {scheme} partition table")
             }
             (Program::PartitionTable, ["add", d, _, start, sz, ..]) => format!(
                 "added a partition table entry on {d} at byte {start} ({})",
@@ -415,7 +417,10 @@ fn personality(fs: NewFs) -> &'static str {
 
 fn entry_kind(fs: NewFs) -> EntryKind {
     match fs {
-        NewFs::Apfs => EntryKind::Apfs,
+        // An entry of APFS type is taken for an APFS physical store, which
+        // `eraseVolume` refuses; from HFS+ it makes the APFS container (and
+        // sets the APFS type itself).
+        NewFs::Apfs => EntryKind::HfsPlus,
         NewFs::Exfat => EntryKind::BasicData,
         NewFs::Fat32 => EntryKind::Fat32,
         NewFs::HfsPlus => EntryKind::HfsPlus,
@@ -573,29 +578,23 @@ pub fn for_operation(
 ) -> Result<Vec<ToolCommand>, String> {
     let id = d.id.as_str();
     match op {
-        Operation::NewPartitionTable {
-            scheme: TableScheme::Gpt,
-            ..
-        } => Ok(vec![ToolCommand::new(
-            id,
-            true,
-            &["eraseDisk", "free", "none", "GPT", id],
-        )]),
-        Operation::NewPartitionTable {
-            scheme: TableScheme::Mbr,
-            ..
-        } => {
-            // An empty MBR: one placeholder partition, then delete it.
-            let first = format!("{id}s1");
-            Ok(vec![
-                ToolCommand::new(
+        // A completely empty table, written by our own table writer (no
+        // EFI System partition, unlike `diskutil eraseDisk`), so the disk
+        // is exactly what the preview shows: free space only.
+        Operation::NewPartitionTable { scheme, .. } => Ok(vec![
+            ToolCommand::new(id, true, &["unmountDisk", id]),
+            ToolCommand::table(
+                id,
+                &[
+                    "new",
                     id,
-                    true,
-                    &["partitionDisk", id, "1", "MBR", "FAT32", "FUSATMP", "R"],
-                ),
-                ToolCommand::new(id, true, &["eraseVolume", "free", "none", &first]),
-            ])
-        }
+                    match scheme {
+                        TableScheme::Gpt => "GPT",
+                        TableScheme::Mbr => "MBR",
+                    },
+                ],
+            ),
+        ]),
 
         Operation::CreatePartition {
             offset,
@@ -616,98 +615,41 @@ pub fn for_operation(
                 })
                 .ok_or("no free space at that position")?;
             let region = &before.regions[idx];
-            let has_partitions = before
-                .regions
-                .iter()
-                .any(|r| !matches!(r.content, RegionContent::Free));
-
-            if !has_partitions && !fs.bundled() {
-                // Empty table: (re)write it with the new partition.
-                let rest = region.size.saturating_sub(*size);
-                let size_arg = bytes(*size);
-                let mut args = vec!["partitionDisk", id];
-                if rest >= MIN_FREE {
-                    args.extend([
-                        "2",
+            // Always our own table entry, exactly where and as large as
+            // the preview shows (`ops::created_extent`), then the file
+            // system on it: `diskutil partitionDisk`/`addPartition` choose
+            // their own start and size, and `partitionDisk` adds an EFI
+            // System partition on GPT.
+            let block = block_of(d);
+            let (start, len) = crate::ops::created_extent(region, *size, block)
+                .ok_or("no room for the partition after alignment")?;
+            let (start_arg, len_arg) = (start.to_string(), len.to_string());
+            let target = offset_placeholder(start);
+            let mut cmds = vec![
+                ToolCommand::new(id, true, &["unmountDisk", id]),
+                ToolCommand::table(
+                    id,
+                    &[
+                        "add",
+                        id,
                         scheme,
-                        personality(*fs),
+                        &start_arg,
+                        &len_arg,
+                        entry_kind(*fs).arg(),
                         &name,
-                        &size_arg,
-                        "free",
-                        "none",
-                        "R",
-                    ]);
-                } else {
-                    args.extend(["1", scheme, personality(*fs), &name, "R"]);
-                }
-                return Ok(vec![ToolCommand::new(id, true, &args)]);
+                    ],
+                ),
+            ];
+            if fs.bundled() {
+                cmds.extend(make_fs(id, *fs, &name, &target, start, block));
+            } else {
+                cmds.push(ToolCommand::new(
+                    id,
+                    true,
+                    &["eraseVolume", personality(*fs), &name, &target],
+                ));
             }
-
-            let anchor = match idx.checked_sub(1).map(|i| &before.regions[i].content) {
-                Some(RegionContent::Existing { partition })
-                    if before.scheme == SimScheme::Gpt && !fs.bundled() =>
-                {
-                    partition.clone()
-                }
-                Some(RegionContent::New { step, .. })
-                    if before.scheme == SimScheme::Gpt && !fs.bundled() =>
-                {
-                    format!(
-                        "{PLACEHOLDER_PREFIX}partition created by step {}>",
-                        step + 1
-                    )
-                }
-                // MBR with partitions, or space before the first partition:
-                // write the table entry ourselves, then format it.
-                _ => {
-                    let block = d.block_size.filter(|&b| b >= 512).unwrap_or(512);
-                    let start = region.offset.div_ceil(MIB) * MIB;
-                    let end = (start + *size).min(region.offset + region.size);
-                    let len = end.saturating_sub(start) / block * block;
-                    if len == 0 {
-                        return Err("no room for the partition after alignment".into());
-                    }
-                    let (start_arg, len_arg) = (start.to_string(), len.to_string());
-                    let target = offset_placeholder(start);
-                    let make = if fs.bundled() {
-                        make_fs(id, *fs, &name, &target, start, block)
-                    } else {
-                        vec![ToolCommand::new(
-                            id,
-                            true,
-                            &["eraseVolume", personality(*fs), &name, &target],
-                        )]
-                    };
-                    let mut cmds = vec![
-                        ToolCommand::new(id, true, &["unmountDisk", id]),
-                        ToolCommand::table(
-                            id,
-                            &[
-                                "add",
-                                id,
-                                scheme,
-                                &start_arg,
-                                &len_arg,
-                                entry_kind(*fs).arg(),
-                                &name,
-                            ],
-                        ),
-                    ];
-                    cmds.extend(make);
-                    return Ok(cmds);
-                }
-            };
-            Ok(vec![ToolCommand::new(
-                id,
-                true,
-                &[
-                    "addPartition",
-                    &anchor,
-                    personality(*fs),
-                    &name,
-                    &bytes(*size),
-                ],
-            )])
+            Ok(cmds)
         }
 
         Operation::DeletePartition { partition, .. } => {

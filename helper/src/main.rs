@@ -136,9 +136,12 @@ fn run(args: &[String], log: &mut Log) -> u8 {
                 }
             }
             Event::Refused { message } => log.line(&format!("refused: {message}")),
-            Event::Details { partitions } => log.line(&format!(
-                "read the details of {} partition(s)",
-                partitions.len()
+            Event::Details {
+                partitions, disk, ..
+            } => log.line(&format!(
+                "read the details of {} partition(s){}",
+                partitions.len(),
+                disk.as_ref().map_or(String::new(), |d| format!(" of {d}"))
             )),
             Event::Checked { items, .. } => {
                 for i in items {
@@ -247,6 +250,8 @@ fn run(args: &[String], log: &mut Log) -> u8 {
                     log,
                     Event::Details {
                         partitions: inspect::details(d),
+                        disk: None,
+                        empty_mbr: false,
                     },
                 );
                 None

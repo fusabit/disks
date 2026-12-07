@@ -14,7 +14,7 @@ use fusabit_core::commands::ToolCommand;
 use fusabit_core::probe::PROBE_LEN;
 use fusabit_core::table::{
     crc32, ebr_chain, gpt_add, gpt_edit, gpt_locate, gpt_move, mbr_add, mbr_edit, mbr_edit_logical,
-    mbr_extended, mbr_move, mbr_primary_at, EntryKind,
+    mbr_extended, mbr_move, mbr_primary_at, new_table, EntryKind, NewScheme,
 };
 use fusabit_core::{Disk, PartitionScheme};
 
@@ -24,6 +24,9 @@ use crate::tool::{ToolError, ToolOutput};
 /// A parsed table command.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TableOp<'a> {
+    /// `new <disk> <GPT|MBR>`: a completely empty table (erases every
+    /// partition entry; the data stays where it was).
+    New,
     /// `add <disk> <GPT|MBR> <start> <size> <kind> <name>`
     Add {
         start: u64,
@@ -68,6 +71,18 @@ pub(crate) struct TableCmd<'a> {
 
 pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<TableCmd<'a>, String> {
     let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+    if let ["new", target, scheme] = a[..] {
+        if target != disk.id {
+            return Err(format!("table command is for {target}, not {}", disk.id));
+        }
+        if !matches!(scheme, "GPT" | "MBR") {
+            return Err(format!("unknown partition table type {scheme:?}"));
+        }
+        return Ok(TableCmd {
+            scheme,
+            op: TableOp::New,
+        });
+    }
     let (verb, target, scheme, rest) = match a[..] {
         [verb @ ("add" | "edit" | "move" | "resume"), target, scheme, ref rest @ ..] => {
             (verb, target, scheme, rest)
@@ -218,6 +233,19 @@ pub fn write_table(
     };
 
     let done = match (parsed.scheme, &parsed.op) {
+        (scheme, TableOp::New) => {
+            let mut id = [0u8; 16];
+            id.copy_from_slice(&random_guid().map_err(|e| io_error(e, "random GUID", cmd))?);
+            let which = if scheme == "MBR" {
+                NewScheme::Mbr
+            } else {
+                NewScheme::Gpt
+            };
+            for (lba, data) in new_table(which, disk.size / b, b, id).map_err(failed)? {
+                write(lba, &data)?;
+            }
+            describe(&parsed, disk)
+        }
         (
             scheme,
             &TableOp::Move {
@@ -384,7 +412,7 @@ pub fn write_table(
                     size.map(|s| s / b),
                     kind,
                 ),
-                TableOp::Move { .. } => unreachable!("handled above"),
+                TableOp::Move { .. } | TableOp::New => unreachable!("handled above"),
             }
             .map_err(failed)?;
             sector0[..512].copy_from_slice(&new);
@@ -432,7 +460,7 @@ pub fn write_table(
                         kind,
                     )
                 }
-                TableOp::Move { .. } => unreachable!("handled above"),
+                TableOp::Move { .. } | TableOp::New => unreachable!("handled above"),
             }
             .map_err(failed)?;
             // Backup copy first, so the primary stays valid until the last
@@ -762,6 +790,10 @@ fn fix_hidden_sectors(
 fn describe(t: &TableCmd, disk: &Disk) -> String {
     match t.op {
         TableOp::Move { .. } => String::new(),
+        TableOp::New => format!(
+            "Wrote a new, empty {} partition table on {}",
+            t.scheme, disk.id
+        ),
         TableOp::Add {
             start, size, kind, ..
         } => format!(

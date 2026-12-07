@@ -18,8 +18,10 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use fusabit_core::commands::{self, Program, ToolCommand};
-use fusabit_core::ops::{self, Operation, Policy};
-use fusabit_core::{assess, Disk, FsKind, Inventory};
+use fusabit_core::ops::{self, Operation, Policy, RegionContent};
+use fusabit_core::units::format_bytes;
+use fusabit_core::{assess, Disk, FsKind, Inventory, Partition};
+use fusabit_core::{probe, verify};
 use fusabit_disk_io::tool::{self as diskio, ToolError};
 
 use crate::moves::{self, MoveRecord};
@@ -222,6 +224,10 @@ pub fn run(
     // Mounted before the run (partition starts), and every start.
     let mut was_mounted = mounted_starts(&first, allowed);
     let mut known = all_starts(&first, allowed);
+    // Partitions the run created or formatted: mounted at the end, which
+    // also makes macOS look at them again (it may have looked before their
+    // file system was written, and would keep saying there is none).
+    let mut fresh: Vec<(String, u64)> = Vec::new();
     let mut holds: Vec<(String, Box<dyn Hold>)> = Vec::new();
     for disk in allowed {
         match hold(disk) {
@@ -297,6 +303,8 @@ pub fn run(
         };
         // What a move of this step records before its copy starts.
         let mut record: Option<MoveRecord> = None;
+        // Partition starts this step creates or formats.
+        let mut made_now: Vec<u64> = Vec::new();
         let result = (|| -> Result<(), Halt> {
             let refuse = |m: String| Halt::Tool(ToolError::Refused(m));
             let id = op.disk().to_string();
@@ -315,8 +323,22 @@ pub fn run(
             op.rebind(&disk).map_err(refuse)?;
             let check = ops::plan(&current, std::slice::from_ref(&op), policy);
             if let Some(e) = check.error {
-                return Err(refuse(e.message));
+                return Err(refuse(if i > 0 {
+                    format!(
+                        "{} The disk is not as the preview showed, so this step was not started and nothing more was written.",
+                        e.message
+                    )
+                } else {
+                    e.message
+                }));
             }
+            // What the disk must look like when this step is done.
+            let expected = check
+                .previews
+                .into_iter()
+                .find(|p| p.disk == id)
+                .ok_or_else(|| refuse(format!("no preview for {id}")))?;
+            made_now = made_by(&expected);
             let cmds =
                 commands::for_operation(&op, &disk, &ops::current_layout(&disk)).map_err(refuse)?;
             // Partition moved by this step: kept in a record, so the move
@@ -348,18 +370,20 @@ pub fn run(
             run_commands(
                 i,
                 cmds,
-                disk,
+                disk.clone(),
                 policy,
                 scan,
                 &holds,
                 moves_dir,
                 record.as_mut(),
                 emit,
-            )
+            )?;
+            confirm(&expected, &disk, scan)
         })();
         match result {
             Ok(()) => {
                 completed += 1;
+                fresh.extend(made_now.iter().map(|&o| (op.disk().to_string(), o)));
                 if let Operation::ResizePartition {
                     disk,
                     offset: Some(from),
@@ -380,6 +404,17 @@ pub fn run(
                     step: i,
                     state: StepState::Done,
                 });
+            }
+            Err(Halt::Unexpected(why)) => {
+                emit(Event::Step {
+                    step: i,
+                    state: StepState::Failed,
+                });
+                error = Some(format!(
+                    "This step did not give the planned result: {why}. It is not counted as done, and the steps after it were not run. Check the disk before you go on."
+                ));
+                failed_at = target_start.map(|o| (op.disk().to_string(), o));
+                break;
             }
             Err(Halt::Tool(e)) => {
                 emit(Event::Step {
@@ -425,9 +460,11 @@ pub fn run(
         scan,
         &was_mounted,
         &known,
+        &fresh,
         failed_at.as_ref(),
         emit,
     );
+    send_details(allowed, scan, emit);
     emit(Event::Finished {
         completed,
         error,
@@ -438,6 +475,8 @@ pub fn run(
 /// Why a step stopped.
 enum Halt {
     Tool(ToolError),
+    /// The commands succeeded, but the disk is not what the step planned.
+    Unexpected(String),
     /// The disk disappeared (disconnected) during the step.
     Gone(String),
 }
@@ -688,7 +727,8 @@ pub fn resume(
             moves_dir,
             Some(&mut copy),
             emit,
-        )
+        )?;
+        confirm_moved(disk_id, rec, scan)
     })();
     let (completed, error) = match result {
         Ok(()) => {
@@ -704,6 +744,18 @@ pub fn resume(
                 state: StepState::Failed,
             });
             (0, Some(e.to_string()))
+        }
+        Err(Halt::Unexpected(why)) => {
+            emit(Event::Step {
+                step: 0,
+                state: StepState::Failed,
+            });
+            (
+                0,
+                Some(format!(
+                    "The move did not give the planned result: {why}. Check the disk before you go on."
+                )),
+            )
         }
         Err(Halt::Gone(d)) => {
             emit(Event::Step {
@@ -727,9 +779,11 @@ pub fn resume(
         scan,
         &[],
         &known,
+        &[],
         failed_at.as_ref(),
         emit,
     );
+    send_details(&allowed, scan, emit);
     emit(Event::Finished {
         completed,
         error,
@@ -740,12 +794,14 @@ pub fn resume(
 /// Mounts again what was mounted before the run, and new partitions, but
 /// not the partition of a failed step (its file system may be half
 /// changed; it is left for the user to check).
+#[allow(clippy::too_many_arguments)]
 fn remount(
     allowed: &BTreeSet<String>,
     policy: Policy,
     scan: &dyn Fn() -> Result<Inventory, String>,
     was_mounted: &[(String, u64)],
     known: &[(String, u64)],
+    fresh: &[(String, u64)],
     failed_at: Option<&(String, u64)>,
     emit: &mut dyn FnMut(Event),
 ) {
@@ -761,7 +817,12 @@ fn remount(
             if p.mount_point.is_some() || matches!(p.fs, FsKind::Apfs | FsKind::Unallocated) {
                 continue;
             }
-            let wanted = near(was_mounted, &d.id, o) || !near(known, &d.id, o);
+            // A partition made in this run counts as new even where one
+            // started before (within a MiB): an EFI System partition at
+            // 20 KB, deleted, and a new one at 1 MiB.
+            let wanted = near(was_mounted, &d.id, o)
+                || fresh.iter().any(|(fd, fo)| fd == &d.id && *fo == o)
+                || !near(known, &d.id, o);
             if !wanted {
                 continue;
             }
@@ -779,6 +840,138 @@ fn remount(
                 eprintln!("fusabit-helper: could not mount {} again: {e}", p.id);
             }
         }
+    }
+}
+
+/// Partition starts the step previewed in `p` creates or formats.
+fn made_by(p: &ops::DiskPreview) -> Vec<u64> {
+    p.regions
+        .iter()
+        .filter(|r| match &r.content {
+            RegionContent::New { .. } => true,
+            RegionContent::Existing { partition } => {
+                p.formats.iter().any(|f| &f.partition == partition)
+            }
+            RegionContent::Free => false,
+        })
+        .map(|r| r.offset)
+        .collect()
+}
+
+/// The file system really on partition `p` of `d`, read from its first
+/// bytes (read-only, through `disk-io`): `None` when it can't be read.
+fn real_fs(d: &Disk, p: &Partition) -> Option<Option<FsKind>> {
+    #[cfg(unix)]
+    {
+        fusabit_disk_io::raw::read_partition_start(d, &p.id)
+            .ok()
+            .map(|start| probe::detect_fs(&start))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (d, p);
+        None
+    }
+}
+
+/// After a step's commands: the disk must be what the step's preview
+/// shows (`verify::verify_step`). macOS may list a changed table a moment
+/// late, so a mismatch is looked at again for up to about 10 seconds.
+fn confirm(
+    expected: &ops::DiskPreview,
+    before: &Disk,
+    scan: &dyn Fn() -> Result<Inventory, String>,
+) -> Result<(), Halt> {
+    let mut why = String::new();
+    for attempt in 0..20 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let inv = match scan() {
+            Ok(inv) => inv,
+            Err(e) => {
+                why = e;
+                continue;
+            }
+        };
+        let Some(after) = inv.disks.iter().find(|d| d.id == before.id) else {
+            if is_gone(&before.id) {
+                return Err(Halt::Gone(before.id.clone()));
+            }
+            why = format!("{} is not listed", before.id);
+            continue;
+        };
+        match verify::verify_step(expected, before, after, &|p| real_fs(after, p)) {
+            Ok(()) => return Ok(()),
+            Err(e) => why = e,
+        }
+    }
+    Err(Halt::Unexpected(why))
+}
+
+/// After a resumed move: the partition is at its new start with its size
+/// and still holds its file system.
+fn confirm_moved(
+    disk_id: &str,
+    rec: &MoveRecord,
+    scan: &dyn Fn() -> Result<Inventory, String>,
+) -> Result<(), Halt> {
+    let mut why = String::new();
+    for attempt in 0..20 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let Ok(inv) = scan() else { continue };
+        let Some(d) = inv.disks.iter().find(|d| d.id == disk_id) else {
+            continue;
+        };
+        let Some(p) = d.partitions.iter().find(|p| p.offset == Some(rec.to)) else {
+            why = format!("there is no partition at {}", format_bytes(rec.to));
+            continue;
+        };
+        if p.size.abs_diff(rec.size) >= MIB {
+            why = format!(
+                "the partition at {} has {} instead of {}",
+                format_bytes(rec.to),
+                format_bytes(p.size),
+                format_bytes(rec.size)
+            );
+            continue;
+        }
+        let want = rec.fs_kind();
+        match real_fs(d, p) {
+            Some(Some(k)) if k == want => return Ok(()),
+            None if p.fs == want => return Ok(()),
+            Some(Some(k)) => {
+                why = format!(
+                    "the partition holds {} instead of {}",
+                    k.label(),
+                    want.label()
+                )
+            }
+            _ => why = format!("the partition holds no {} file system", want.label()),
+        }
+    }
+    Err(Halt::Unexpected(why))
+}
+
+/// What the run leaves on each disk it changed, read here (as root on a
+/// physical disk): the app puts it into its own scans, which can't read
+/// physical disks, so it never shows "Unknown" for a file system macOS
+/// can't name (ext4) or has not looked at again.
+fn send_details(
+    allowed: &BTreeSet<String>,
+    scan: &dyn Fn() -> Result<Inventory, String>,
+    emit: &mut dyn FnMut(Event),
+) {
+    let Ok(inv) = scan() else { return };
+    for d in inv.disks.iter().filter(|d| allowed.contains(&d.id)) {
+        let empty_mbr = d.scheme == fusabit_core::PartitionScheme::Mbr && d.partitions.is_empty();
+        emit(Event::Details {
+            partitions: crate::inspect::details(d),
+            disk: Some(d.id.clone()),
+            empty_mbr,
+        });
     }
 }
 

@@ -251,3 +251,40 @@ fn fatresize_info_minimum() {
         None
     );
 }
+
+#[test]
+fn detects_every_file_system_we_make_by_its_own_signature() {
+    assert_eq!(detect_fs(&vec![0u8; PROBE_LEN]), None);
+    assert_eq!(detect_fs(&[0u8; 10]), None);
+    assert_eq!(
+        detect_fs(&ext(2, 1000, 10, 0x3C, 0x2C2, 0x46B, "")),
+        Some(FsKind::Ext4)
+    );
+    let mut ntfs = vec![0u8; PROBE_LEN];
+    ntfs[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
+    ntfs[3..11].copy_from_slice(b"NTFS    ");
+    ntfs[11..13].copy_from_slice(&512u16.to_le_bytes());
+    ntfs[13] = 8;
+    ntfs[510] = 0x55;
+    ntfs[511] = 0xAA;
+    assert_eq!(detect_fs(&ntfs), Some(FsKind::Ntfs));
+    let mut exfat = vec![0u8; PROBE_LEN];
+    exfat[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
+    exfat[3..11].copy_from_slice(b"EXFAT   ");
+    exfat[510] = 0x55;
+    exfat[511] = 0xAA;
+    assert_eq!(detect_fs(&exfat), Some(FsKind::Exfat));
+    let mut apfs = vec![0u8; PROBE_LEN];
+    apfs[32..36].copy_from_slice(b"NXSB");
+    assert_eq!(detect_fs(&apfs), Some(FsKind::Apfs));
+    for sig in [b"H+", b"HX"] {
+        let mut hfs = vec![0u8; PROBE_LEN];
+        hfs[1024..1026].copy_from_slice(sig);
+        assert_eq!(detect_fs(&hfs), Some(FsKind::HfsPlus));
+    }
+    // FAT32 by its cluster count.
+    assert_eq!(
+        detect_fs(&fat(512, 8, 32, 0, 4_000_000, 3900, true)),
+        Some(FsKind::Fat32)
+    );
+}

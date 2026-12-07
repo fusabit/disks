@@ -478,7 +478,7 @@ fn usable_range(d: &Disk, scheme: SimScheme) -> (u64, u64) {
     }
 }
 
-fn scheme_of(d: &Disk) -> SimScheme {
+pub(crate) fn scheme_of(d: &Disk) -> SimScheme {
     match d.scheme {
         PartitionScheme::Gpt => SimScheme::Gpt,
         PartitionScheme::Mbr => SimScheme::Mbr,
@@ -787,6 +787,17 @@ fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
 
 /// The largest size a new partition may have in a free region: whole MiB,
 /// one MiB short of the end so the OS's own alignment always fits.
+/// Where a new partition of `size` bytes in the free `region` really goes:
+/// its start rounded up to a whole MiB, its length cut to whole blocks and
+/// to the region. The preview and the commands (`commands::for_operation`)
+/// both use this, so the map shows exactly what Apply makes.
+pub fn created_extent(region: &Region, size: u64, block: u64) -> Option<(u64, u64)> {
+    let start = round_up_mib(region.offset);
+    let end = start.checked_add(size)?.min(region.offset + region.size);
+    let len = end.saturating_sub(start) / block * block;
+    (len > 0).then_some((start, len))
+}
+
 pub fn max_new_partition_size(free_region_size: u64) -> u64 {
     (free_region_size.saturating_sub(MIB) / MIB) * MIB
 }
@@ -932,21 +943,28 @@ fn simulate(
                 }
                 return Err(format!("At most {} fits here.", format_bytes(max)));
             }
+            let (start, len) =
+                created_extent(&region, *size, block(d)).ok_or("This free space is too small.")?;
             let new = Region {
-                offset: region.offset,
-                size: *size,
+                offset: start,
+                size: len,
                 content: RegionContent::New {
                     step,
                     fs: fs.kind(),
                     name: name.clone(),
                 },
             };
-            let rest = Region {
-                offset: region.offset + size,
-                size: region.size - size,
+            let before_gap = Region {
+                offset: region.offset,
+                size: start - region.offset,
                 content: RegionContent::Free,
             };
-            sim.regions.splice(idx..=idx, [new, rest]);
+            let rest = Region {
+                offset: start + len,
+                size: region.offset + region.size - (start + len),
+                content: RegionContent::Free,
+            };
+            sim.regions.splice(idx..=idx, [before_gap, new, rest]);
             sim.tidy();
             Ok(format!(
                 "{}: create {} partition {}, {}",

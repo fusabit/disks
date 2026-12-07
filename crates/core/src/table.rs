@@ -104,6 +104,19 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 
 const MBR_TABLE: usize = 446;
 
+/// True for an MBR with no partitions at all, as [`new_table`] writes it.
+/// macOS does not report such a disk as MBR (it lists no partition
+/// scheme), so discovery reads sector 0 itself. A file system on the
+/// whole disk (FAT, NTFS, exFAT: their boot sector starts with a jump) is
+/// never taken for one.
+pub fn is_empty_mbr(sector0: &[u8]) -> bool {
+    sector0.len() >= 512
+        && sector0[510] == 0x55
+        && sector0[511] == 0xAA
+        && !matches!(sector0[0], 0xEB | 0xE9)
+        && sector0[MBR_TABLE..510].iter().all(|&b| b == 0)
+}
+
 /// Adds a primary partition to the MBR in `sector0` (the first 512 bytes of
 /// the disk). `start` and `sectors` are in units of `block` bytes; `disk_sectors`
 /// is the disk size in blocks. Returns the new sector 0.
@@ -628,6 +641,100 @@ fn gpt_change(
         backup_lba: u64_at(h, 32),
         backup_entries_lba: u64_at(backup_header, 72),
     })
+}
+
+// ------------------------------------------------------------ new table
+
+/// Entries in a new GPT (the usual 128 of 128 bytes: 16 KiB).
+const GPT_ENTRIES: u64 = 128;
+const GPT_ENTRY_SIZE: u64 = 128;
+
+/// Which table a new, empty partition table is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewScheme {
+    Gpt,
+    Mbr,
+}
+
+/// A completely empty partition table for a disk of `disk_blocks` blocks
+/// of `block` bytes, like GParted makes it: no partitions at all (no EFI
+/// System partition). `id` is random, from the caller: the GPT disk GUID,
+/// or (first 4 bytes) the MBR disk signature.
+///
+/// Returns every block to write, as (LBA, bytes). A new GPT is a
+/// protective MBR, both headers and both (empty) entry arrays. A new MBR
+/// also clears both GPT copies, so nothing finds the old GPT again. The
+/// rest of the disk is left as it was.
+pub fn new_table(
+    scheme: NewScheme,
+    disk_blocks: u64,
+    block: u64,
+    id: [u8; 16],
+) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    if block < 512 || !block.is_power_of_two() {
+        return Err("unexpected block size".into());
+    }
+    let b = block as usize;
+    let entry_blocks = (GPT_ENTRIES * GPT_ENTRY_SIZE).div_ceil(block);
+    // Both tables, plus at least one block for a partition.
+    if disk_blocks < 2 * (2 + entry_blocks) + 1 {
+        return Err("the disk is too small for a partition table".into());
+    }
+    let last = disk_blocks - 1;
+    let mut sector0 = vec![0u8; b];
+    sector0[510] = 0x55;
+    sector0[511] = 0xAA;
+    let mut writes = Vec::new();
+    match scheme {
+        NewScheme::Mbr => {
+            sector0[440..444].copy_from_slice(&id[..4]);
+            writes.push((0, sector0));
+            // The old GPT (if any), both copies, cleared.
+            let zeros = vec![0u8; (1 + entry_blocks) as usize * b];
+            writes.push((1, zeros.clone()));
+            writes.push((last - entry_blocks, zeros));
+        }
+        NewScheme::Gpt => {
+            // Protective MBR: one 0xEE entry covering the disk (at most
+            // what 32 bits can say).
+            let e = &mut sector0[MBR_TABLE..MBR_TABLE + 16];
+            e[1..4].copy_from_slice(&[0x00, 0x02, 0x00]);
+            e[4] = 0xEE;
+            e[5..8].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
+            e[8..12].copy_from_slice(&1u32.to_le_bytes());
+            let covered = (disk_blocks - 1).min(u32::MAX as u64) as u32;
+            e[12..16].copy_from_slice(&covered.to_le_bytes());
+            writes.push((0, sector0));
+
+            let entries = vec![0u8; entry_blocks as usize * b];
+            let entries_crc = crc32(&entries[..(GPT_ENTRIES * GPT_ENTRY_SIZE) as usize]);
+            let header = |current: u64, other: u64, entries_lba: u64| {
+                let mut h = vec![0u8; b];
+                h[0..8].copy_from_slice(b"EFI PART");
+                h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+                h[12..16].copy_from_slice(&92u32.to_le_bytes());
+                h[24..32].copy_from_slice(&current.to_le_bytes());
+                h[32..40].copy_from_slice(&other.to_le_bytes());
+                h[40..48].copy_from_slice(&(2 + entry_blocks).to_le_bytes());
+                h[48..56].copy_from_slice(&(last - 1 - entry_blocks).to_le_bytes());
+                h[56..72].copy_from_slice(&id);
+                h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+                h[80..84].copy_from_slice(&(GPT_ENTRIES as u32).to_le_bytes());
+                h[84..88].copy_from_slice(&(GPT_ENTRY_SIZE as u32).to_le_bytes());
+                h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+                let crc = crc32(&h[..92]);
+                h[16..20].copy_from_slice(&crc.to_le_bytes());
+                h
+            };
+            // Backup first, then the primary: a table half written is
+            // found broken, never half old.
+            writes.push((last - entry_blocks, entries.clone()));
+            writes.push((last, header(last, 1, last - entry_blocks)));
+            writes.push((2, entries));
+            writes.push((1, header(1, last, 2)));
+        }
+    }
+    Ok(writes)
 }
 
 #[cfg(test)]

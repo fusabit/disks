@@ -166,9 +166,19 @@ pub enum Event {
     Note {
         message: String,
     },
-    /// [`Task::Inspect`]: what was read.
+    /// [`Task::Inspect`]: what was read. Apply sends it too, at the end,
+    /// for every disk it changed (`disk` set): what it read there (as
+    /// root on a physical disk), so the app shows the real file systems
+    /// even where macOS can't read them.
     Details {
         partitions: Vec<PartitionDetails>,
+        /// The disk (Apply); `None` for Inspect (its one disk).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk: Option<String>,
+        /// The disk holds an MBR without partitions, which macOS reports
+        /// as no partition table at all.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        empty_mbr: bool,
     },
     /// [`Task::Check`]: one line per thing checked.
     Checked {

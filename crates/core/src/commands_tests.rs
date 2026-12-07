@@ -2,6 +2,7 @@ use super::*;
 use crate::model::{ApfsContainer, Location, Partition, PartitionScheme};
 use crate::ops::current_layout;
 use crate::safety::Protection;
+use crate::units::MIB;
 use crate::FsKind;
 
 fn disk() -> Disk {
@@ -125,14 +126,13 @@ fn fat32_names_are_upper_cased_in_the_command() {
         name: "photos".into(),
     };
     let cmds = for_operation(&op, &d, &layout).unwrap();
-    assert_eq!(
-        cmds[0].args,
-        ["addPartition", "disk5s2", "FAT32", "PHOTOS", "100000000B"]
-    );
+    assert_eq!(cmds[1].args[0], "add");
+    assert_eq!(cmds[1].args[5..], ["fat32", "PHOTOS"]);
+    assert_eq!(cmds[2].args[..3], ["eraseVolume", "FAT32", "PHOTOS"]);
 }
 
 #[test]
-fn whole_free_region_on_empty_table_uses_rest_of_disk() {
+fn a_partition_on_an_empty_table_is_our_own_entry_from_1_mib() {
     let mut d = disk();
     d.partitions.clear();
     let layout = current_layout(&d);
@@ -145,10 +145,18 @@ fn whole_free_region_on_empty_table_uses_rest_of_disk() {
         name: "ALL".into(),
     };
     let cmds = for_operation(&op, &d, &layout).unwrap();
+    // Never partitionDisk: it would add an EFI System partition.
+    let (start, len) = crate::ops::created_extent(r, r.size - 1000, 512).unwrap();
+    assert_eq!(start, MIB);
     assert_eq!(
-        cmds[0].args,
-        ["partitionDisk", "disk5", "1", "GPT", "ExFAT", "ALL", "R"]
+        cmds.iter().map(ToolCommand::display).collect::<Vec<_>>(),
+        [
+            "diskutil unmountDisk disk5".to_string(),
+            format!("fusabit-write-table add disk5 GPT {MIB} {len} basic ALL"),
+            format!("diskutil eraseVolume ExFAT ALL <partition at byte {MIB}>"),
+        ]
     );
+    assert!(start + len <= r.offset + r.size);
 }
 
 #[test]

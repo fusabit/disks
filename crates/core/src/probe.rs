@@ -96,6 +96,32 @@ pub fn is_ntfs(start: &[u8]) -> bool {
     start.len() >= 512 && &start[3..11] == b"NTFS    " && start[510] == 0x55 && start[511] == 0xAA
 }
 
+/// The file system that really is at the start of a partition (its first
+/// [`PROBE_LEN`] bytes), by its own signature, whatever macOS reports or
+/// the partition type says. `None`: nothing we recognise (e.g. zeros).
+/// Apply uses it to check every step's result.
+pub fn detect_fs(start: &[u8]) -> Option<FsKind> {
+    if let Some(ext) = parse_ext(start) {
+        return Some(ext.kind);
+    }
+    if is_ntfs(start) {
+        return Some(FsKind::Ntfs);
+    }
+    let boot = start.get(..512)?;
+    let signed = boot[510] == 0x55 && boot[511] == 0xAA;
+    if signed && &boot[3..11] == b"EXFAT   " {
+        return Some(FsKind::Exfat);
+    }
+    // APFS container superblock (block 0), HFS+/HFSX volume header (1024).
+    if start.get(32..36) == Some(b"NXSB") {
+        return Some(FsKind::Apfs);
+    }
+    if matches!(start.get(1024..1026), Some(b"H+" | b"HX")) {
+        return Some(FsKind::HfsPlus);
+    }
+    parse_fat(start).map(|f| f.kind)
+}
+
 /// The minimum size from `resize2fs -P` ("Estimated minimum size of the
 /// filesystem: N", in file-system blocks), in bytes.
 pub fn resize2fs_minimum(output: &str, block_size: u64) -> Option<u64> {

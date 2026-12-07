@@ -100,7 +100,7 @@ fn subcommand_writes(program: Program, args: &[String]) -> Option<bool> {
     let first = args.first()?.as_str();
     match program {
         Program::PartitionTable => {
-            return matches!(first, "add" | "edit" | "move" | "resume").then_some(true)
+            return matches!(first, "new" | "add" | "edit" | "move" | "resume").then_some(true)
         }
         Program::Bundled(tool) => return bundled_writes(tool, args),
         Program::Diskutil => {}
@@ -635,6 +635,13 @@ mod tests {
         );
         assert!(p(&["add", "disk5", "GPT", "1048576", "1048576", "zfs", "X"]).is_err());
         assert!(p(&["add", "disk6", "GPT", "1048576", "1048576", "basic", "X"]).is_err());
+        // A new, empty table: either type, whatever the disk has now.
+        p(&["new", "disk5", "GPT"]).unwrap();
+        p(&["new", "disk5", "MBR"]).unwrap();
+        assert!(p(&["new", "disk5", "APM"]).is_err());
+        assert!(p(&["new", "disk6", "GPT"]).is_err());
+        assert!(p(&["new", "disk5", "GPT", "extra"]).is_err());
+        check(&table(&["new", "disk5", "MBR"]), &d, DEV).unwrap();
     }
 
     fn bundled(tool: FsTool, writes: bool, args: &[&str]) -> ToolCommand {

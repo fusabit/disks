@@ -14,9 +14,10 @@
 use fusabit_core::commands;
 use fusabit_core::ops::Policy;
 use fusabit_core::probe::{self, parse_ext};
-use fusabit_core::{partition_display_name, Disk, FsKind, Inventory, Partition};
+use fusabit_core::table;
+use fusabit_core::{partition_display_name, Disk, FsKind, Inventory, Partition, PartitionScheme};
 
-use crate::raw::read_partition_start;
+use crate::raw::{read_first_block, read_partition_start};
 use crate::tool;
 
 fn worth_probing(p: &Partition) -> bool {
@@ -47,6 +48,13 @@ pub fn enrich(inv: &mut Inventory) {
     for d in &mut inv.disks {
         if d.protection.is_protected {
             continue;
+        }
+        if d.scheme == PartitionScheme::None && d.partitions.is_empty() {
+            // macOS lists no scheme for an MBR without partitions (a new,
+            // empty MBR table); sector 0 says what it is.
+            if read_first_block(d).is_ok_and(|b| table::is_empty_mbr(&b)) {
+                d.scheme = PartitionScheme::Mbr;
+            }
         }
         for i in 0..d.partitions.len() {
             if !worth_probing(&d.partitions[i]) {

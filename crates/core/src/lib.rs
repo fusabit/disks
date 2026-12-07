@@ -12,6 +12,7 @@ pub mod probe;
 pub mod safety;
 pub mod table;
 pub mod units;
+pub mod verify;
 
 pub use fs_kind::{partition_display_name, FsKind};
 pub use model::*;

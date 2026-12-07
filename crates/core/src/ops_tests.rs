@@ -194,7 +194,17 @@ fn create_in_free_space_splits_it() {
     );
     assert_eq!(
         plan.steps[0].commands,
-        vec!["diskutil addPartition disk5s3 ExFAT DATA 500000000B"]
+        vec![
+            "diskutil unmountDisk disk5".to_string(),
+            format!(
+                "fusabit-write-table add disk5 GPT {} 499999744 basic DATA",
+                trailing_free_offset()
+            ),
+            format!(
+                "diskutil eraseVolume ExFAT DATA <partition at byte {}>",
+                trailing_free_offset()
+            ),
+        ]
     );
     let p = &plan.previews[0];
     let new = p
@@ -204,7 +214,8 @@ fn create_in_free_space_splits_it() {
         .unwrap();
     assert_eq!(
         (new.offset, new.size),
-        (trailing_free_offset(), 500_000_000)
+        (trailing_free_offset(), 499_999_744),
+        "exactly what the commands make: whole blocks"
     );
     assert_eq!(free_regions(p).len(), 1);
 }
@@ -259,7 +270,11 @@ fn create_after_a_queued_create_refers_to_that_step() {
     );
     assert_eq!(
         plan.steps[1].commands,
-        vec!["diskutil addPartition <partition created by step 1> ExFAT Two 100000000B"]
+        vec![
+            "diskutil unmountDisk disk5",
+            "fusabit-write-table add disk5 GPT 1600126976 99999744 basic Two",
+            "diskutil eraseVolume ExFAT Two <partition at byte 1600126976>"
+        ]
     );
 }
 
@@ -341,8 +356,8 @@ fn new_mbr_table_erases_everything_and_limits_what_follows() {
     assert_eq!(
         mbr.steps[0].commands,
         vec![
-            "diskutil partitionDisk disk5 1 MBR FAT32 FUSATMP R",
-            "diskutil eraseVolume free none disk5s1"
+            "diskutil unmountDisk disk5",
+            "fusabit-write-table new disk5 MBR"
         ]
     );
     assert_eq!(
@@ -372,12 +387,16 @@ fn new_mbr_table_erases_everything_and_limits_what_follows() {
     );
     assert_eq!(
         two.steps[1].commands,
-        vec!["diskutil partitionDisk disk5 2 MBR FAT32 A 300000000B free none R"]
+        vec![
+            "diskutil unmountDisk disk5",
+            "fusabit-write-table add disk5 MBR 1048576 299999744 fat32 A",
+            "diskutil eraseVolume FAT32 A <partition at byte 1048576>"
+        ]
     );
     assert_eq!(two.error, None, "MBR partitions can go next to others");
     assert_eq!(
         two.steps[2].commands[1],
-        "fusabit-write-table add disk5 MBR 300941312 299999744 fat32 B"
+        "fusabit-write-table add disk5 MBR 301989888 299999744 fat32 B"
     );
 }
 
@@ -643,7 +662,7 @@ fn rebind_finds_partitions_by_where_they_start() {
 }
 
 #[test]
-fn new_gpt_table_then_first_partition_uses_partition_disk() {
+fn new_gpt_table_is_empty_and_the_first_partition_starts_at_1_mib() {
     let i = inv(vec![test_image()]);
     let plan = plan(
         &i,
@@ -656,12 +675,25 @@ fn new_gpt_table_then_first_partition_uses_partition_disk() {
     assert_eq!(plan.error, None);
     assert_eq!(
         plan.steps[0].commands,
-        vec!["diskutil eraseDisk free none GPT disk5"]
+        vec![
+            "diskutil unmountDisk disk5",
+            "fusabit-write-table new disk5 GPT"
+        ]
     );
     assert_eq!(
         plan.steps[1].commands,
-        vec!["diskutil partitionDisk disk5 2 GPT APFS Mac 500000000B free none R"]
+        vec![
+            "diskutil unmountDisk disk5",
+            "fusabit-write-table add disk5 GPT 1048576 499999744 hfsplus Mac",
+            "diskutil eraseVolume APFS Mac <partition at byte 1048576>"
+        ]
     );
+    let new = plan.previews[0]
+        .regions
+        .iter()
+        .find(|r| matches!(r.content, RegionContent::New { .. }))
+        .unwrap();
+    assert_eq!((new.offset, new.size), (1_048_576, 499_999_744));
 }
 
 #[test]
@@ -1039,13 +1071,13 @@ fn empty_names_show_in_the_summary_and_the_commands() {
         exfat.steps[0].summary
     );
     assert!(
-        exfat.steps[0].commands[0].contains("ExFAT Untitled"),
+        exfat.steps[0].commands[2].contains("ExFAT Untitled"),
         "{:?}",
         exfat.steps[0].commands
     );
     let fat = p(NewFs::Fat32, "");
     assert!(
-        fat.steps[0].commands[0].contains("UNTITLED"),
+        fat.steps[0].commands[2].contains("UNTITLED"),
         "{:?}",
         fat.steps[0].commands
     );

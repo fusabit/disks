@@ -238,7 +238,43 @@ async fn check_for_errors(disk: String, partition: Option<String>) -> Result<Che
 /// later scan while the partitions are unchanged (`inspect::apply_details`).
 static DETAILS: Mutex<Option<HashMap<String, Vec<PartitionDetails>>>> = Mutex::new(None);
 
+/// Disks (id, size) the helper last found with an MBR without partitions:
+/// macOS lists them with no partition table, and only root can read
+/// sector 0 of a physical disk.
+static EMPTY_MBR: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+/// Keeps what an Apply's helper read about `disk` (`Event::Details`).
+fn remember_details(disk: &str, partitions: Vec<PartitionDetails>, empty_mbr: bool) {
+    DETAILS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(disk.to_string(), partitions);
+    let mut empty = EMPTY_MBR.lock().unwrap_or_else(|e| e.into_inner());
+    empty.retain(|(d, _)| d != disk);
+    if empty_mbr {
+        if let Ok(inv) = fusabit_platform::discover_quick() {
+            if let Some(d) = inv.disks.iter().find(|d| d.id == disk) {
+                empty.push((disk.to_string(), d.size));
+            }
+        }
+    }
+}
+
 fn add_known_details(inv: &mut Inventory) {
+    {
+        let empty = EMPTY_MBR.lock().unwrap_or_else(|e| e.into_inner());
+        for d in &mut inv.disks {
+            if d.scheme == fusabit_core::PartitionScheme::None
+                && d.partitions.is_empty()
+                && empty
+                    .iter()
+                    .any(|(id, size)| *id == d.id && *size == d.size)
+            {
+                d.scheme = fusabit_core::PartitionScheme::Mbr;
+            }
+        }
+    }
     let known = DETAILS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(known) = known.as_ref() else { return };
     for d in &mut inv.disks {
@@ -262,7 +298,7 @@ async fn inspect_disk(state: State<'_, AppState>, disk: String) -> Result<Invent
         let details = events
             .into_iter()
             .find_map(|ev| match ev {
-                Event::Details { partitions } => Some(partitions),
+                Event::Details { partitions, .. } => Some(partitions),
                 _ => None,
             })
             .ok_or("The helper did not report the details.")?;
@@ -477,6 +513,11 @@ fn run_change(
         Event::Note { message } => report.notes.push(message.clone()),
         Event::InUse { items } => report.in_use.extend(items.iter().cloned()),
         Event::Stopped { .. } => report.stopped = true,
+        Event::Details {
+            partitions,
+            disk: Some(disk),
+            empty_mbr,
+        } => remember_details(disk, partitions.clone(), *empty_mbr),
         Event::Disconnected {
             step,
             disk,

@@ -515,3 +515,116 @@ fn gpt_move_changes_both_copies_and_keeps_the_rest() {
         .unwrap_err()
         .contains("no partition"));
 }
+
+/// Applies the writes of `new_table` to an in-memory disk.
+fn written(scheme: NewScheme, blocks: u64, block: u64) -> Vec<u8> {
+    let mut disk = vec![0xA5u8; (blocks * block) as usize];
+    for (lba, data) in new_table(scheme, blocks, block, [7; 16]).unwrap() {
+        let at = (lba * block) as usize;
+        disk[at..at + data.len()].copy_from_slice(&data);
+    }
+    disk
+}
+
+#[test]
+fn a_new_gpt_is_empty_and_valid_in_both_copies() {
+    for block in [512u64, 4096] {
+        let blocks = 64 * 1024 * 1024 / block;
+        let disk = written(NewScheme::Gpt, blocks, block);
+        let b = block as usize;
+        // Protective MBR.
+        assert_eq!(&disk[510..512], &[0x55, 0xAA]);
+        assert_eq!(disk[446 + 4], 0xEE);
+        assert_eq!(u32_at(&disk, 446 + 8), 1);
+        assert_eq!(u32_at(&disk, 446 + 12) as u64, blocks - 1);
+        let primary = &disk[b..2 * b];
+        let loc = gpt_locate(primary, block).unwrap();
+        assert_eq!(loc.entries_lba, 2);
+        assert_eq!(loc.backup_lba, blocks - 1);
+        let entries = &disk[2 * b..2 * b + loc.entries_len as usize];
+        assert!(entries.iter().all(|&x| x == 0));
+        assert!(header_ok(primary, entries));
+        let backup = &disk[(blocks as usize - 1) * b..];
+        assert!(header_ok(backup, entries));
+        assert_eq!(u64_at(backup, 24), blocks - 1);
+        assert_eq!(u64_at(backup, 32), 1);
+        let backup_entries_lba = u64_at(backup, 72);
+        let be = &disk[backup_entries_lba as usize * b..][..loc.entries_len as usize];
+        assert!(be.iter().all(|&x| x == 0));
+        let entry_blocks = 16384 / block;
+        assert_eq!(u64_at(primary, 40), 2 + entry_blocks);
+        assert_eq!(u64_at(primary, 48), blocks - 2 - entry_blocks);
+        assert_eq!(&primary[56..72], &[7; 16]);
+        // A partition can be added to it, covering 1 MiB to the end.
+        let first = 1024 * 1024 / block;
+        let up = gpt_add(
+            primary,
+            entries,
+            backup,
+            first,
+            u64_at(primary, 48),
+            EntryKind::BasicData,
+            [1; 16],
+            "",
+        )
+        .unwrap();
+        assert!(header_ok(&up.primary_header, &up.entries));
+        // The rest of the disk is untouched.
+        assert_eq!(disk[1024 * 1024], 0xA5);
+    }
+}
+
+#[test]
+fn a_new_mbr_is_empty_and_clears_the_old_gpt() {
+    let blocks = 64 * 1024 * 1024 / 512;
+    let mut disk = written(NewScheme::Gpt, blocks, 512);
+    for (lba, data) in new_table(NewScheme::Mbr, blocks, 512, [9; 16]).unwrap() {
+        let at = lba as usize * 512;
+        disk[at..at + data.len()].copy_from_slice(&data);
+    }
+    assert_eq!(&disk[510..512], &[0x55, 0xAA]);
+    assert!(disk[446..510].iter().all(|&x| x == 0), "no partitions");
+    assert_eq!(&disk[440..444], &[9; 4]);
+    assert!(
+        disk[512..34 * 512].iter().all(|&x| x == 0),
+        "primary GPT gone"
+    );
+    let end = disk.len();
+    assert!(
+        disk[end - 33 * 512..].iter().all(|&x| x == 0),
+        "backup GPT gone"
+    );
+    assert!(gpt_locate(&disk[512..1024], 512).is_err());
+    // A partition can be added to it.
+    assert!(mbr_add(
+        &disk[..512],
+        blocks,
+        2048,
+        blocks - 2048,
+        EntryKind::BasicData
+    )
+    .is_ok());
+}
+
+#[test]
+fn a_new_table_needs_room_and_a_sane_block_size() {
+    assert!(new_table(NewScheme::Gpt, 40, 512, [0; 16]).is_err());
+    assert!(new_table(NewScheme::Gpt, 1 << 20, 1000, [0; 16]).is_err());
+}
+
+#[test]
+fn an_empty_mbr_is_recognised_and_nothing_else_is() {
+    let blocks = 64 * 1024 * 1024 / 512;
+    let mbr = &written(NewScheme::Mbr, blocks, 512)[..512];
+    assert!(is_empty_mbr(mbr));
+    let gpt = &written(NewScheme::Gpt, blocks, 512)[..512];
+    assert!(!is_empty_mbr(gpt), "a protective MBR has an entry");
+    let mut fat = vec![0u8; 512];
+    fat[0] = 0xEB;
+    fat[510] = 0x55;
+    fat[511] = 0xAA;
+    assert!(!is_empty_mbr(&fat), "a file system on the whole disk");
+    assert!(!is_empty_mbr(&[0u8; 512]), "blank");
+    let one = mbr_add(mbr, blocks, 2048, 4096, EntryKind::Fat32).unwrap();
+    assert!(!is_empty_mbr(&one));
+}
