@@ -208,6 +208,8 @@ export interface ApplyReport {
    *  nothing on the disk was changed. */
   changes: { step: number; summary: string; change: string }[];
   notes: string[];
+  /** Partitions apps have files open on: the run stopped before writing. */
+  inUse: { partition: string; name: string; apps: string[] }[];
 }
 
 export interface AppInfo {

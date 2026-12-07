@@ -786,6 +786,9 @@ code.raw { font-size: 11.5px; }
   color: var(--accent);
 }
 .seg.fs-free .badge, .seg.fs-efi .badge, .seg.fs-recovery .badge, .seg.fs-unknown .badge { background: var(--accent); color: var(--on-fs); }
+.badge.mounted { background: transparent; color: var(--on-fs); border: 1px solid var(--on-fs); }
+.seg.fs-free .badge.mounted, .seg.fs-efi .badge.mounted, .seg.fs-recovery .badge.mounted, .seg.fs-unknown .badge.mounted { background: transparent; color: var(--text); border-color: var(--line); }
+.tag.mounted { color: var(--muted); border: 1px solid var(--line); background: transparent; }
 .legend-pending { color: var(--muted); }
 .pending-swatch {
   border: 1.5px dashed var(--accent-text);

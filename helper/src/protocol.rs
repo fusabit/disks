@@ -83,6 +83,17 @@ pub struct PartitionDetails {
     pub resize_limits: Option<ResizeLimits>,
 }
 
+/// A mounted partition apps are using ([`Event::InUse`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InUse {
+    pub partition: String,
+    /// The partition's name as shown in the app.
+    pub name: String,
+    /// The apps, by name ("Microsoft Word"); empty when unknown.
+    pub apps: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StepState {
@@ -124,6 +135,12 @@ pub enum Event {
         step: usize,
         done: u64,
         total: u64,
+    },
+    /// Partitions apps have files open on: nothing was unmounted or
+    /// written (checked before the first step), or the step that needed
+    /// them unmounted stopped before writing.
+    InUse {
+        items: Vec<InUse>,
     },
     /// Something the user should know after the run (e.g. a partition
     /// left unmounted because its step failed).

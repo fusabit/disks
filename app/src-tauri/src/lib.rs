@@ -306,6 +306,9 @@ struct ApplyReport {
     changes: Vec<Change>,
     /// Things to know after the run (e.g. a partition left unmounted).
     notes: Vec<String>,
+    /// Partitions apps are using: the run stopped before writing (the
+    /// app offers Try again).
+    in_use: Vec<fusabit_helper::protocol::InUse>,
 }
 
 /// Run the queue, in order, after the user confirmed. Rescans before each
@@ -420,6 +423,7 @@ fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
             change: change.clone(),
         }),
         Event::Note { message } => report.notes.push(message.clone()),
+        Event::InUse { items } => report.in_use.extend(items.iter().cloned()),
         _ => {}
     };
     let outcome = helper_client::run(&request, launch, &prompt, &mut on_event);

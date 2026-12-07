@@ -1165,6 +1165,7 @@ function segment(d: Disk, row: Row, key: string | null): HTMLElement {
       row.repair ? h("span", { class: "badge" }, "Repair") : null,
       row.formatted ? h("span", { class: "badge" }, "Format") : null,
       row.resized ? h("span", { class: "badge" }, "Resize") : null,
+      mountedBadge(row, "badge mounted"),
     ),
     h("span", { class: "seg-size" }, [formatBytes(row.size), row.kind === "free" ? "" : row.name].filter(Boolean).join(" · ")),
   );
@@ -1307,8 +1308,23 @@ function detailsCard(title: string, chip: HTMLElement, rows: [string, string | H
 
 // ---------------------------------------------------------------- table
 
+/** Where a partition (or any volume of its APFS container) is mounted. */
+function mountPointsOf(p: Partition | undefined): string[] {
+  if (!p) return [];
+  const points = [p.mountPoint, ...(p.apfsContainer?.volumes ?? []).map((v) => v.mountPoint)];
+  return points.filter((m): m is string => !!m);
+}
+
+/** "Mounted" marker for a partition that is mounted now (not for queued rows). */
+function mountedBadge(row: Row, cls: string): HTMLElement | null {
+  if (row.kind === "new" || row.kind === "free") return null;
+  const points = mountPointsOf(row.part);
+  return points.length ? h("span", { class: cls, title: `Mounted at ${points.join(", ")}` }, "Mounted") : null;
+}
+
 function statusTags(row: Row): (HTMLElement | null)[] {
   return [
+    mountedBadge(row, "tag mounted"),
     row.kind === "new" ? h("span", { class: "tag pending" }, "New") : null,
     row.kind === "deleted" ? h("span", { class: "tag pending" }, "Delete") : null,
     row.repair ? h("span", { class: "tag pending" }, "Repair") : null,

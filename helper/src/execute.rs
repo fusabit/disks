@@ -21,7 +21,7 @@ use fusabit_core::ops::{self, Operation, Policy};
 use fusabit_core::{assess, Disk, FsKind, Inventory};
 use fusabit_disk_io::tool::{self as diskio, ToolError};
 
-use crate::protocol::{Event, StepState};
+use crate::protocol::{Event, InUse, StepState};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -56,6 +56,14 @@ fn hold(disk: &str) -> Result<Box<dyn Hold>, String> {
 
 /// diskutil commands that mount what they make or need the volume
 /// mounted: mounts are let through while they run.
+fn is_unmount(cmd: &ToolCommand) -> bool {
+    cmd.program == Program::Diskutil
+        && matches!(
+            cmd.args.first().map(String::as_str),
+            Some("unmount" | "unmountDisk")
+        )
+}
+
 fn lets_mount(cmd: &ToolCommand) -> bool {
     cmd.program == Program::Diskutil
         && cmd.writes
@@ -63,6 +71,98 @@ fn lets_mount(cmd: &ToolCommand) -> bool {
             cmd.args.first().map(String::as_str),
             Some("unmount" | "unmountDisk" | "mount" | "mountDisk")
         )
+}
+
+/// Apps with files open on the volume mounted at `mount_point`.
+fn apps_using(mount_point: &str) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        fusabit_platform::macos::in_use::apps_using(mount_point)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = mount_point;
+        Vec::new()
+    }
+}
+
+/// The partitions of `d` named in `ids` that are mounted and in use.
+fn in_use_of(d: &Disk, ids: &[String]) -> Vec<InUse> {
+    d.partitions
+        .iter()
+        .filter(|p| ids.contains(&p.id) && p.fs != FsKind::Apfs)
+        .filter_map(|p| {
+            let apps = apps_using(p.mount_point.as_deref()?);
+            (!apps.is_empty()).then(|| InUse {
+                partition: p.id.clone(),
+                name: p.display_name.clone(),
+                apps,
+            })
+        })
+        .collect()
+}
+
+/// Before anything runs: the mounted partitions the queue needs unmounted
+/// (all of a disk's when a step unmounts the whole disk, else the step's
+/// own partition) that apps have files open on. Read-only; nothing is
+/// unmounted, never forced.
+fn preflight(ops: &[Operation], inv: &Inventory, allowed: &BTreeSet<String>) -> Vec<InUse> {
+    let mut out: Vec<InUse> = Vec::new();
+    for op in ops {
+        let Ok(d) = find(inv, op.disk()) else {
+            continue;
+        };
+        if !allowed.contains(&d.id) {
+            continue;
+        }
+        let target = match op {
+            Operation::ResizePartition { partition, .. }
+            | Operation::DeletePartition { partition, .. }
+            | Operation::FormatPartition { partition, .. } => Some(partition.clone()),
+            Operation::Repair { partition, .. } => partition.clone(),
+            _ => None,
+        };
+        let cmds = commands::for_operation(op, &d, &ops::current_layout(&d)).unwrap_or_default();
+        let whole = cmds.iter().any(|c| {
+            c.program == Program::Diskutil
+                && matches!(
+                    c.args.first().map(String::as_str),
+                    Some("unmountDisk" | "eraseDisk" | "partitionDisk")
+                )
+        });
+        let ids: Vec<String> = if whole {
+            d.partitions.iter().map(|p| p.id.clone()).collect()
+        } else {
+            target.into_iter().collect()
+        };
+        for item in in_use_of(&d, &ids) {
+            if !out.iter().any(|i| i.partition == item.partition) {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
+/// "Microsoft Word is using files on UNTITLED; …"
+pub fn in_use_text(items: &[InUse]) -> String {
+    items
+        .iter()
+        .map(|i| {
+            let who = match i.apps.as_slice() {
+                [] => "An app".to_string(),
+                [one] => one.clone(),
+                many => format!(
+                    "{} and {}",
+                    many[..many.len() - 1].join(", "),
+                    many[many.len() - 1]
+                ),
+            };
+            let verb = if i.apps.len() > 1 { "are" } else { "is" };
+            format!("{who} {verb} using files on {}", i.name)
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Where a partition starts, before and after the run.
@@ -136,7 +236,19 @@ pub fn run(
     let mut needs_admin = false;
     // The partition (disk, start) of the step that failed.
     let mut failed_at: Option<(String, u64)> = None;
+    // Apps using a partition the queue needs: stop before anything runs.
+    let busy = preflight(ops, &current, allowed);
+    if !busy.is_empty() {
+        error = Some(format!(
+            "Nothing was changed: {}. Quit the app or close those files, then try again.",
+            in_use_text(&busy)
+        ));
+        emit(Event::InUse { items: busy });
+    }
     for (i, queued) in ops.iter().enumerate() {
+        if error.is_some() {
+            break;
+        }
         emit(Event::Step {
             step: i,
             state: StepState::Running,
@@ -244,6 +356,42 @@ pub fn run(
                     }
                     Err(e) if cmd.optional => {
                         eprintln!("fusabit-helper: optional command failed: {e}");
+                    }
+                    Err(e) if is_unmount(&cmd) => {
+                        // Refused (never forced): say who is using what.
+                        let text = e.to_string();
+                        let mounted: Vec<String> = disk
+                            .partitions
+                            .iter()
+                            .filter(|p| p.mount_point.is_some())
+                            .map(|p| p.id.clone())
+                            .collect();
+                        let mut items = in_use_of(&disk, &mounted);
+                        if items.is_empty() {
+                            #[cfg(target_os = "macos")]
+                            let dissenter = fusabit_platform::macos::in_use::parse_dissenter(&text);
+                            #[cfg(not(target_os = "macos"))]
+                            let dissenter: Option<String> = None;
+                            if let (Some(app), Some(p)) = (
+                                dissenter,
+                                disk.partitions.iter().find(|p| p.mount_point.is_some()),
+                            ) {
+                                items.push(InUse {
+                                    partition: p.id.clone(),
+                                    name: p.display_name.clone(),
+                                    apps: vec![app],
+                                });
+                            }
+                        }
+                        if items.is_empty() {
+                            return Err(e);
+                        }
+                        let message = format!(
+                            "{}. This step stopped before writing anything. Quit the app or close those files, then try again.",
+                            in_use_text(&items)
+                        );
+                        emit(Event::InUse { items });
+                        return Err(ToolError::Refused(message));
                     }
                     Err(e) => return Err(e),
                 }

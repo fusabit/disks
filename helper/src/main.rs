@@ -105,6 +105,20 @@ fn run(args: &[String], log: &mut Log) -> u8 {
                 }
             }
             Event::Note { message } => log.line(&format!("note: {message}")),
+            Event::InUse { items } => {
+                for i in items {
+                    log.line(&format!(
+                        "in use: {} ({}) by {}",
+                        i.partition,
+                        i.name,
+                        if i.apps.is_empty() {
+                            "an unknown app".into()
+                        } else {
+                            i.apps.join(", ")
+                        }
+                    ))
+                }
+            }
             Event::Refused { message } => log.line(&format!("refused: {message}")),
             Event::Details { partitions } => log.line(&format!(
                 "read the details of {} partition(s)",

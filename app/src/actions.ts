@@ -985,6 +985,7 @@ export function applyChanges(opts: {
 
   function run(): false {
     ran = true;
+    let retry = false;
     dialog.dismissable = false;
     opts.setApplying(true);
     const steps = plan.steps.map((s) => stepItem(s.summary));
@@ -1024,6 +1025,18 @@ export function applyChanges(opts: {
           );
           return;
         }
+        if (r.inUse.length && r.changes.length === 0) {
+          // Apps have files open on a partition the queue needs: nothing
+          // was unmounted or written. Never forced.
+          retry = true;
+          steps.forEach((s) => s.set("skipped"));
+          dialog.setBody(
+            h("p", { class: "result bad" }, "Nothing was changed: a partition is in use."),
+            h("ul", {}, ...r.inUse.map((u) => h("li", {}, inUseLine(u)))),
+            h("p", {}, "Save your work and quit the app (or close its files on that partition), then press Try again. Your pending changes are still in the queue."),
+          );
+          return;
+        }
         // Something may have been written: the queue no longer matches the disks.
         keepQueue = false;
         steps.forEach((s, i) => {
@@ -1056,6 +1069,8 @@ export function applyChanges(opts: {
             changed,
             ...notes,
             r.needsAdmin ? h("p", {}, ADMIN_HELP) : null,
+            ...r.inUse.map((u) => h("p", {}, `${inUseLine(u)}. That step stopped before writing.`)),
+            ...r.inUse.map((u) => h("p", {}, `${inUseLine(u)}.`)),
             notRun > 0 ? h("p", { class: "muted" }, `The ${notRun === 1 ? "next change was" : `${notRun} later changes were`} not run and ${notRun === 1 ? "has" : "have"} been removed from the queue.`) : null,
             h("p", { class: "muted" }, "The disks are scanned again so you see their real state."),
           );
@@ -1076,8 +1091,21 @@ export function applyChanges(opts: {
         void stop.then((f) => f());
         opts.setApplying(false);
         dialog.dismissable = true;
-        dialog.setButtons([{ label: "Close", kind: "primary", autofocus: true }]);
+        dialog.setButtons(
+          retry
+            ? [
+                { label: "Cancel" },
+                { label: "Try again", kind: "primary", autofocus: true, action: () => run() },
+              ]
+            : [{ label: "Close", kind: "primary", autofocus: true }],
+        );
       });
     return false;
   }
+}
+
+/** "Microsoft Word is using files on UNTITLED" */
+function inUseLine(u: { name: string; apps: string[] }): string {
+  const who = u.apps.length === 0 ? "An app" : u.apps.length === 1 ? u.apps[0] : `${u.apps.slice(0, -1).join(", ")} and ${u.apps[u.apps.length - 1]}`;
+  return `${who} ${u.apps.length > 1 ? "are" : "is"} using files on ${u.name}`;
 }

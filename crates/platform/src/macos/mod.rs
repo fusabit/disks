@@ -1,6 +1,7 @@
 //! macOS discovery via `diskutil list -plist` and `diskutil info -plist`.
 
 mod assemble;
+pub mod in_use;
 #[cfg(target_os = "macos")]
 pub mod mount_guard;
 mod plist_types;
