@@ -103,10 +103,12 @@ pub fn verify_step(
         let Some(want) = what else { continue };
         let found = match real_fs(p) {
             Some(Some(kind)) => kind,
-            Some(None) => return Err(format!(
+            Some(None) => {
+                return Err(format!(
                 "the partition at {at} holds no file system that can be recognised ({} planned)",
                 want.label()
-            )),
+            ))
+            }
             None => p.fs,
         };
         if found != want {
