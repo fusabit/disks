@@ -24,7 +24,11 @@ export const api = {
   resumeMove: (disk: string) => invoke<ApplyReport>("resume_move", { disk }),
   discardMove: (disk: string) => invoke<void>("discard_move", { disk }),
   info: () => invoke<AppInfo>("app_info"),
-  setMenu: (enabled: Record<string, boolean>) => invoke<void>("set_menu_state", { enabled }),
+  setMenu: (enabled: Record<string, boolean>, labels?: Record<string, string>) => invoke<void>("set_menu_state", { enabled, labels }),
+  /** Mount or unmount a partition now (not queued; no data changes).
+   *  `inUse` lists apps that kept an unmount from happening. */
+  setMounted: (disk: string, partition: string, mount: boolean) =>
+    invoke<{ inUse: { partition: string; name: string; apps: string[] }[] }>("set_mounted", { disk, partition, mount }),
   openLink: (which: "website" | "repository") => invoke<void>("open_link", { which }),
 };
 

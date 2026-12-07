@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager, Runtime, Wry};
 pub const ABOUT: &str = "about";
 
 /// Items whose enabled state follows the selection.
-pub const ACTION_ITEMS: [(&str, &str, Option<&str>); 9] = [
+pub const ACTION_ITEMS: [(&str, &str, Option<&str>); 10] = [
     ("undo", "Undo", Some("CmdOrCtrl+Z")),
     ("disk.new-table", "New Partition Table…", None),
     ("disk.check", "Check Disk for Errors", None),
@@ -20,6 +20,8 @@ pub const ACTION_ITEMS: [(&str, &str, Option<&str>); 9] = [
     ("partition.format", "Format…", None),
     ("partition.resize", "Resize…", None),
     ("partition.check", "Check Partition for Errors", None),
+    // "Mount" or "Unmount", whichever applies to the selection.
+    ("partition.mount", "Mount", None),
 ];
 
 /// Kept so items can be enabled and disabled later.
@@ -76,6 +78,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .item(&get("partition.format"))
         .item(&get("partition.resize"))
         .separator()
+        .item(&get("partition.mount"))
         .item(&get("partition.check"))
         .build()?;
     let window = SubmenuBuilder::new(app, "Window")
@@ -94,6 +97,17 @@ pub fn set_enabled(app: &AppHandle, enabled: &HashMap<String, bool>) {
         for (id, on) in enabled {
             if let Some(i) = items.0.get(id) {
                 let _ = i.set_enabled(*on);
+            }
+        }
+    }
+}
+
+/// Item texts that follow the selection ("Mount" / "Unmount").
+pub fn set_labels(app: &AppHandle, labels: &HashMap<String, String>) {
+    if let Some(items) = app.try_state::<MenuItems>() {
+        for (id, text) in labels {
+            if let Some(i) = items.0.get(id) {
+                let _ = i.set_text(text);
             }
         }
     }

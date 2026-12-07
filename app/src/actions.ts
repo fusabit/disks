@@ -1179,6 +1179,68 @@ export function applyChanges(opts: {
   }
 }
 
+// ---------------------------------------------------------------- mount
+
+/** Mount or unmount a partition now. Unmount is never forced: when apps
+ *  have files open there, a dialog names them, with Try again and Cancel. */
+export async function mountNow(opts: { disk: Disk; partition: string; name: string; mount: boolean; done: () => void }): Promise<void> {
+  const attempt = () => api.setMounted(opts.disk.id, opts.partition, opts.mount);
+  let ended = false;
+  const done = () => {
+    if (!ended) {
+      ended = true;
+      done();
+    }
+  };
+  const failed = (e: unknown) =>
+    openDialog({
+      title: opts.mount ? `Can't mount ${opts.name}` : `Can't unmount ${opts.name}`,
+      body: [h("p", { class: "error-text" }, String(e))],
+      buttons: [{ label: "Close", kind: "primary", autofocus: true }],
+    });
+  let r;
+  try {
+    r = await attempt();
+  } catch (e) {
+    failed(e);
+    done();
+    return;
+  }
+  if (r.inUse.length === 0) {
+    done();
+    return;
+  }
+  const list = h("ul", {}, ...r.inUse.map((u) => h("li", {}, `${inUseLine(u)}.`)));
+  const note = h("p", {}, "Save your work and quit the app (or close its files on this partition), then press Try again. Nothing was forced and nothing was changed.");
+  openDialog({
+    title: `${opts.name} is in use`,
+    body: [h("p", { class: "result bad" }, `${opts.name} was not unmounted: files on it are open.`), list, note],
+    buttons: [
+      { label: "Cancel", autofocus: true },
+      {
+        label: "Try again",
+        kind: "primary",
+        action: async () => {
+          let again;
+          try {
+            again = await attempt();
+          } catch (e) {
+            note.textContent = String(e);
+            return false;
+          }
+          if (again.inUse.length) {
+            list.replaceChildren(...again.inUse.map((u) => h("li", {}, `${inUseLine(u)}.`)));
+            return false;
+          }
+          done();
+          return undefined;
+        },
+      },
+    ],
+    onClose: () => done(),
+  });
+}
+
 // ---------------------------------------------------------------- interrupted move
 
 const HUB_ADVICE = "Connect the disk directly to the Mac, not through a hub or dock.";

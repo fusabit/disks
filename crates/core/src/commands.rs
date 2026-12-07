@@ -1186,6 +1186,27 @@ pub fn mount_partition(disk: &str, partition: &str) -> ToolCommand {
     ToolCommand::new(disk, true, &["mount", partition]).optional()
 }
 
+/// Mount (`mount`) or unmount a partition now, outside the queue (no
+/// data changes). An APFS partition is its container: all its volumes.
+/// Never forced: an unmount that apps prevent fails, and the caller says
+/// which app.
+pub fn mount_toggle(d: &Disk, partition: &str, mount: bool) -> Result<ToolCommand, String> {
+    let p = d
+        .partitions
+        .iter()
+        .find(|p| p.id == partition)
+        .ok_or_else(|| format!("{partition} is not on {}.", d.id))?;
+    if p.fs == crate::FsKind::Unallocated {
+        return Err("Free space can't be mounted.".into());
+    }
+    Ok(match (&p.apfs_container, mount) {
+        (Some(c), true) => ToolCommand::new(&d.id, true, &["mountDisk", &c.id]),
+        (Some(c), false) => ToolCommand::new(&d.id, true, &["unmountDisk", &c.id]),
+        (None, true) => ToolCommand::new(&d.id, true, &["mount", partition]),
+        (None, false) => ToolCommand::new(&d.id, true, &["unmount", partition]),
+    })
+}
+
 /// Read-only: the NTFS volume label (`ntfslabel <device>` prints it).
 pub fn ntfs_label(d: &Disk, partition: &str) -> ToolCommand {
     ToolCommand::bundled(&d.id, FsTool::Ntfslabel, false, &[&device(partition)])

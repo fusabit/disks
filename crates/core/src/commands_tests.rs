@@ -646,3 +646,36 @@ fn a_move_shrinks_before_and_grows_after() {
         )
     );
 }
+
+#[test]
+fn mount_and_unmount_now_never_force() {
+    let d = disk_with(FsKind::Fat32);
+    let shown1 = |c: ToolCommand| c.display();
+    assert_eq!(
+        shown1(mount_toggle(&d, "disk5s2", true).unwrap()),
+        "diskutil mount disk5s2"
+    );
+    assert_eq!(
+        shown1(mount_toggle(&d, "disk5s2", false).unwrap()),
+        "diskutil unmount disk5s2"
+    );
+    // APFS: the container (all its volumes).
+    let mut a = d.clone();
+    a.partitions[0].apfs_container = Some(crate::ApfsContainer {
+        id: "disk9".into(),
+        size: a.partitions[0].size,
+        physical_stores: vec![a.partitions[0].id.clone()],
+        volumes: vec![],
+    });
+    let id = a.partitions[0].id.clone();
+    assert_eq!(
+        shown1(mount_toggle(&a, &id, false).unwrap()),
+        "diskutil unmountDisk disk9"
+    );
+    assert_eq!(
+        shown1(mount_toggle(&a, &id, true).unwrap()),
+        "diskutil mountDisk disk9"
+    );
+    assert!(!shown1(mount_toggle(&d, "disk5s2", false).unwrap()).contains("force"));
+    assert!(mount_toggle(&d, "disk5s9", true).is_err());
+}

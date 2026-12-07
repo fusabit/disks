@@ -673,10 +673,102 @@ fn open_link(which: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// What Mount or Unmount did.
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MountResult {
+    /// Unmount was refused because apps have files open there (never
+    /// forced); empty when it worked.
+    in_use: Vec<fusabit_helper::protocol::InUse>,
+}
+
+/// Mounts or unmounts a partition now, outside the queue (no data
+/// changes), through `disk-io` (which refuses protected disks and, with
+/// `FUSABIT_IMAGES_ONLY=1`, anything but disk images). An APFS partition
+/// is its container's volumes. Unmount is never forced: when apps keep it
+/// busy, it says which.
+#[tauri::command]
+async fn set_mounted(
+    state: State<'_, AppState>,
+    disk: String,
+    partition: String,
+    mount: bool,
+) -> Result<MountResult, String> {
+    let result =
+        blocking(move || -> Result<MountResult, String> {
+            let inv = discover()?;
+            let mut d = find_disk(&inv, &disk)?;
+            d.protection = fusabit_core::assess(&d);
+            if d.protection.is_protected {
+                return Err(format!(
+                    "{disk} is locked; its partitions are not mounted or unmounted here."
+                ));
+            }
+            let p = d
+                .partitions
+                .iter()
+                .find(|p| p.id == partition)
+                .cloned()
+                .ok_or_else(|| format!("{partition} is no longer there. Refresh and try again."))?;
+            let cmd = fusabit_core::commands::mount_toggle(&d, &partition, mount)?;
+            match diskio::run(&cmd, &d, policy()) {
+                Ok(_) => Ok(MountResult::default()),
+                Err(e) if !mount => {
+                    let text = e.to_string();
+                    let points: Vec<String> =
+                        p.mount_point
+                            .iter()
+                            .cloned()
+                            .chain(p.apfs_container.iter().flat_map(|c| {
+                                c.volumes.iter().filter_map(|v| v.mount_point.clone())
+                            }))
+                            .collect();
+                    #[cfg(target_os = "macos")]
+                    let mut apps: Vec<String> = points
+                        .iter()
+                        .flat_map(|m| fusabit_platform::macos::in_use::apps_using(m))
+                        .collect();
+                    #[cfg(not(target_os = "macos"))]
+                    let mut apps: Vec<String> = Vec::new();
+                    #[cfg(target_os = "macos")]
+                    if apps.is_empty() {
+                        apps.extend(fusabit_platform::macos::in_use::parse_dissenter(&text));
+                    }
+                    apps.sort();
+                    apps.dedup();
+                    if apps.is_empty() {
+                        let _ = points;
+                        return Err(text);
+                    }
+                    Ok(MountResult {
+                        in_use: vec![fusabit_helper::protocol::InUse {
+                            partition: p.id.clone(),
+                            name: p.display_name.clone(),
+                            apps,
+                        }],
+                    })
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        })
+        .await;
+    // The disks changed (mount points): keep the scan the queue is planned
+    // against current.
+    if let Ok(inv) = blocking(discover).await {
+        *state.inventory.lock().unwrap() = Some(inv);
+    }
+    result
+}
+
 /// Menu item states, sent by the UI whenever the selection or queue changes.
 #[tauri::command]
-fn set_menu_state(app: AppHandle, enabled: HashMap<String, bool>) {
+fn set_menu_state(
+    app: AppHandle,
+    enabled: HashMap<String, bool>,
+    labels: Option<HashMap<String, String>>,
+) {
     menu::set_enabled(&app, &enabled);
+    menu::set_labels(&app, &labels.unwrap_or_default());
 }
 
 fn open_about(app: &AppHandle) {
@@ -771,6 +863,7 @@ pub fn run() {
             app_info,
             open_link,
             set_menu_state,
+            set_mounted,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Fusabit Disks");

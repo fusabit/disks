@@ -11,7 +11,7 @@ import { h } from "./dom";
 import { bestUsedFor, diskTitle, formatBytes, locationLabel, protectionSummary, schemeLabel, UNALLOCATED } from "./format";
 import { icon } from "./icons";
 import { runIntro } from "./logo";
-import { applyChanges, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, newPartitionDialog, newTableDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
+import { applyChanges, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, mountNow, newPartitionDialog, newTableDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
 import { initTheme, themeSwitch } from "./theme";
 import { attachTooltip } from "./tooltip";
 import type { ApfsContainer, ApfsVolume, Disk, DiskPreview, FsKind, Inventory, Operation, Partition, PendingMove, Plan, ResizeInfo } from "./types";
@@ -460,8 +460,33 @@ function syncControls(): void {
       "partition.format": canChange && live,
       "partition.resize": canChange && live && canOfferResize(info),
       "partition.check": canCheck && row?.kind === "existing" && !isDeleted(d!, row.key),
-    })
+      "partition.mount": canChange && !!row && canMount(row),
+    }, { "partition.mount": row && mountPointsOf(row.part).length ? "Unmount" : "Mount" })
     .catch(() => {});
+}
+
+/** Mount and Unmount apply to partitions as they are now (not to queued
+ *  new ones or free space). */
+function canMount(row: Row): boolean {
+  return row.kind === "existing" && !!row.part && !["free", "swap"].includes(row.part.fs.key);
+}
+
+/** "Mount" or "Unmount", whichever applies; runs at once (no queue). */
+function mountEntry(d: Disk, row: Row, lock: string | null): MenuEntry[] {
+  if (!canMount(row)) return [];
+  const mounted = mountPointsOf(row.part).length > 0;
+  return [{ label: mounted ? "Unmount" : "Mount", disabled: !!lock, onSelect: () => toggleMount(d, row) }];
+}
+
+function toggleMount(d: Disk, row: Row): void {
+  if (!row.part || lockReason(d)) return;
+  void mountNow({
+    disk: d,
+    partition: row.part.id,
+    name: row.part.displayName,
+    mount: mountPointsOf(row.part).length === 0,
+    done: () => void load(),
+  });
 }
 
 function isDeleted(d: Disk, partitionId: string): boolean {
@@ -572,6 +597,8 @@ function rowMenu(d: Disk, row: Row): MenuEntry[] {
         ...(noResize && !lock ? [{ note: noResize }] : []),
         ...(info?.needsAdmin && !lock ? [{ note: "Asks for administrator rights to read the partition first." }] : []),
         { label: "Delete Partition", danger: true, disabled: !!lock, onSelect: () => deletePartition(d, row.key) },
+        "separator",
+        ...mountEntry(d, row, lock),
         { label: "Check Partition for Errors", disabled: !!checkLock, onSelect: () => check(d, row.key) },
       );
       break;
@@ -804,6 +831,9 @@ function onMenuItem(id: string): void {
     case "partition.check":
       if (row?.kind === "existing") check(d, row.key);
       break;
+    case "partition.mount":
+      if (row && canMount(row)) toggleMount(d, row);
+      break;
   }
 }
 
@@ -979,34 +1009,56 @@ function renderMap(d: Disk, key: string | null): HTMLElement {
   });
   const segs = rows.map((r) => segment(d, r, key));
   map.append(...segs);
-  // Dividers between a resizable partition and the free space after it.
+  // Both edges of every partition that can be resized or moved, with the
+  // same limits as the Move/Resize dialog: the right edge resizes (end
+  // moves), the left edge moves the start (end kept). Free space next to
+  // an edge is shown changing; where there is none, it appears while
+  // dragging.
   if (!lockReason(d)) {
-    for (let i = rows.length - 2; i >= 0; i--) {
-      const [left, right] = [rows[i], rows[i + 1]];
-      if (left.kind !== "existing" || right.kind !== "free" || !left.part) continue;
-      const info = resizeInfoOf(d, left.key);
-      if (!info || info.reason || info.min >= info.max) continue;
-      segs[i].after(divider(d, map, left, right, info, segs[i], segs[i + 1]));
-    }
-    // And between free space and a partition that can move into it.
-    for (let i = rows.length - 2; i >= 0; i--) {
-      const [free, right] = [rows[i], rows[i + 1]];
-      if (free.kind !== "free" || right.kind !== "existing" || !right.part) continue;
-      const info = resizeInfoOf(d, right.key);
-      if (!info || info.reason || !canMoveLeft(info)) continue;
-      segs[i].after(startDivider(d, map, free, right, info, segs[i], segs[i + 1]));
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.kind !== "existing" || !row.part) continue;
+      const info = resizeInfoOf(d, row.key);
+      if (!info || info.reason) continue;
+      const prev = rows[i - 1]?.kind === "free" ? { row: rows[i - 1], el: segs[i - 1] } : null;
+      const next = rows[i + 1]?.kind === "free" ? { row: rows[i + 1], el: segs[i + 1] } : null;
+      const end = info.start + info.current;
+      if (!info.moveReason && (info.minStart < info.start || info.start < end - info.min)) {
+        const edge = startDivider(d, map, row, info, segs[i], prev);
+        if (!prev) edge.classList.add(i > 0 ? "pair-start" : "edge-first");
+        segs[i].before(edge);
+      }
+      if (info.min < info.max) {
+        const edge = divider(d, map, row, info, segs[i], next);
+        if (!next) edge.classList.add(i < rows.length - 1 ? "pair-end" : "edge-last");
+        segs[i].after(edge);
+      }
     }
   }
   return map;
 }
 
+/** Free space that appears next to a partition while one of its edges is
+ *  dragged away from a neighbour (not part of the layout until queued). */
+function ghostFree(): HTMLElement {
+  return h("div", { class: "seg fs-free pending ghost", "aria-hidden": "true" }, h("span", { class: "seg-size" }));
+}
+
 /** The left edge of a partition with free space before it: drag (or arrow
  *  keys) to move its start; its end stays, so it grows or shrinks.
  *  Releasing only queues the change (a move: its data will be copied). */
-function startDivider(d: Disk, map: HTMLElement, free: Row, right: Row, info: ResizeInfo, freeEl: HTMLElement, rightEl: HTMLElement): HTMLElement {
+function startDivider(
+  d: Disk,
+  map: HTMLElement,
+  right: Row,
+  info: ResizeInfo,
+  rightEl: HTMLElement,
+  free: { row: Row; el: HTMLElement } | null,
+): HTMLElement {
   const part = right.part!;
   const end = info.start + info.current;
-  const total = free.size + right.size;
+  const freeSize = free?.row.size ?? 0;
+  let freeEl: HTMLElement | null = free?.el ?? null;
   const MIB = 1048576;
   const step = Math.max(MIB, Math.round(snapStep(d.size) / MIB) * MIB);
   const lo = info.minStart;
@@ -1027,16 +1079,21 @@ function startDivider(d: Disk, map: HTMLElement, free: Row, right: Row, info: Re
     "aria-valuenow": String(info.start),
     "aria-valuetext": `${formatBytes(info.current)}`,
     "data-start-for": right.key,
-    title: `Drag to move the start of ${right.name} into the free space before it (its data is copied)`,
+    title: `Drag to move the start of ${right.name} (its end stays; its data is copied)`,
   });
   let start = info.start;
   let tip: HTMLElement | null = null;
   const show = (s: number, x: number, y: number) => {
     start = s;
     const size = end - s;
-    const gap = Math.max(0, total - size);
+    const gap = Math.max(0, freeSize + s - info.start);
     rightEl.style.flexGrow = String(size);
+    if (!freeEl) {
+      freeEl = ghostFree();
+      el.before(freeEl);
+    }
     freeEl.style.flexGrow = String(gap);
+    freeEl.hidden = gap <= 0;
     const sz = rightEl.querySelector(".seg-size");
     if (sz) sz.textContent = `${formatBytes(size)} · ${right.name}`;
     const fz = freeEl.querySelector(".seg-size");
@@ -1052,7 +1109,11 @@ function startDivider(d: Disk, map: HTMLElement, free: Row, right: Row, info: Re
     tip?.remove();
     tip = null;
     el.classList.remove("dragging");
-    if (start === info.start) return;
+    if (start === info.start) {
+      if (!free) freeEl?.remove();
+      freeEl = free?.el ?? null;
+      return;
+    }
     void queueResize(d, part, end - start, start).then((err) => {
       if (err) {
         alertDialog("Can't move this partition", err);
@@ -1106,9 +1167,17 @@ function startDivider(d: Disk, map: HTMLElement, free: Row, right: Row, info: Re
 
 /** Drag (or arrow keys) to resize; sizes update live, snapping to round MB.
  *  Releasing only queues the resize. */
-function divider(d: Disk, map: HTMLElement, left: Row, right: Row, info: ResizeInfo, leftEl: HTMLElement, rightEl: HTMLElement): HTMLElement {
+function divider(
+  d: Disk,
+  map: HTMLElement,
+  left: Row,
+  info: ResizeInfo,
+  leftEl: HTMLElement,
+  free: { row: Row; el: HTMLElement } | null,
+): HTMLElement {
   const part = left.part!;
-  const total = left.size + right.size;
+  const total = left.size + (free?.row.size ?? 0);
+  let rightEl: HTMLElement | null = free?.el ?? null;
   const step = snapStep(d.size);
   const clamp = (n: number) => Math.min(info.max, Math.max(info.min, n));
   const snap = (n: number) => {
@@ -1134,7 +1203,12 @@ function divider(d: Disk, map: HTMLElement, left: Row, right: Row, info: ResizeI
   const show = (n: number, x: number, y: number) => {
     size = n;
     leftEl.style.flexGrow = String(n);
+    if (!rightEl) {
+      rightEl = ghostFree();
+      el.after(rightEl);
+    }
     rightEl.style.flexGrow = String(Math.max(0, total - n));
+    rightEl.hidden = total - n <= 0;
     const sz = leftEl.querySelector(".seg-size");
     if (sz) sz.textContent = `${formatBytes(n)} · ${left.name}`;
     const fz = rightEl.querySelector(".seg-size");
@@ -1150,7 +1224,11 @@ function divider(d: Disk, map: HTMLElement, left: Row, right: Row, info: ResizeI
     tip?.remove();
     tip = null;
     el.classList.remove("dragging");
-    if (size === left.size) return;
+    if (size === left.size) {
+      if (!free) rightEl?.remove();
+      rightEl = free?.el ?? null;
+      return;
+    }
     void queueResize(d, part, size).then((err) => {
       if (err) {
         alertDialog("Can't resize this partition", err);

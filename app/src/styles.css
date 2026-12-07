@@ -1086,7 +1086,7 @@ select.input { padding-right: 6px; }
   align-self: stretch;
   display: flex;
   justify-content: center;
-  cursor: col-resize;
+  cursor: ew-resize;
   touch-action: none;
   outline: none;
 }
@@ -1101,6 +1101,16 @@ select.input { padding-right: 6px; }
   transition: opacity 120ms ease;
 }
 .map-divider:hover::before, .map-divider.dragging::before { opacity: 1; }
+/* Two partitions side by side: the end of the left one and the start of
+   the right one, each on its own partition's edge. */
+.map-divider.pair-end { margin: 0 -5px 0 -9px; }
+.map-divider.pair-start { margin: 0 -9px 0 -5px; }
+/* At the start or end of the disk: inside the map, on the partition. */
+.map-divider.edge-first { margin: 0 -14px 0 0; }
+.map-divider.edge-last { margin: 0 0 0 -14px; }
+.map-divider.pair-end::before, .map-divider.pair-start::before { width: 3px; }
+.seg.ghost { cursor: default; pointer-events: none; }
+.seg.ghost[hidden] { display: none; }
 .map-divider:focus-visible::before { opacity: 1; box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent); }
 .map-tip {
   position: fixed;
