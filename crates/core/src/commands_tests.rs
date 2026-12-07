@@ -20,6 +20,7 @@ fn disk() -> Disk {
         apfs_container: None,
         resize_limits: None,
         details_need_admin: false,
+        has_files: None,
     };
     let mut apfs = p("disk5s1", 20_480, 600_000_000, "APFS container");
     apfs.apfs_container = Some(ApfsContainer {
@@ -124,6 +125,7 @@ fn fat32_names_are_upper_cased_in_the_command() {
         size: 100_000_000,
         fs: NewFs::Fat32,
         name: "photos".into(),
+        start: None,
     };
     let cmds = for_operation(&op, &d, &layout).unwrap();
     assert_eq!(cmds[1].args[0], "add");
@@ -143,10 +145,11 @@ fn a_partition_on_an_empty_table_is_our_own_entry_from_1_mib() {
         size: r.size - 1000,
         fs: NewFs::Exfat,
         name: "ALL".into(),
+        start: None,
     };
     let cmds = for_operation(&op, &d, &layout).unwrap();
     // Never partitionDisk: it would add an EFI System partition.
-    let (start, len) = crate::ops::created_extent(r, r.size - 1000, 512).unwrap();
+    let (start, len) = crate::ops::created_extent(r, None, r.size - 1000, 512).unwrap();
     assert_eq!(start, MIB);
     assert_eq!(
         cmds.iter().map(ToolCommand::display).collect::<Vec<_>>(),
@@ -183,6 +186,7 @@ fn create_after_a_table_write_formats_with_diskutil() {
         size: 100_000_000,
         fs: NewFs::HfsPlus,
         name: "Mac".into(),
+        start: None,
     };
     let cmds = for_operation(&op, &d, &before).unwrap();
     assert_eq!(cmds.len(), 3);
@@ -216,6 +220,7 @@ fn create_ext4_and_ntfs_writes_the_entry_then_makes_the_file_system() {
         size: 300 * MIB,
         fs,
         name: name.into(),
+        start: None,
     };
     let start = free.div_ceil(MIB) * MIB;
     let ext = for_operation(&create(NewFs::Ext4, "LINUX"), &d, &before).unwrap();
@@ -686,4 +691,26 @@ fn mount_and_unmount_now_never_force() {
     );
     assert!(!shown1(mount_toggle(&d, "disk5s2", false).unwrap()).contains("force"));
     assert!(mount_toggle(&d, "disk5s9", true).is_err());
+}
+
+#[test]
+fn a_move_reports_how_much_it_copied() {
+    let cmd = ToolCommand::table(
+        "disk5",
+        &[
+            "move",
+            "disk5",
+            "GPT",
+            "1048576",
+            "2097152",
+            "104857600",
+            "-",
+        ],
+    );
+    let out = "Moved 104857600 bytes from byte 1048576 to byte 2097152 on disk5 (copied only the 8.4 MB that ext4 uses, of 105 MB, read back and verified) and moved its GPT table entry";
+    assert_eq!(
+        cmd.change_with_output(out).unwrap(),
+        "moved a partition on disk5 (105 MB) from byte 1048576 to byte 2097152: copied and verified only the 8.4 MB that ext4 uses, of 105 MB, table entry updated"
+    );
+    assert_eq!(cmd.change_with_output("").unwrap(), cmd.change().unwrap());
 }

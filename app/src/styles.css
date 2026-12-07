@@ -1138,3 +1138,18 @@ select.input { padding-right: 6px; }
   clip: rect(0 0 0 0);
   white-space: nowrap;
 }
+
+/* Move/Resize: "Recreate empty". */
+.recreate {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+.recreate .check-row { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.recreate .check-row input { accent-color: var(--accent); margin: 0; }
+.recreate p { margin: 6px 0 0; }
+.recreate .notice { margin-top: 8px; }
+.recreate [hidden] { display: none; }
+.estimate { margin: 12px 0 0; }

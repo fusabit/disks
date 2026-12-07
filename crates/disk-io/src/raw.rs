@@ -40,8 +40,9 @@ pub(crate) enum TableOp<'a> {
         size: Option<u64>,
         kind: Option<EntryKind>,
     },
-    /// `move <disk> <GPT|MBR> <from> <to> <length> <fat|ntfs|->`: copy
-    /// `length` bytes of the partition at `from` to `to` (verified), then
+    /// `move <disk> <GPT|MBR> <from> <to> <length> <fat|ntfs|exfat|->`:
+    /// copy the blocks the file system uses within `length` bytes of the
+    /// partition at `from` to `to` (verified), then
     /// move its entry there with that length. `resume` (same arguments)
     /// finishes a move a disconnection interrupted, from its progress
     /// record (`journal`).
@@ -60,6 +61,8 @@ pub(crate) enum TableOp<'a> {
 pub(crate) enum Boot {
     Fat,
     Ntfs,
+    /// exFAT's "PartitionOffset" (boot region checksum recomputed).
+    Exfat,
     None,
 }
 
@@ -149,6 +152,7 @@ pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<TableCmd<'a
             let boot = match *boot {
                 "fat" => Boot::Fat,
                 "ntfs" => Boot::Ntfs,
+                "exfat" => Boot::Exfat,
                 "-" => Boot::None,
                 b => return Err(format!("unknown file system {b:?}")),
             };
@@ -310,6 +314,32 @@ pub fn write_table(
                     Err(e) => return Err(failed(e)),
                 }
             };
+            // Which chunks hold data the file system uses, read from its
+            // own allocation data now (a resumed move has its map in the
+            // record: the allocation data may already be overwritten).
+            let (used, sparse) = if resume {
+                (None, None)
+            } else {
+                let mut rd = area_reader(&f, from, len, b);
+                match fusabit_core::alloc::used_ranges(len, &mut rd) {
+                    Ok((kind, ranges)) => {
+                        let used = fusabit_core::alloc::used_chunks(&ranges, len, CHUNK);
+                        let n = used.iter().filter(|&&u| u).count() as u64;
+                        let bytes = (n * CHUNK).min(len);
+                        (
+                            Some(used),
+                            Some(format!(
+                                "only the {} that {} uses, of {}",
+                                fusabit_core::units::format_bytes(bytes),
+                                kind.label(),
+                                fusabit_core::units::format_bytes(len)
+                            )),
+                        )
+                    }
+                    Err(e) => (None, Some(format!("every block: {e}"))),
+                }
+            };
+            let all = vec![true; header.chunks() as usize];
             let mut record = if resume {
                 journal::Journal::open(&dir, &name, header).map_err(|e| {
                     ToolError::Refused(format!(
@@ -317,16 +347,26 @@ pub fn write_table(
                     ))
                 })?
             } else {
-                journal::Journal::create(&dir, &name, header).map_err(|e| {
-                    ToolError::Refused(if journal::exists(&dir, &name) {
-                        "this partition has an interrupted move; resume it first".into()
-                    } else {
-                        e
-                    })
-                })?
+                journal::Journal::create(&dir, &name, header, used.as_deref().unwrap_or(&all))
+                    .map_err(|e| {
+                        ToolError::Refused(if journal::exists(&dir, &name) {
+                            "this partition has an interrupted move; resume it first".into()
+                        } else {
+                            e
+                        })
+                    })?
             };
             let mut wrote = resume;
-            let copied = copy_verified(&f, from, to, len, Some(&mut record), &mut wrote, progress);
+            let copied = copy_verified(
+                &f,
+                from,
+                to,
+                len,
+                None,
+                Some(&mut record),
+                &mut wrote,
+                progress,
+            );
             drop(record);
             if let Err(e) = copied {
                 if !wrote {
@@ -361,9 +401,10 @@ pub fn write_table(
             let fixed = fix_hidden_sectors(&f, b, from, to, len, boot)?;
             journal::remove(&dir, &name);
             format!(
-                "{} {len} bytes from byte {from} to byte {to} on {} (copied, read back and verified) and moved its {scheme} table entry{fixed}",
+                "{} {len} bytes from byte {from} to byte {to} on {} (copied{}, read back and verified) and moved its {scheme} table entry{fixed}",
                 if resume { "Finished moving" } else { "Moved" },
-                disk.id
+                disk.id,
+                sparse.map_or(String::new(), |s| format!(" {s}"))
             )
         }
         ("MBR", TableOp::Edit { start, size, kind })
@@ -551,19 +592,23 @@ const CHUNK: u64 = 4 * 1024 * 1024;
 
 /// Copies `len` bytes from `from` to `to` on the raw disk `f`, chunk by
 /// chunk in the direction that never overwrites data not yet copied
-/// (front first when moving left, back first when moving right). Every
-/// chunk is read back and compared; at the end the whole copy is read
-/// again and compared with checksums of what was read.
+/// (front first when moving left, back first when moving right). Only the
+/// chunks marked in `used` are copied (the rest holds nothing the file
+/// system uses); `None` copies all. Every chunk is read back and
+/// compared; at the end the whole copy is read again and compared with
+/// checksums of what was read.
 ///
 /// With a progress record (`journal`), each chunk is kept there before it
 /// is written and logged once it is verified, and a record of an
-/// interrupted move continues where it stopped. `wrote` is set once
-/// anything was written to the disk.
+/// interrupted move continues where it stopped (with the record's own
+/// map of chunks). `wrote` is set once anything was written to the disk.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn copy_verified(
     f: &File,
     from: u64,
     to: u64,
     len: u64,
+    used: Option<&[bool]>,
     mut record: Option<&mut journal::Journal>,
     wrote: &mut bool,
     progress: &mut dyn FnMut(u64, u64),
@@ -581,8 +626,13 @@ pub(crate) fn copy_verified(
         table_id: [0; 16],
     };
     let chunks = header.chunks();
-    let total = len * 2;
+    let plan = match (record.as_deref(), used) {
+        (Some(j), _) => j.plan.clone(),
+        (None, Some(u)) => header.plan(u),
+        (None, None) => header.plan(&[]),
+    };
     let size_of = |i: u64| CHUNK.min(len - i * CHUNK) as usize;
+    let total = 2 * plan.iter().map(|&i| size_of(i) as u64).sum::<u64>();
     let mut sums: Vec<Option<u32>> = vec![None; chunks as usize];
     let mut first = 0;
     let mut done = 0u64;
@@ -607,7 +657,10 @@ pub(crate) fn copy_verified(
     if let Some(j) = record.as_deref_mut() {
         sums.clone_from(&j.sums);
         first = j.done;
-        done = (0..j.done).map(|k| size_of(header.order(k)) as u64).sum();
+        done = plan[..j.done as usize]
+            .iter()
+            .map(|&i| size_of(i) as u64)
+            .sum();
         if j.done > 0 {
             check_untouched(f, &header, j, &mut back)?;
         }
@@ -624,8 +677,7 @@ pub(crate) fn copy_verified(
         progress(done, total);
     }
     let mut buf = vec![0u8; CHUNK.min(len) as usize];
-    for k in first..chunks {
-        let i = header.order(k);
+    for &i in &plan[first as usize..] {
         let n = size_of(i);
         let at = from + i * CHUNK;
         f.read_exact_at(&mut buf[..n], at)
@@ -642,7 +694,7 @@ pub(crate) fn copy_verified(
         done += n as u64;
         progress(done, total);
     }
-    for i in 0..chunks {
+    for &i in &plan {
         let at = to + i * CHUNK;
         let n = size_of(i);
         f.read_exact_at(&mut back[..n], at)
@@ -672,10 +724,9 @@ fn check_untouched(
     let size_of = |i: u64| CHUNK.min(len - i * CHUNK) as usize;
     // Where copies were (or may have been) written: the chunks done, and
     // the one after them.
-    let written = (0..(j.done + 1).min(header.chunks())).map(|k| {
-        let i = header.order(k);
-        (to + i * CHUNK, to + i * CHUNK + size_of(i) as u64)
-    });
+    let written = j.plan[..(j.done as usize + 1).min(j.plan.len())]
+        .iter()
+        .map(|&i| (to + i * CHUNK, to + i * CHUNK + size_of(i) as u64));
     let (lo, hi) = written.fold((u64::MAX, 0), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
     let changed = |at: u64| {
         ToolError::Failed {
@@ -728,6 +779,9 @@ fn fix_hidden_sectors(
     if boot == Boot::None {
         return Ok(String::new());
     }
+    if boot == Boot::Exfat {
+        return fix_exfat_offset(f, block, from, to, len);
+    }
     let fail = |e: std::io::Error| ToolError::Failed {
         command: "move".into(),
         output: format!("correcting the boot sector failed: {e}"),
@@ -759,7 +813,7 @@ fn fix_hidden_sectors(
             let sectors = u64::from_le_bytes(first[40..48].try_into().unwrap());
             places.push(sectors * bps);
         }
-        Boot::None => {}
+        Boot::None | Boot::Exfat => {}
     }
     let (old, new) = ((from / bps) as u32, (to / bps) as u32);
     let mut fixed = 0;
@@ -785,6 +839,75 @@ fn fix_hidden_sectors(
         0 => String::new(),
         n => format!("; set the partition start in {n} boot sector(s)"),
     })
+}
+
+/// exFAT's boot region (sectors 0-11, and its backup at 12-23) stores the
+/// partition's start in sectors ("PartitionOffset", offset 64). After a
+/// move it is set to the new start where it held the old one, and the
+/// region's checksum (sector 11) is computed again.
+fn fix_exfat_offset(
+    f: &File,
+    block: u64,
+    from: u64,
+    to: u64,
+    len: u64,
+) -> Result<String, ToolError> {
+    let fail = |e: std::io::Error| ToolError::Failed {
+        command: "move".into(),
+        output: format!("correcting the boot sector failed: {e}"),
+    };
+    let mut first = vec![0u8; block.max(512) as usize];
+    f.read_exact_at(&mut first, to).map_err(fail)?;
+    let shift = first[108] as u32;
+    if &first[3..11] != b"EXFAT   " || !(9..=12).contains(&shift) {
+        return Ok(String::new());
+    }
+    let bps = 1u64 << shift;
+    if from % bps != 0 || to % bps != 0 || 24 * bps > len || bps % 512 != 0 {
+        return Ok(String::new());
+    }
+    let (old, new) = (from / bps, to / bps);
+    let mut fixed = 0;
+    for region in [0u64, 12] {
+        let at = to + region * bps;
+        let mut r = vec![0u8; 12 * bps as usize];
+        // Whole blocks: the raw device reads nothing smaller.
+        let base = at / block * block;
+        let mut buf = vec![0u8; (at - base + 12 * bps).div_ceil(block) as usize * block as usize];
+        f.read_exact_at(&mut buf, base).map_err(fail)?;
+        let o = (at - base) as usize;
+        r.copy_from_slice(&buf[o..o + 12 * bps as usize]);
+        if &r[3..11] != b"EXFAT   " || u64::from_le_bytes(r[64..72].try_into().unwrap()) != old {
+            continue;
+        }
+        r[64..72].copy_from_slice(&new.to_le_bytes());
+        let sum = exfat_boot_checksum(&r[..11 * bps as usize]);
+        for c in r[11 * bps as usize..].chunks_exact_mut(4) {
+            c.copy_from_slice(&sum.to_le_bytes());
+        }
+        buf[o..o + 12 * bps as usize].copy_from_slice(&r);
+        f.write_all_at(&buf, base).map_err(fail)?;
+        fixed += 1;
+    }
+    Ok(match fixed {
+        0 => String::new(),
+        n => format!("; set the partition start in {n} exFAT boot region(s)"),
+    })
+}
+
+/// The exFAT boot checksum of sectors 0-10 (VolumeFlags and PercentInUse
+/// left out).
+fn exfat_boot_checksum(b: &[u8]) -> u32 {
+    let mut sum: u32 = 0;
+    for (i, &x) in b.iter().enumerate() {
+        if matches!(i, 106 | 107 | 112) {
+            continue;
+        }
+        sum = (if sum & 1 == 1 { 0x8000_0000u32 } else { 0 })
+            .wrapping_add(sum >> 1)
+            .wrapping_add(x as u32);
+    }
+    sum
 }
 
 fn describe(t: &TableCmd, disk: &Disk) -> String {
@@ -830,6 +953,58 @@ pub fn read_partition_start(disk: &Disk, partition: &str) -> std::io::Result<Vec
     let mut buf = vec![0u8; PROBE_LEN];
     f.read_exact_at(&mut buf, 0)?;
     Ok(buf)
+}
+
+/// Reads any bytes of the area `[base, base + limit)` of the raw device
+/// `f` (which only reads whole blocks), for `fusabit_core::alloc`; offsets
+/// are from `base`. Small reads go through a 1 MiB window, so scattered
+/// structures (ext group bitmaps, directory clusters) cost few reads.
+/// Read-only.
+pub(crate) fn area_reader(
+    f: &File,
+    base: u64,
+    limit: u64,
+    block: u64,
+) -> impl FnMut(u64, usize) -> Result<Vec<u8>, String> + '_ {
+    const WINDOW: u64 = 1 << 20;
+    let mut cache: (u64, Vec<u8>) = (0, Vec::new());
+    move |at, n| {
+        let end = at
+            .checked_add(n as u64)
+            .filter(|&e| e <= limit)
+            .ok_or_else(|| format!("byte {at} is beyond the partition"))?;
+        let have = cache.0 + cache.1.len() as u64;
+        if at >= cache.0 && end <= have {
+            return Ok(cache.1[(at - cache.0) as usize..(end - cache.0) as usize].to_vec());
+        }
+        let small = (n as u64) <= WINDOW / 2;
+        let lo = if small {
+            at / WINDOW * WINDOW
+        } else {
+            at / block * block
+        };
+        let hi = if small { lo + WINDOW } else { end };
+        let hi = hi.max(end).div_ceil(block) * block;
+        let hi = hi.min(limit.div_ceil(block) * block);
+        let mut buf = vec![0u8; (hi - lo) as usize];
+        f.read_exact_at(&mut buf, base + lo)
+            .map_err(|e| format!("reading byte {} failed: {e}", base + lo))?;
+        let out = buf[(at - lo) as usize..(end - lo) as usize].to_vec();
+        if small {
+            cache = (lo, buf);
+        }
+        Ok(out)
+    }
+}
+
+/// Whether a partition's file system holds files of its own
+/// (`fusabit_core::alloc::has_files`). `None`: unknown or unreadable.
+/// Read-only.
+pub fn has_files(disk: &Disk, partition: &str, size: u64) -> Option<bool> {
+    read_partition_start(disk, partition).ok()?;
+    let f = File::open(format!("/dev/r{partition}")).ok()?;
+    let mut rd = area_reader(&f, 0, size / block(disk) * block(disk), block(disk));
+    fusabit_core::alloc::has_files(&mut rd)
 }
 
 /// Reads the first block of a whole disk (where the MBR lives), read-only,
@@ -886,7 +1061,7 @@ mod tests {
         let mut calls = 0;
         let mut last = (0, 0);
         let mut wrote = false;
-        copy_verified(&f, from, to, len, None, &mut wrote, &mut |d, t| {
+        copy_verified(&f, from, to, len, None, None, &mut wrote, &mut |d, t| {
             calls += 1;
             last = (d, t);
         })
@@ -911,6 +1086,58 @@ mod tests {
         moved_correctly(2 * mib + 4096, 2 * mib, 9 * mib);
     }
 
+    /// Only the chunks marked as used are copied (and verified); the rest
+    /// of the new place is left as it was.
+    #[test]
+    fn copies_only_the_chunks_in_use() {
+        let mib = 1u64 << 20;
+        for (from, to) in [(20 * mib, mib), (mib, 5 * mib)] {
+            let len = 4 * CHUNK + 512;
+            let (path, f) = scratch(&format!("sparse-{from}-{to}"), 40 << 20);
+            let data = pattern(len as usize, 7);
+            f.write_all_at(&data, from).unwrap();
+            let used = [true, false, true, false, true];
+            let mut last = (0, 0);
+            let mut wrote = false;
+            copy_verified(
+                &f,
+                from,
+                to,
+                len,
+                Some(&used),
+                None,
+                &mut wrote,
+                &mut |d, t| last = (d, t),
+            )
+            .unwrap();
+            assert_eq!(last, (2 * (2 * CHUNK + 512), 2 * (2 * CHUNK + 512)));
+            let mut out = vec![0u8; len as usize];
+            f.read_exact_at(&mut out, to).unwrap();
+            for (i, &u) in used.iter().enumerate() {
+                let r = i * CHUNK as usize..((i + 1) * CHUNK as usize).min(len as usize);
+                if u {
+                    assert!(out[r.clone()] == data[r], "chunk {i} not copied");
+                } else if to + (i as u64 + 1) * CHUNK <= from || to >= from + len {
+                    assert!(out[r].iter().all(|&b| b == 0), "chunk {i} copied");
+                }
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn exfat_boot_checksum_leaves_out_flags_and_percent() {
+        let mut b = vec![0u8; 11 * 512];
+        b[0] = 1;
+        let base = exfat_boot_checksum(&b);
+        b[106] = 9;
+        b[107] = 9;
+        b[112] = 9;
+        assert_eq!(exfat_boot_checksum(&b), base);
+        b[64] = 1;
+        assert_ne!(exfat_boot_checksum(&b), base);
+    }
+
     /// A move interrupted after two chunks, with the third staged in the
     /// record and its source already overwritten (old and new places
     /// overlap), is finished from the record.
@@ -932,14 +1159,24 @@ mod tests {
                 chunk: CHUNK,
                 table_id: [1; 16],
             };
-            let mut j = journal::Journal::create(&dir, "m", header).unwrap();
+            let all = vec![true; header.chunks() as usize];
+            let mut j = journal::Journal::create(&dir, "m", header, &all).unwrap();
             let mut wrote = false;
             let mut chunks_done = 0;
             let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                copy_verified(&f, from, to, len, Some(&mut j), &mut wrote, &mut |_, _| {
-                    chunks_done += 1;
-                    assert!(chunks_done < 3, "disconnected"); // the first call is before any chunk
-                })
+                copy_verified(
+                    &f,
+                    from,
+                    to,
+                    len,
+                    None,
+                    Some(&mut j),
+                    &mut wrote,
+                    &mut |_, _| {
+                        chunks_done += 1;
+                        assert!(chunks_done < 3, "disconnected"); // the first call is before any chunk
+                    },
+                )
             }));
             assert!(stopped.is_err());
             assert!(wrote);
@@ -947,7 +1184,7 @@ mod tests {
             let mut j = journal::Journal::open(&dir, "m", header).unwrap();
             assert_eq!(j.done, 2);
             // The third chunk: staged, half written, its source damaged.
-            let i = header.order(2);
+            let i = j.plan[2];
             let n = CHUNK.min(len - i * CHUNK) as usize;
             let src = &data[(i * CHUNK) as usize..(i * CHUNK) as usize + n];
             j.stage(i, src).unwrap();
@@ -957,7 +1194,7 @@ mod tests {
             let mut j = journal::Journal::open(&dir, "m", header).unwrap();
             assert_eq!(j.staged.as_ref().map(|s| s.0), Some(i));
             // A source changed while the disk was away (mounted): refused.
-            let done0 = header.order(0);
+            let done0 = j.plan[0];
             let src0 = from + done0 * CHUNK;
             let overlapped = src0 < to + len && src0 + CHUNK > to;
             if !overlapped {
@@ -966,14 +1203,31 @@ mod tests {
                 f.write_all_at(&[0x42; 512], src0).unwrap();
                 let mut w = true;
                 let mut j2 = journal::Journal::open(&dir, "m", header).unwrap();
-                assert!(
-                    copy_verified(&f, from, to, len, Some(&mut j2), &mut w, &mut |_, _| {})
-                        .is_err()
-                );
+                assert!(copy_verified(
+                    &f,
+                    from,
+                    to,
+                    len,
+                    None,
+                    Some(&mut j2),
+                    &mut w,
+                    &mut |_, _| {}
+                )
+                .is_err());
                 f.write_all_at(&keep, src0).unwrap();
             }
             let mut wrote = true;
-            copy_verified(&f, from, to, len, Some(&mut j), &mut wrote, &mut |_, _| {}).unwrap();
+            copy_verified(
+                &f,
+                from,
+                to,
+                len,
+                None,
+                Some(&mut j),
+                &mut wrote,
+                &mut |_, _| {},
+            )
+            .unwrap();
             let mut out = vec![0u8; len as usize];
             f.read_exact_at(&mut out, to).unwrap();
             assert!(out == data, "resumed copy from {from} to {to} differs");

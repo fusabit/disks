@@ -133,6 +133,9 @@ function fsKey(fs: NewFs): FsKey {
 
 const MB = 1e6;
 
+/** Smallest new partition per file system (as core checks). */
+export const minSizeFor = (f: NewFs): number => ({ apfs: 64, fat32: 40, exfat: 8, hfsPlus: 16, ext4: 16, ntfs: 16 })[f] * MIB;
+
 /** 1, 2 or 5 × 10ⁿ MB (decimal, like the sizes shown), about 1/200 of the range. */
 /** One label above a size bar: its text and where its segment ends (in %
  *  of the bar). An empty text hides it. */
@@ -193,7 +196,7 @@ export function newPartitionDialog(opts: {
   const { disk: d, free } = opts;
   let fs: NewFs = "exfat";
   const maxFor = (f: NewFs) => Math.max(0, Math.min(Math.floor((free.size - MIB) / MIB) * MIB, f === "fat32" ? 2 * 1024 ** 4 : Infinity));
-  const minFor = (f: NewFs) => ({ apfs: 64, fat32: 40, exfat: 8, hfsPlus: 16, ext4: 16, ntfs: 16 })[f] * MIB;
+  const minFor = minSizeFor;
   let size = maxFor(fs);
   let name = "";
 
@@ -482,37 +485,45 @@ export function resizeDialog(opts: {
   info: ResizeInfo;
   tryResize: (start: number, size: number) => Promise<Plan>;
   submit: Submit<{ start: number; size: number }>;
+  /** A partition without files: "Recreate empty" deletes it and creates
+   *  it again (same file system and name) at the new place and size. */
+  recreate: {
+    fs: NewFs;
+    name: string;
+    tryRecreate: (start: number, size: number) => Promise<Plan>;
+    submit: Submit<{ start: number; size: number }>;
+  } | null;
 }): void {
   const { disk: d, part, info } = opts;
-  const { min } = info;
-  const canMove = !info.moveReason && info.minStart < info.start;
-  // The span the partition may cover: free space before (if it can move)
-  // and after it.
-  const lo = canMove ? info.minStart : info.start;
+  let recreate = false;
+  let min = info.min;
+  /** Can move at all (into free space before or after it). */
+  const movable = !info.moveReason && (info.minStart < info.start || info.maxEnd > info.start + info.current);
+  let canMove = movable;
+  /** exFAT: moved at its size, never resized. */
+  const fixedSize = () => !recreate && info.min === info.max && info.max === info.current;
+  // The span the partition may cover: free space before and after it.
+  const lo = info.moveReason ? info.start : info.minStart;
   const hi = Math.max(info.maxEnd, info.start + info.current);
   const span = Math.max(1, hi - lo);
   let start = info.start;
   let size = info.current;
   const step = snapStep(span);
   /** The largest size at a start (at the current start: core's maximum,
-   *  which also knows FAT's limits). */
-  const maxAt = (s: number) => (s === info.start ? info.max : hi - s);
+   *  which also knows FAT's limits; recreated: a new partition's). */
+  const maxAt = (s: number) =>
+    recreate ? Math.max(0, Math.floor((hi - s - MIB) / MIB) * MIB) : fixedSize() ? info.current : s === info.start ? info.max : hi - s;
 
   const input = (label: string) => h("input", { type: "text", class: "input size-input", inputmode: "decimal", "aria-label": label }) as HTMLInputElement;
   const beforeInput = input("Free space before");
   const sizeInput = input("New size");
   const afterInput = input("Free space after");
   const unitSelect = h("select", { class: "input unit", "aria-label": "Unit" }, h("option", { value: "MB" }, "MB"), h("option", { value: "GB" }, "GB")) as HTMLSelectElement;
-  if (!canMove) {
-    beforeInput.disabled = true;
-    beforeInput.title = info.moveReason ?? "There is no free space before this partition.";
-  }
   const before = h("div", { class: "size-rest size-before" });
-  const fill = h("div", { class: `size-fill fs-${part.fs.key}`, title: canMove ? "Drag to move the partition" : "" });
+  const fill = h("div", { class: `size-fill fs-${part.fs.key}` });
   const rest = h("div", { class: "size-rest" });
-  const left = h("div", { class: "size-handle", role: "slider", tabindex: canMove ? "0" : "-1", "aria-label": "Start of the partition" });
+  const left = h("div", { class: "size-handle", role: "slider", "aria-label": "Start of the partition" });
   const right = h("div", { class: "size-handle", role: "slider", tabindex: "0", "aria-label": "End of the partition" });
-  if (!canMove) left.hidden = true;
   const beforeLabel = h("span", { class: "size-label free" });
   const sizeLabel = h("span", { class: "size-label" });
   const afterLabel = h("span", { class: "size-label free" });
@@ -520,7 +531,9 @@ export function resizeDialog(opts: {
   const bar = h("div", { class: "size-bar" }, before, fill, rest, left, right);
   const summary = h("p", { class: "summary-line", "aria-live": "polite" });
   let dialog: Dialog | undefined;
-  const check = liveCheck(summary, "Add to Queue", () => dialog, () => opts.tryResize(start, size));
+  const check = liveCheck(summary, "Add to Queue", () => dialog, () =>
+    recreate && opts.recreate ? opts.recreate.tryRecreate(start, size) : opts.tryResize(start, size),
+  );
   let edited = false;
 
   const unit = () => (unitSelect.value === "GB" ? 1e9 : 1e6);
@@ -601,7 +614,11 @@ export function resizeDialog(opts: {
   bar.addEventListener("pointerdown", (e) => {
     const x = at(e);
     const near = (b: number) => Math.abs(x - b) < span / 50;
-    const what = near(start + size) ? "right" : canMove && near(start) ? "left" : canMove && x > start && x < start + size ? "move" : "right";
+    let what: "left" | "right" | "move" = near(start + size) ? "right" : canMove && near(start) ? "left" : canMove && x > start && x < start + size ? "move" : "right";
+    if (fixedSize()) {
+      if (!canMove) return;
+      what = "move";
+    }
     drag = { what, grab: x - start };
     bar.setPointerCapture(e.pointerId);
     (what === "left" ? left : right).focus();
@@ -641,6 +658,7 @@ export function resizeDialog(opts: {
       const s = lo + v;
       start = Math.abs(s - info.start) < MIB ? info.start : Math.round(s / MIB) * MIB;
     } else if (which === "size") size = v;
+    else if (fixedSize()) start = Math.round((hi - v - size) / MIB) * MIB;
     else size = hi - start - v;
     drawBar();
     check.run();
@@ -669,9 +687,66 @@ export function resizeDialog(opts: {
     afterInput.value = shown(Math.max(0, hi - start - size));
   });
 
-  const moveNote = canMove
-    ? "Moving copies the partition's data block by block; it can take a long time."
-    : info.moveReason ?? "There is no free space right before this partition, so its start stays where it is.";
+  const moveNote = h("p", { class: "muted small" });
+  const limitsNote = h("p", { class: "muted small" });
+  /** Notes, handles and fields that follow the mode. */
+  function sync(): void {
+    canMove = recreate || movable;
+    left.hidden = !canMove;
+    left.tabIndex = canMove ? 0 : -1;
+    right.hidden = fixedSize();
+    sizeInput.disabled = fixedSize();
+    beforeInput.disabled = !canMove;
+    beforeInput.title = canMove ? "" : info.moveReason ?? "There is no free space before this partition.";
+    fill.title = canMove ? "Drag to move the partition" : "";
+    moveNote.textContent = recreate
+      ? "Nothing is copied: the partition is deleted and created again, empty, so this is instant."
+      : canMove
+        ? "Moving copies only the data the file system uses, block by block, and verifies it."
+        : info.moveReason ?? "There is no free space right before this partition, so its start stays where it is.";
+    limitsNote.textContent = fixedSize()
+      ? `${part.fs.label} partitions can be moved but not resized: no tool can resize ${part.fs.label}. Drag the partition to move it.`
+      : recreate
+        ? `Smallest: ${formatBytes(min)} · Largest here: ${formatBytes(maxAt(start))}. Drag either edge, or drag the partition to move it.`
+        : `Smallest: ${formatBytes(min)} (the space in use plus a safety margin) · Largest here: ${formatBytes(maxAt(start))}. Drag either edge, or drag the partition to move it.`;
+  }
+  let recreateBox: HTMLElement | null = null;
+  if (opts.recreate) {
+    const r = opts.recreate;
+    const box = h("input", { type: "checkbox", id: "recreate-empty" }) as HTMLInputElement;
+    const named = r.name ? `named “${r.name}”` : "without a name";
+    recreateBox = h(
+      "div",
+      { class: "recreate" },
+      h("label", { for: "recreate-empty", class: "check-row" }, box, h("strong", {}, " Recreate empty"), " (instant)"),
+      h(
+        "p",
+        { class: "muted small" },
+        `This partition has no files. Instead of copying it, delete it and create it again, empty, at the new place and size: ${part.fs.label}, ${named}.`,
+      ),
+      h(
+        "div",
+        { class: "notice warn-box", role: "note", hidden: "" },
+        h("p", {}, `The partition gets a new identifier (now ${part.id}), and anything on it is erased. Apps and settings that refer to it by identifier have to be updated.`),
+      ),
+    );
+    const warn = recreateBox.querySelector(".warn-box") as HTMLElement;
+    box.addEventListener("change", () => {
+      recreate = box.checked;
+      warn.hidden = !recreate;
+      min = recreate ? minSizeFor(r.fs) : info.min;
+      if (!recreate) {
+        // Back to a move/resize: within its own limits.
+        if (!movable) start = info.start;
+        if (fixedSize()) size = info.current;
+      }
+      size = Math.min(Math.max(size, min), maxAt(start));
+      sync();
+      showFields();
+      drawBar();
+      check.run();
+    });
+  }
   dialog = openDialog({
     title: "Move/Resize Partition",
     wide: true,
@@ -687,8 +762,9 @@ export function resizeDialog(opts: {
       ),
       labels,
       bar,
-      h("p", { class: "muted small" }, `Smallest: ${formatBytes(min)} (the space in use plus a safety margin) · Largest here: ${formatBytes(maxAt(start))}. Drag either edge, or drag the partition to move it.`),
-      h("p", { class: "muted small" }, moveNote),
+      limitsNote,
+      moveNote,
+      recreateBox,
       summary,
       h("p", { class: "muted small" }, "The change is only queued. Nothing is written until you press Apply and confirm. Back up important data first."),
     ],
@@ -701,7 +777,7 @@ export function resizeDialog(opts: {
         action: async () => {
           commit();
           if (!(await check.now())) return false;
-          const err = await opts.submit({ start, size });
+          const err = await (recreate && opts.recreate ? opts.recreate.submit : opts.submit)({ start, size });
           if (err) {
             summary.className = "summary-line form-error";
             summary.textContent = err;
@@ -713,11 +789,17 @@ export function resizeDialog(opts: {
     ],
   });
   for (const el of [beforeInput, sizeInput, afterInput]) submitOnEnter(el, () => dialog, "Add to Queue", commit, check);
+  sync();
   showFields();
   drawBar();
-  summary.textContent = canMove ? "Drag an edge or the partition, or type the sizes." : "Drag the edge or type the new size.";
-  sizeInput.focus();
-  sizeInput.select();
+  summary.textContent = fixedSize()
+    ? "Drag the partition, or type the free space before or after it."
+    : canMove
+      ? "Drag an edge or the partition, or type the sizes."
+      : "Drag the edge or type the new size.";
+  const first = fixedSize() ? beforeInput : sizeInput;
+  first.focus();
+  first.select();
 }
 
 // ---------------------------------------------------------------- check
@@ -980,7 +1062,7 @@ export function applyChanges(opts: {
           ? h(
               "p",
               {},
-              "Moving a partition copies all of its data block by block. This can take a long time (on a slow USB stick, an hour or more). Don't remove the disk, let the Mac sleep or turn it off until it is done. If the disk is disconnected anyway, the move can be resumed when it is connected again.",
+              "Moving a partition copies the data its file system uses, block by block, and verifies it. With much data on a slow USB stick this can take an hour or more. Don't remove the disk, let the Mac sleep or turn it off until it is done. If the disk is disconnected anyway, the move can be resumed when it is connected again.",
             )
           : h("p", {}, "Don't remove the disk or let the Mac sleep while the partition is resized: an interrupted resize can damage its file system."),
         h("p", {}, "Connect the disk directly to the Mac, not through a hub or dock: they are the most common cause of a disk disconnecting in the middle of a change."),
@@ -992,6 +1074,7 @@ export function applyChanges(opts: {
     body: [
       ...groups,
       moveWarning,
+      h("p", { class: "estimate" }, h("strong", {}, "Estimated time: "), `${plan.estimateText}. `, h("span", { class: "muted small" }, "A rough guess: the real speed depends on the disk and how full it is.")),
       commands,
       h("p", { class: "question" }, "Are you sure you want to apply these changes? This operation cannot be undone."),
     ],

@@ -27,6 +27,7 @@ fn part(id: &str, offset: u64, size: u64) -> Partition {
         apfs_container: None,
         resize_limits: None,
         details_need_admin: false,
+        has_files: None,
     }
 }
 

@@ -23,6 +23,7 @@ fn part(id: &str, offset: u64, size: u64, ty: &str, fs: FsKind) -> Partition {
         apfs_container: None,
         resize_limits: None,
         details_need_admin: false,
+        has_files: None,
     }
 }
 
@@ -70,6 +71,7 @@ fn fill(before: &Disk, fs: NewFs) -> (DiskPreview, u64, u64) {
             size,
             fs,
             name: String::new(),
+            start: None,
         },
     );
     (e, MIB, size)

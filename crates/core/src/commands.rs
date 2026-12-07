@@ -251,6 +251,24 @@ impl ToolCommand {
         }
     }
 
+    /// [`Self::change`], with what the command itself reported where it
+    /// adds something: a move says how much it copied ("only the 12 MB
+    /// that ext4 uses, of 23 GB").
+    pub fn change_with_output(&self, output: &str) -> Option<String> {
+        let change = self.change()?;
+        let copied = output
+            .split_once("(copied only the ")
+            .and_then(|(_, rest)| rest.split_once(", read back"))
+            .map(|(what, _)| what);
+        Some(match copied {
+            Some(what) if change.contains("data copied and verified") => change.replace(
+                "data copied and verified",
+                &format!("copied and verified only the {what}"),
+            ),
+            _ => change,
+        })
+    }
+
     /// What this command changed on the disk, in plain words, once it has
     /// run successfully; `None` for commands that change nothing on it
     /// (checks, unmounting, mounting). Used for the report after Apply,
@@ -601,6 +619,7 @@ pub fn for_operation(
             size,
             fs,
             name,
+            start,
             ..
         } => {
             let name = fs.normalise_name(name)?;
@@ -621,7 +640,7 @@ pub fn for_operation(
             // their own start and size, and `partitionDisk` adds an EFI
             // System partition on GPT.
             let block = block_of(d);
-            let (start, len) = crate::ops::created_extent(region, *size, block)
+            let (start, len) = crate::ops::created_extent(region, *start, *size, block)
                 .ok_or("no room for the partition after alignment")?;
             let (start_arg, len_arg) = (start.to_string(), len.to_string());
             let target = offset_placeholder(start);
@@ -948,6 +967,7 @@ fn move_tag(fs: crate::FsKind) -> Result<&'static str, String> {
     Ok(match fs {
         crate::FsKind::Fat16 | crate::FsKind::Fat32 => "fat",
         crate::FsKind::Ntfs => "ntfs",
+        crate::FsKind::Exfat => "exfat",
         fs if is_ext(fs) || fs == crate::FsKind::HfsPlus => "-",
         fs => return Err(format!("{} partitions can't be moved.", fs.label())),
     })

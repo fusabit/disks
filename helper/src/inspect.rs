@@ -28,6 +28,7 @@ pub fn details(d: &Disk) -> Vec<PartitionDetails> {
             volume_name: p.volume_name.clone(),
             free_space: p.free_space,
             resize_limits: p.resize_limits,
+            has_files: p.has_files,
         })
         .collect()
 }
@@ -37,15 +38,18 @@ pub fn details(d: &Disk) -> Vec<PartitionDetails> {
 /// starts at the same place with the same size.
 pub fn apply_details(d: &mut Disk, details: &[PartitionDetails]) {
     for p in &mut d.partitions {
-        if !p.details_need_admin {
-            continue;
-        }
         let Some(x) = details
             .iter()
             .find(|x| x.partition == p.id && x.offset == p.offset && x.size == p.size)
         else {
             continue;
         };
+        if p.has_files.is_none() && p.mount_point.is_none() {
+            p.has_files = x.has_files;
+        }
+        if !p.details_need_admin {
+            continue;
+        }
         if let Some(fs) = FsKind::from_key(&x.fs) {
             p.fs = fs;
         }
@@ -185,6 +189,7 @@ mod tests {
             apfs_container: None,
             resize_limits: None,
             details_need_admin: true,
+            has_files: None,
         }
     }
 

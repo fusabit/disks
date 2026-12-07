@@ -170,13 +170,16 @@ impl NewFs {
 pub enum Operation {
     /// Replace the partition table of a whole disk. Erases every partition.
     NewPartitionTable { disk: String, scheme: TableScheme },
-    /// New partition at the start of the free region containing `offset`.
+    /// New partition at the start of the free region containing `offset`,
+    /// or at `start` (a whole MiB inside that region) when set.
     CreatePartition {
         disk: String,
         offset: u64,
         size: u64,
         fs: NewFs,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<u64>,
     },
     /// `offset` (where the partition starts) is how Apply finds the
     /// partition again: macOS renumbers identifiers when the table changes.
@@ -436,6 +439,8 @@ pub struct Step {
     /// The exact commands that will run (dry run). Later steps may refer to
     /// partitions an earlier step creates, shown as `<…>`.
     pub commands: Vec<String>,
+    /// How long it is likely to take.
+    pub estimate: crate::estimate::Estimate,
 }
 
 /// A step that can't be queued, and why.
@@ -456,6 +461,10 @@ pub struct Plan {
     /// as they are now).
     pub previews: Vec<DiskPreview>,
     pub error: Option<PlanError>,
+    /// How long the valid steps are likely to take, in seconds and in
+    /// words ("about 2 to 9 minutes"), for the Apply dialog.
+    pub estimate: crate::estimate::Estimate,
+    pub estimate_text: String,
 }
 
 /// Gaps smaller than this are alignment, not usable free space.
@@ -632,7 +641,7 @@ fn resize_unsupported(fs: FsKind) -> Option<String> {
 fn move_unsupported(d: &Disk, sim: &DiskPreview, id: &str, fs: FsKind) -> Option<String> {
     match fs {
         FsKind::HfsPlus | FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 | FsKind::Ntfs => {}
-        FsKind::Fat16 | FsKind::Fat32 => {}
+        FsKind::Fat16 | FsKind::Fat32 | FsKind::Exfat => {}
         FsKind::Apfs => return Some(
             "APFS containers can't be moved: macOS keeps them in use. They can still be resized."
                 .into(),
@@ -683,10 +692,12 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
             "This partition is queued for formatting. Apply that first, then resize it.".into(),
         );
     }
-    if p.details_need_admin && p.resize_limits.is_none() {
+    // exFAT can't be resized, but it can be moved at the same size.
+    let fixed = p.fs == FsKind::Exfat;
+    if p.details_need_admin && p.resize_limits.is_none() && !fixed {
         return Err(RESIZE_NEEDS_ADMIN.into());
     }
-    if let Some(reason) = resize_unsupported(p.fs) {
+    if let Some(reason) = resize_unsupported(p.fs).filter(|_| !fixed) {
         return Err(reason);
     }
     if p.fs == FsKind::Apfs {
@@ -700,7 +711,16 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
             _ => {}
         }
     }
-    let limits = p.resize_limits.ok_or(match p.fs {
+    let current = sim.regions[idx].size;
+    let limits = if fixed {
+        Some(crate::ResizeLimits {
+            min: current,
+            max: current,
+        })
+    } else {
+        p.resize_limits
+    };
+    let limits = limits.ok_or(match p.fs {
         FsKind::Apfs | FsKind::HfsPlus => {
             "macOS did not report how far this partition can be resized. Rescan and try again."
         }
@@ -708,18 +728,21 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
         FsKind::Fat16 | FsKind::Fat32 => "This FAT partition can't be resized: it could not be read, or its clusters are smaller than the resizer supports (FAT32 needs at least 4 KiB, FAT16 1 KiB). Check it for errors, then rescan.",
         _ => "The space in use on this partition could not be read, so it can't be resized safely. Rescan and try again.",
     })?;
-    let current = sim.regions[idx].size;
     // FAT keeps its type (FAT16 or FAT32): its own smallest and largest
     // sizes (see `probe::fat_limits`).
     let fat_min = crate::probe::fat_min_size(p.fs).unwrap_or(0);
-    let min = safe_minimum(limits.min).max(fat_min).min(current);
+    let min = if fixed {
+        current
+    } else {
+        safe_minimum(limits.min).max(fat_min).min(current)
+    };
     let following = match sim.regions.get(idx + 1) {
         Some(r) if matches!(r.content, RegionContent::Free) => r.size,
         _ => 0,
     };
     let start = sim.regions[idx].offset;
     let max_end = start + current + max_new_partition_size(following);
-    let mut max = max_end - start;
+    let mut max = if fixed { current } else { max_end - start };
     let mut fat_max = None;
     if commands::is_resizable_fat(p.fs) {
         max = max.min(limits.max.max(current));
@@ -791,8 +814,14 @@ fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
 /// its start rounded up to a whole MiB, its length cut to whole blocks and
 /// to the region. The preview and the commands (`commands::for_operation`)
 /// both use this, so the map shows exactly what Apply makes.
-pub fn created_extent(region: &Region, size: u64, block: u64) -> Option<(u64, u64)> {
-    let start = round_up_mib(region.offset);
+pub fn created_extent(
+    region: &Region,
+    start: Option<u64>,
+    size: u64,
+    block: u64,
+) -> Option<(u64, u64)> {
+    let first = round_up_mib(region.offset);
+    let start = start.map_or(first, |s| round_up_mib(s).max(first));
     let end = start.checked_add(size)?.min(region.offset + region.size);
     let len = end.saturating_sub(start) / block * block;
     (len > 0).then_some((start, len))
@@ -902,6 +931,7 @@ fn simulate(
             size,
             fs,
             name,
+            start,
             ..
         } => {
             match sim.scheme {
@@ -929,7 +959,18 @@ fn simulate(
                 return Err(MBR_FULL.into());
             }
             let region = sim.regions[idx].clone();
-            let max = max_new_partition_size(region.size).min(fs.max_size());
+            let end = region.offset + region.size;
+            let room = match *start {
+                None => region.size,
+                Some(s) if s % MIB != 0 => {
+                    return Err("A new partition must start on a whole MiB.".into())
+                }
+                Some(s) if s < region.offset || s >= end => {
+                    return Err("That start is not in this free space.".into())
+                }
+                Some(s) => end - s,
+            };
+            let max = max_new_partition_size(room).min(fs.max_size());
             if *size < fs.min_size() {
                 return Err(format!(
                     "{} partitions must be at least {}.",
@@ -943,8 +984,8 @@ fn simulate(
                 }
                 return Err(format!("At most {} fits here.", format_bytes(max)));
             }
-            let (start, len) =
-                created_extent(&region, *size, block(d)).ok_or("This free space is too small.")?;
+            let (start, len) = created_extent(&region, *start, *size, block(d))
+                .ok_or("This free space is too small.")?;
             let new = Region {
                 offset: start,
                 size: len,
@@ -1108,6 +1149,12 @@ fn simulate(
                 .iter()
                 .find(|p| p.id == *partition)
                 .map_or(FsKind::Unknown, |p| p.fs);
+            if fs == FsKind::Exfat && *size != current {
+                return Err(format!(
+                    "exFAT partitions can be moved but not resized (no tool can resize exFAT): keep the size at {}.",
+                    format_bytes(current)
+                ));
+            }
             let fat_min = crate::probe::fat_min_size(fs);
             if *size < min {
                 if fat_min == Some(min) {
@@ -1283,6 +1330,7 @@ pub fn plan(inv: &Inventory, ops: &[Operation], policy: Policy) -> Plan {
                     disk: d.id.clone(),
                     summary,
                     commands,
+                    estimate: crate::estimate::step(op, d),
                 });
             }
             Err(m) => {
@@ -1309,13 +1357,20 @@ pub fn plan(inv: &Inventory, ops: &[Operation], policy: Policy) -> Plan {
         }
     }
 
+    let estimate = steps
+        .iter()
+        .fold(crate::estimate::Estimate::default(), |t, s| {
+            t.plus(s.estimate)
+        });
     Plan {
         steps,
         previews,
         error,
+        estimate,
+        estimate_text: crate::estimate::describe(estimate),
     }
 }
 
 #[cfg(test)]
 #[path = "ops_tests.rs"]
-mod tests;
+pub(crate) mod tests;

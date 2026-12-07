@@ -26,12 +26,13 @@ fn part(id: &str, offset: u64, size: u64, fs: FsKind, name: &str) -> Partition {
         apfs_container: None,
         resize_limits: None,
         details_need_admin: false,
+        has_files: None,
     }
 }
 
 /// The layout scripts/make-test-disk.sh produces (offsets as reported by
 /// macOS for that image).
-fn test_image() -> Disk {
+pub(crate) fn test_image() -> Disk {
     let mut apfs = part(
         "disk5s1",
         20_480,
@@ -109,6 +110,7 @@ fn create(offset: u64, size: u64, fs: NewFs, name: &str) -> Operation {
         size,
         fs,
         name: name.into(),
+        start: None,
     }
 }
 
@@ -523,9 +525,12 @@ fn resize_range_comes_from_limits_and_free_space() {
     assert_eq!(info[0].reason, None);
     assert_eq!(info[0].min, 65 * MIB);
     assert_eq!(info[0].max, 600_813_568, "no free space after it");
+    // exFAT: moved at the same size, never resized.
+    assert_eq!(info[1].reason, None);
+    assert_eq!(info[1].move_reason, None);
     assert_eq!(
-        info[1].reason.as_deref(),
-        Some("exFAT partitions can't be resized yet: no tool can resize exFAT.")
+        (info[1].min, info[1].max),
+        (info[1].current, info[1].current)
     );
     // FAT32 is resized with fatresize, once its limits are read.
     assert!(info[2]
@@ -595,7 +600,7 @@ fn resize_limits_are_enforced() {
     );
     assert_eq!(
         e(&[resize("disk5s2", 300_000_000)]),
-        "exFAT partitions can't be resized yet: no tool can resize exFAT."
+        "exFAT partitions can be moved but not resized (no tool can resize exFAT): keep the size at 499 MB."
     );
     assert_eq!(
         e(&[
@@ -1220,4 +1225,76 @@ fn moves_are_checked() {
         .unwrap();
     assert!(info.move_reason.as_deref().unwrap().contains("extended"));
     assert_eq!(info.min_start, info.start);
+}
+
+#[test]
+fn exfat_moves_at_the_same_size() {
+    let d = test_image();
+    let current = d.partitions[1].size;
+    let from = d.partitions[1].offset.unwrap();
+    let i = inv(vec![d]);
+    let p = plan(
+        &i,
+        &[delete("disk5s1"), move_to("disk5s2", MIB, current)],
+        RELEASE,
+    );
+    assert_eq!(p.error, None);
+    let cmds = p.steps[1].commands.join("\n");
+    assert!(
+        cmds.contains(&format!(
+            "fusabit-write-table move disk5 GPT {from} {MIB} {} exfat",
+            current / 512 * 512
+        )),
+        "{cmds}"
+    );
+    assert!(cmds.contains("diskutil verifyVolume"), "{cmds}");
+    let p = plan(
+        &i,
+        &[delete("disk5s1"), move_to("disk5s2", MIB, current + MIB)],
+        RELEASE,
+    );
+    assert!(
+        err(&p).starts_with("exFAT partitions can be moved but not resized"),
+        "{}",
+        err(&p)
+    );
+}
+
+/// "Recreate empty": delete, then create the same file system and name at
+/// a start inside the free space that leaves.
+#[test]
+fn a_new_partition_can_start_inside_free_space() {
+    let d = test_image();
+    let from = d.partitions[1].offset.unwrap();
+    let to = (from / MIB + 64) * MIB;
+    let i = inv(vec![d]);
+    let mut create = create(to, 200 * MIB, NewFs::Exfat, "Test exFAT");
+    if let Operation::CreatePartition { start, .. } = &mut create {
+        *start = Some(to);
+    }
+    let p = plan(&i, &[delete("disk5s2"), create.clone()], RELEASE);
+    assert_eq!(p.error, None);
+    let cmds = p.steps[1].commands.join("\n");
+    assert!(
+        cmds.contains(&format!("add disk5 GPT {to} {} basic", 200 * MIB)),
+        "{cmds}"
+    );
+    let new = p.previews[0]
+        .regions
+        .iter()
+        .find(|r| matches!(r.content, RegionContent::New { .. }))
+        .unwrap();
+    assert_eq!((new.offset, new.size), (to, 200 * MIB));
+    // Not on a whole MiB, or outside the free space: refused.
+    if let Operation::CreatePartition { start, .. } = &mut create {
+        *start = Some(to + 4096);
+    }
+    let p = plan(&i, &[delete("disk5s2"), create.clone()], RELEASE);
+    assert_eq!(err(&p), "A new partition must start on a whole MiB.");
+    if let Operation::CreatePartition { start, offset, .. } = &mut create {
+        *start = Some(MIB);
+        *offset = MIB;
+    }
+    let p = plan(&i, &[delete("disk5s2"), create], RELEASE);
+    assert!(p.error.is_some());
 }

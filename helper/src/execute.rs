@@ -625,8 +625,8 @@ fn run_commands(
                     output: out.text(),
                 }));
             }
-            Ok(_) => {
-                if let Some(change) = cmd.change() {
+            Ok(out) => {
+                if let Some(change) = cmd.change_with_output(&out.stdout) {
                     emit(Event::Changed { step: i, change });
                 }
             }

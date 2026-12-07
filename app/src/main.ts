@@ -14,7 +14,7 @@ import { runIntro } from "./logo";
 import { applyChanges, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, mountNow, newPartitionDialog, newTableDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
 import { initTheme, themeSwitch } from "./theme";
 import { attachTooltip } from "./tooltip";
-import type { ApfsContainer, ApfsVolume, Disk, DiskPreview, FsKind, Inventory, Operation, Partition, PendingMove, Plan, ResizeInfo } from "./types";
+import type { ApfsContainer, ApfsVolume, Disk, DiskPreview, FsKey, FsKind, Inventory, NewFs, Operation, Partition, PendingMove, Plan, ResizeInfo } from "./types";
 import { dialogOpen, openContextMenu, alertDialog, type MenuEntry } from "./ui";
 import { loadViewPrefs, viewMenu } from "./view";
 
@@ -389,12 +389,13 @@ function resizeInfoOf(d: Disk, partition: string): ResizeInfo | null {
 /** Resize… is offered: the range is known and not empty, or it can be read
  *  first (a physical disk only root can read). */
 function canOfferResize(info: ResizeInfo | null): boolean {
-  return !!info && (info.needsAdmin || (!info.reason && (info.min < info.max || canMoveLeft(info))));
+  return !!info && (info.needsAdmin || (!info.reason && (info.min < info.max || canMoveAtAll(info))));
 }
 
-/** There is free space before the partition and it can move into it. */
-function canMoveLeft(info: ResizeInfo): boolean {
-  return !info.moveReason && info.minStart < info.start;
+/** There is free space before or after the partition and it can move
+ *  into it (exFAT: only that). */
+function canMoveAtAll(info: ResizeInfo): boolean {
+  return !info.moveReason && (info.minStart < info.start || info.maxEnd > info.start + info.current);
 }
 
 function pendingCount(diskId: string): number {
@@ -586,9 +587,11 @@ function rowMenu(d: Disk, row: Row): MenuEntry[] {
     }
     case "existing": {
       const info = resizeInfoOf(d, row.key);
-      const noResize = info?.needsAdmin
-        ? null
-        : (info?.reason ?? (info && info.min >= info.max ? "There is no room to grow and nothing to shrink." : null));
+      const part = d.partitions.find((p) => p.id === row.key);
+      const noResize =
+        info?.needsAdmin || (info && part && recreateOf(d, part, info))
+          ? null
+          : (info?.reason ?? (info && !canOfferResize(info) ? "There is no room to grow and nothing to shrink." : null));
       entries.push(
         { header: row.name },
         ...lockedEntries(lock ?? checkLock),
@@ -709,7 +712,7 @@ function resizePartition(d: Disk, row: Row): void {
     void readThenResize(d, part);
     return;
   }
-  if (!canOfferResize(info) || !info) return;
+  if (!info || (!canOfferResize(info) && !recreateOf(d, part, info))) return;
   resizeDialog({
     disk: d,
     part,
@@ -719,7 +722,39 @@ function resizePartition(d: Disk, row: Row): void {
       return api.plan([...base, op]);
     },
     submit: ({ start, size }) => queueResize(d, part, size, start),
+    recreate: recreateOf(d, part, info),
   });
+}
+
+/** File systems "Recreate empty" can make again (core's NewFs). */
+const RECREATE: Partial<Record<FsKey, NewFs>> = { exfat: "exfat", fat32: "fat32", hfsplus: "hfsPlus", ext4: "ext4", ntfs: "ntfs" };
+
+/** "Recreate empty" for a partition known to hold no files: delete it and
+ *  create it again, same file system and name, at the new place and size. */
+function recreateOf(d: Disk, part: Partition, info: ResizeInfo) {
+  const fs = RECREATE[part.fs.key];
+  const pending = queue.some((o) => o.disk === d.id && "partition" in o && o.partition === part.id);
+  if (!fs || part.hasFiles !== false || info.moveReason || pending || part.offset == null) return null;
+  const name = part.volumeName ?? "";
+  const ops = (start: number, size: number): Operation[] => [
+    { kind: "deletePartition", disk: d.id, partition: part.id, offset: part.offset },
+    { kind: "createPartition", disk: d.id, offset: start, size, fs, name, start },
+  ];
+  return {
+    fs,
+    name,
+    tryRecreate: (start: number, size: number) => api.plan([...queue, ...ops(start, size)]),
+    submit: async ({ start, size }: { start: number; size: number }) => {
+      const next = await api.plan([...queue, ...ops(start, size)]);
+      if (next.error) return next.error.message;
+      queue = [...queue, ...ops(start, size)];
+      plan = next;
+      selectedRow.set(d.id, `new:${queue.length - 1}`);
+      selectedDiskId = d.id;
+      render();
+      return null;
+    },
+  };
 }
 
 /** A physical disk only root can read: read its partitions through the
@@ -749,8 +784,8 @@ async function readThenResize(d: Disk, part: Partition): Promise<void> {
   const p = fresh?.partitions.find((x) => x.offset === part.offset && x.size === part.size);
   const row = fresh && p ? rowsOf(fresh).find((r) => r.kind === "existing" && r.key === p.id) : null;
   const info = fresh && p ? resizeInfoOf(fresh, p.id) : null;
-  if (!fresh || !row || !info) return;
-  if (info.needsAdmin || info.reason || info.min >= info.max) {
+  if (!fresh || !p || !row || !info) return;
+  if (info.needsAdmin || info.reason || (!canOfferResize(info) && !recreateOf(fresh, p, info))) {
     alertDialog("Can't resize this partition", info.reason ?? "There is no room to grow and nothing to shrink.");
     return;
   }
@@ -1023,7 +1058,9 @@ function renderMap(d: Disk, key: string | null): HTMLElement {
       const prev = rows[i - 1]?.kind === "free" ? { row: rows[i - 1], el: segs[i - 1] } : null;
       const next = rows[i + 1]?.kind === "free" ? { row: rows[i + 1], el: segs[i + 1] } : null;
       const end = info.start + info.current;
-      if (!info.moveReason && (info.minStart < info.start || info.start < end - info.min)) {
+      // A fixed size (exFAT) has no edges: the dialog moves it.
+      const fixed = info.min === info.max && info.max === info.current;
+      if (!info.moveReason && !fixed && (info.minStart < info.start || info.start < end - info.min)) {
         const edge = startDivider(d, map, row, info, segs[i], prev);
         if (!prev) edge.classList.add(i > 0 ? "pair-start" : "edge-first");
         segs[i].before(edge);

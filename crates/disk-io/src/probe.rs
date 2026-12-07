@@ -125,5 +125,57 @@ pub fn enrich(inv: &mut Inventory) {
             let p = &mut d.partitions[i];
             p.display_name = partition_display_name(p.volume_name.as_deref(), p.fs, false);
         }
+        for i in 0..d.partitions.len() {
+            let files = files_of(d, &d.partitions[i]);
+            d.partitions[i].has_files = files;
+        }
     }
+}
+
+/// Whether a partition holds files ([`fusabit_core::Partition::has_files`]):
+/// a mounted one by listing it, others by reading the file system's own
+/// directories (read-only).
+fn files_of(d: &Disk, p: &Partition) -> Option<bool> {
+    let readable = matches!(
+        p.fs,
+        FsKind::Ext2
+            | FsKind::Ext3
+            | FsKind::Ext4
+            | FsKind::Ntfs
+            | FsKind::Fat12
+            | FsKind::Fat16
+            | FsKind::Fat32
+            | FsKind::Exfat
+            | FsKind::HfsPlus
+    );
+    if !readable || p.apfs_container.is_some() {
+        return None;
+    }
+    match &p.mount_point {
+        Some(mp) => mounted_has_files(std::path::Path::new(mp)),
+        None => crate::raw::has_files(d, &p.id, p.size),
+    }
+}
+
+fn mounted_has_files(root: &std::path::Path) -> Option<bool> {
+    use fusabit_core::alloc::{dir_has_files, Entry};
+    let mut paths = vec![root.to_path_buf()];
+    let list = |at: usize, paths: &mut Vec<std::path::PathBuf>| -> Result<Vec<Entry>, String> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(&paths[at]).map_err(|e| e.to_string())? {
+            let e = e.map_err(|e| e.to_string())?;
+            let dir = e.file_type().map_err(|e| e.to_string())?.is_dir();
+            paths.push(e.path());
+            out.push(Entry {
+                name: e.file_name().to_string_lossy().into_owned(),
+                dir,
+                location: (paths.len() - 1) as u64,
+                len: 0,
+            });
+        }
+        Ok(out)
+    };
+    let top = list(0, &mut paths).ok()?;
+    let mut inner = |e: &Entry| list(e.location as usize, &mut paths);
+    dir_has_files(top, false, 0, &mut inner).ok()
 }

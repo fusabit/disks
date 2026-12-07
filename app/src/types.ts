@@ -65,6 +65,9 @@ export interface Partition {
   apfsContainer: ApfsContainer | null;
   /** OS resize limits (APFS, HFS+ on changeable disks). */
   resizeLimits: { min: number; max: number } | null;
+  /** Whether its file system holds files of its own (system folders such
+   *  as .fseventsd don't count); null = unknown. */
+  hasFiles: boolean | null;
 }
 
 export interface Disk {
@@ -100,7 +103,16 @@ export type NewFs = "apfs" | "exfat" | "fat32" | "hfsPlus" | "ext4" | "ntfs";
 /** `offset` = where the target partition starts (Apply finds it by that). */
 export type Operation =
   | { kind: "newPartitionTable"; disk: string; scheme: TableScheme }
-  | { kind: "createPartition"; disk: string; offset: number; size: number; fs: NewFs; name: string }
+  | {
+      kind: "createPartition";
+      disk: string;
+      offset: number;
+      size: number;
+      fs: NewFs;
+      name: string;
+      /** A whole MiB inside the free space; absent: at its start. */
+      start?: number;
+    }
   | { kind: "deletePartition"; disk: string; partition: string; offset?: number | null }
   | { kind: "repair"; disk: string; partition: string | null; offset?: number | null }
   | { kind: "formatPartition"; disk: string; partition: string; offset?: number | null; fs: NewFs; name: string }
@@ -161,16 +173,26 @@ export interface ResizeInfo {
   needsAdmin: boolean;
 }
 
+/** Seconds, at the fastest and slowest likely speed. */
+export interface Estimate {
+  min: number;
+  max: number;
+}
+
 export interface Step {
   disk: string;
   summary: string;
   commands: string[];
+  estimate: Estimate;
 }
 
 export interface Plan {
   steps: Step[];
   previews: DiskPreview[];
   error: { step: number; message: string } | null;
+  estimate: Estimate;
+  /** The estimate in words, e.g. "about 2 to 9 minutes". */
+  estimateText: string;
 }
 
 export type CheckStatus = "ok" | "problems" | "notChecked";

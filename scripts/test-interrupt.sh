@@ -163,6 +163,9 @@ start_disk
 mkdir -p "$WORK/files/sub"
 for i in $(seq 1 12); do head -c $((i * 371111)) /dev/urandom >"$WORK/files/f$i.bin"; done
 head -c 9000000 /dev/urandom >"$WORK/files/sub/big.bin"
+# A move copies only what FAT32 uses: enough of it that the copy takes a
+# few seconds with the test delay.
+head -c 200000000 /dev/urandom >"$WORK/files/sub/large.bin"
 (cd "$WORK/files" && find . -type f -exec shasum {} + | sed 's# \./# #' | sort -k2) >"$WORK/want"
 read -r fat at size < <(inspect fat32) || die "no FAT32 partition"
 diskutil mount "$fat" >/dev/null
@@ -184,7 +187,7 @@ echo "ok: Stop after this step: step 1 ran, step 2 did not"
 
 status=0
 out="$(detach_when "{\"version\":1,\"disks\":[\"$DISK\"],\"imagesOnly\":true,\"operations\":[$move]}" \
-  "\"type\":\"progress\",\"step\":0,\"done\":([0-9]{9,}),\"total\":$((2 * size))")" || status=$?
+  "\"type\":\"progress\",\"step\":0,\"done\":([0-9]{8,}),\"total\":[0-9]+")" || status=$?
 [[ $status -eq 1 ]] || die "expected exit 1, got $status: $out"
 grep -q '"type":"disconnected","step":0,"disk":"'"$DISK"'","resumable":true' <<<"$out" ||
   die "the move is not reported as resumable: $out"

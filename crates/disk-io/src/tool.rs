@@ -382,6 +382,7 @@ mod tests {
             apfs_container: None,
             resize_limits: None,
             details_need_admin: false,
+            has_files: None,
         };
         p.apfs_container = Some(ApfsContainer {
             id: "disk6".into(),

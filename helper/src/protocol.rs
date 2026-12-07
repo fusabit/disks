@@ -87,6 +87,9 @@ pub struct PartitionDetails {
     pub volume_name: Option<String>,
     pub free_space: Option<u64>,
     pub resize_limits: Option<ResizeLimits>,
+    /// [`fusabit_core::Partition::has_files`].
+    #[serde(default)]
+    pub has_files: Option<bool>,
 }
 
 /// A mounted partition apps are using ([`Event::InUse`]).

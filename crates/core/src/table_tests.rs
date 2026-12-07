@@ -628,3 +628,28 @@ fn an_empty_mbr_is_recognised_and_nothing_else_is() {
     let one = mbr_add(mbr, blocks, 2048, 4096, EntryKind::Fat32).unwrap();
     assert!(!is_empty_mbr(&one));
 }
+
+#[test]
+fn crc32_by_words_matches_byte_by_byte() {
+    let data: Vec<u8> = (0..10_007u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in &data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    for n in [0, 1, 7, 8, 9, 63, 10_007] {
+        let mut c = 0xFFFF_FFFFu32;
+        for &b in &data[..n] {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+            }
+        }
+        assert_eq!(crc32(&data[..n]), !c, "length {n}");
+    }
+    assert_eq!(crc32(&data), !crc);
+}

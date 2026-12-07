@@ -110,6 +110,11 @@ pub struct Partition {
     /// physical disk), so its file system, space in use and resize limits
     /// are not known yet. The app asks the helper, as root, on demand.
     pub details_need_admin: bool,
+    /// Whether the file system holds files or folders of its own
+    /// (`alloc::has_files`; what macOS or Windows add by themselves does
+    /// not count). `None`: unknown. Only a partition known to have none is
+    /// offered "Recreate empty".
+    pub has_files: Option<bool>,
 }
 
 /// What the OS says about resizing a partition, in bytes.
@@ -204,6 +209,7 @@ mod tests {
             apfs_container: None,
             resize_limits: None,
             details_need_admin: false,
+            has_files: None,
         }
     }
 

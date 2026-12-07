@@ -175,6 +175,7 @@ fn disk(parts: &[(u64, u64)]) -> Disk {
                 apfs_container: None,
                 resize_limits: None,
                 details_need_admin: false,
+                has_files: None,
             })
             .collect(),
         protection: Protection::default(),

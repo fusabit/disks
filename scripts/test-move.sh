@@ -12,142 +12,23 @@
 #     b. right by 64 MiB, shrinking by 64 MiB (end kept; shrink first, then
 #        copied back first);
 #     c. left by 64 MiB, growing by 64 MiB (end kept; copy, then grow).
+# A second GPT image: exFAT (moved at its size: left, right, left; a
+#   resize is refused).
 # MBR image: the exFAT partition is deleted, then ext4 does a–c; FAT32 (the
 #   first partition) moves right 64 MiB, then left 32 MiB growing 16 MiB,
 #   then back to its start shrinking 16 MiB. The NTFS partition is a logical
 #   one (inside an extended partition): moving it is refused.
 #
-# HFS+ and FAT32 are mounted before each step and must be mounted again
+# Every move must copy only what the file system uses ("copied and verified only the").
+# HFS+, FAT32 and exFAT are mounted before each step and must be mounted again
 # after it (the helper keeps them unmounted during the step).
 #
 #   scripts/test-move.sh
 
 source "$(dirname "$0")/test-disk-common.sh"
 
-cargo build -q -p fusabit-helper --manifest-path "$REPO_ROOT/Cargo.toml"
-"$REPO_ROOT/scripts/build-test-tools.sh" >/dev/null
-HELPER="$REPO_ROOT/target/debug/fusabit-helper"
-TOOLS="$REPO_ROOT/target/fs-tools/bin"
-TEST_TOOLS="$REPO_ROOT/target/test-tools/bin"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/fusabit-move-test.XXXXXX")"
+source "$(dirname "$0")/test-move-common.sh"
 trap '"$REPO_ROOT/scripts/remove-test-disk.sh" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
-MIB=1048576
-
-# The test files: different sizes, one in a folder.
-mkdir -p "$WORK/files/sub"
-for i in $(seq 1 12); do head -c $((i * 371111)) /dev/urandom >"$WORK/files/f$i.bin"; done
-head -c 9000000 /dev/urandom >"$WORK/files/sub/big.bin"
-(cd "$WORK/files" && find . -type f -exec shasum {} + | sed 's# \./# #' | sort -k2) >"$WORK/want"
-
-helper() {
-  local status=0 r
-  r="$(mktemp -u "$WORK/rXXXXXXXX")"
-  printf '%s' "$1" >"$r.json"
-  FUSABIT_IMAGES_ONLY=1 "$HELPER" --request "$r.json" --events "$r.events" \
-    >/dev/null 2>"$r.err" || status=$?
-  cat "$r.events"
-  [[ $status -eq 0 ]] || { cat "$r.err" >&2; return 1; }
-}
-
-# "id offset size" of the partition with this file-system key.
-inspect() {
-  helper "{\"version\":1,\"task\":{\"kind\":\"inspect\"},\"disks\":[\"$DISK\"],\"imagesOnly\":true,\"operations\":[]}" |
-    python3 -I -c '
-import json, sys
-for line in sys.stdin:
-    ev = json.loads(line)
-    if ev["type"] == "details":
-        for p in ev["partitions"]:
-            if p["fs"] == sys.argv[1]:
-                print(p["partition"], p["offset"], p["size"])
-                sys.exit(0)
-sys.exit(1)' "$1"
-}
-
-apply() { # one operation (JSON)
-  local out
-  out="$(helper "{\"version\":1,\"disks\":[\"$DISK\"],\"imagesOnly\":true,\"operations\":[$1]}")" ||
-    die "apply failed: $out"
-  grep -q '"type":"finished","completed":1,"error":null' <<<"$out" || die "the step did not finish: $out"
-  grep '"type":"changed"' <<<"$out" | sed 's/.*"change":"\(.*\)"}/    changed: \1/'
-  grep -q '"type":"progress"' <<<"$out" || [[ "$1" != *newStart* ]] || die "a move reported no progress"
-}
-
-mounted() { diskutil info -plist "$1" | plutil -extract MountPoint raw - 2>/dev/null || true; }
-
-# Puts the test files on a partition.
-put_files() { # fs partition
-  local mp f
-  case "$1" in
-    hfsplus | fat32)
-      diskutil mount "$2" >/dev/null
-      mp="$(mounted "$2")"
-      cp -RX "$WORK/files" "$mp/fusabit-test"
-      ;;
-    ext4)
-      {
-        echo "mkdir fusabit-test"
-        echo "mkdir fusabit-test/sub"
-        (cd "$WORK/files" && find . -type f | sed 's#^\./##') | while read -r f; do
-          echo "write $WORK/files/$f fusabit-test/$f"
-        done
-      } >"$WORK/debugfs.cmd"
-      "$TEST_TOOLS/debugfs" -w -f "$WORK/debugfs.cmd" "/dev/$2" >/dev/null 2>&1
-      ;;
-    ntfs)
-      diskutil unmount "$2" >/dev/null 2>&1 || true
-      (cd "$WORK/files" && find . -type f | sed 's#^\./##') | while read -r f; do
-        "$TEST_TOOLS/ntfscp" -f "/dev/$2" "$WORK/files/$f" "/${f//\//_}" >/dev/null
-      done
-      ;;
-  esac
-}
-
-# Checksums of the test files as they are on the partition.
-got_files() { # fs partition
-  local mp f
-  case "$1" in
-    hfsplus | fat32)
-      diskutil mount "$2" >/dev/null 2>&1 || true
-      mp="$(mounted "$2")"
-      [[ -n "$mp" ]] || die "$2 does not mount"
-      (cd "$mp/fusabit-test" && find . -type f ! -name "._*" -exec shasum {} + | sed 's# \./# #' | sort -k2)
-      ;;
-    ext4)
-      rm -rf "$WORK/out" && mkdir "$WORK/out"
-      "$TEST_TOOLS/debugfs" -R "rdump fusabit-test $WORK/out" "/dev/r$2" >/dev/null 2>&1
-      (cd "$WORK/out/fusabit-test" && find . -type f -exec shasum {} + | sed 's# \./# #' | sort -k2)
-      ;;
-    ntfs)
-      # The block device: ntfscat reads pieces smaller than a sector.
-      diskutil unmount "$2" >/dev/null 2>&1 || true
-      (cd "$WORK/files" && find . -type f | sed 's#^\./##' | sort) | while read -r f; do
-        echo "$("$TEST_TOOLS/ntfscat" "/dev/$2" "/${f//\//_}" | shasum | cut -d' ' -f1)  $f"
-      done | sort -k2
-      ;;
-  esac
-}
-
-hidden_sectors() { # partition
-  dd if="/dev/r$1" bs=512 count=1 2>/dev/null | python3 -I -c '
-import sys; b = sys.stdin.buffer.read(); print(int.from_bytes(b[28:32], "little"))'
-}
-
-is_clean() { # fs partition
-  case "$1" in
-    hfsplus | fat32)
-      diskutil verifyVolume "$2" >"$WORK/v" 2>&1 || die "verifyVolume failed on $2: $(cat "$WORK/v")"
-      ;;
-    ext4)
-      "$TOOLS/e2fsck" -f -n "/dev/r$2" >"$WORK/v" 2>&1 || die "e2fsck found problems on $2: $(cat "$WORK/v")"
-      ;;
-    ntfs)
-      diskutil unmount "$2" >/dev/null 2>&1 || true
-      "$TOOLS/ntfsresize" -i -P "/dev/$2" >"$WORK/v" 2>&1 || die "$2 is marked for a check: $(cat "$WORK/v")"
-      "$TOOLS/ntfsfix" -n "/dev/r$2" >"$WORK/v" 2>&1 || die "ntfsfix -n found problems on $2: $(cat "$WORK/v")"
-      ;;
-  esac
-}
 
 # Moves/resizes the partition with this fs to (start, size) and checks
 # everything afterwards.
@@ -155,9 +36,11 @@ move() { # fs new-start new-size what
   local fs="$1" to="$2" size="$3" id at cur
   read -r id at cur < <(inspect "$fs") || die "no $fs partition"
   local was=""
-  [[ "$fs" == hfsplus || "$fs" == fat32 ]] && { diskutil mount "$id" >/dev/null 2>&1 || true; was="$(mounted "$id")"; }
+  [[ "$fs" == hfsplus || "$fs" == fat32 || "$fs" == exfat ]] && { diskutil mount "$id" >/dev/null 2>&1 || true; was="$(mounted "$id")"; }
   echo "$fs: $4 ($at → $to, $cur → $size bytes)"
   apply "{\"kind\":\"resizePartition\",\"disk\":\"$DISK\",\"partition\":\"$id\",\"offset\":$at,\"size\":$size,\"newStart\":$to}"
+  # Only what the file system uses is copied.
+  [[ "$at" -eq "$to" ]] || grep -q 'copied and verified only the' <<<"$LAST_OUT" || die "the move copied every block: $LAST_OUT"
   read -r id at cur < <(inspect "$fs") || die "no $fs partition after the move"
   [[ "$at" -eq "$to" ]] || die "$fs starts at $at, expected $to"
   ((cur >= size - MIB && cur <= size + MIB)) || die "$fs is $cur bytes, expected $size"
@@ -168,6 +51,12 @@ move() { # fs new-start new-size what
   got_files "$fs" "$id" | diff - "$WORK/want" >/dev/null || die "files on $fs ($id) changed"
   diskutil unmount "$id" >/dev/null 2>&1 || true
   is_clean "$fs" "$id"
+  if [[ "$fs" == exfat ]]; then
+    local o
+    o="$(dd if="/dev/r$id" bs=512 count=1 2>/dev/null | python3 -I -c '
+import sys; b = sys.stdin.buffer.read(); print(int.from_bytes(b[64:72], "little"))')"
+    [[ "$o" -eq 0 || "$o" -eq $((to / 512)) ]] || die "the exFAT boot sector of $id says it starts at sector $o, not $((to / 512))"
+  fi
   if [[ "$fs" == fat32 || "$fs" == ntfs ]]; then
     local h
     h="$(hidden_sectors "$id")"
@@ -213,6 +102,23 @@ echo "ok: test files on HFS+, FAT32, ext4 and NTFS"
 apply "{\"kind\":\"deletePartition\",\"disk\":\"$DISK\",\"partition\":\"$apfs\"}"
 for fs in hfsplus fat32 ext4 ntfs; do left_right_left "$fs"; done
 echo "ok: moves on GPT"
+
+# ---------------------------------------------------------------- exFAT
+# exFAT can't be resized, but it moves at its size.
+start_disk
+apfs="$(diskutil list "$DEV" | awk '/Apple_APFS/ {print $NF; exit}')"
+read -r id at size < <(inspect exfat) || die "no exFAT partition"
+put_files exfat "$id"
+got_files exfat "$id" | diff - "$WORK/want" >/dev/null || die "could not put the test files on exFAT"
+apply "{\"kind\":\"deletePartition\",\"disk\":\"$DISK\",\"partition\":\"$apfs\"}"
+move exfat $((at - 100 * MIB)) "$size" "left by 100 MiB"
+move exfat $((at - 36 * MIB)) "$size" "right by 64 MiB"
+move exfat $((at - 100 * MIB)) "$size" "left by 64 MiB"
+read -r id at size < <(inspect exfat)
+out="$(helper "{\"version\":1,\"disks\":[\"$DISK\"],\"imagesOnly\":true,\"operations\":[{\"kind\":\"resizePartition\",\"disk\":\"$DISK\",\"partition\":\"$id\",\"offset\":$at,\"size\":$((size + 64 * MIB)),\"newStart\":$((at + 64 * MIB))}]}")" &&
+  die "resizing exFAT was accepted: $out"
+grep -q 'not resized' <<<"$out" || die "unexpected answer: $out"
+echo "ok: exFAT moves at its size and is never resized"
 
 # ---------------------------------------------------------------- MBR
 start_disk --mbr

@@ -20,7 +20,12 @@
 //! the move and the disk's partition-table identity (GPT disk GUID or MBR
 //! signature), so it is never applied to another disk or move.
 //!
-//! Files: `<name>.log` (header + 12 bytes per chunk, no user data),
+//! Only the chunks that hold data the file system uses are copied
+//! (`fusabit_core::alloc`); the log keeps that map right after its header,
+//! since the allocation data itself may be overwritten by the move.
+//!
+//! Files: `<name>.log` (header, the map of chunks to copy, then 12 bytes
+//! per chunk copied, no user data),
 //! `<name>.chunk` (one chunk of the partition's data, readable only by
 //! its owner). Both are removed when the move ends, or when it fails
 //! before anything was written to the disk.
@@ -61,7 +66,9 @@ pub fn remove(dir: &Path, name: &str) {
     let _ = std::fs::remove_file(dir.join(format!("{name}.chunk")));
 }
 
-const MAGIC: &[u8; 8] = b"FUSAMOV1";
+const MAGIC: &[u8; 8] = b"FUSAMOV2";
+/// Records of the first version copied every chunk and have no map.
+const MAGIC_V1: &[u8; 8] = b"FUSAMOV1";
 const HEADER: usize = 64;
 const ENTRY: usize = 12;
 
@@ -77,9 +84,10 @@ pub struct Header {
 }
 
 impl Header {
-    fn bytes(&self) -> [u8; HEADER] {
+    fn bytes(&self, map: &[u8]) -> [u8; HEADER] {
         let mut b = [0u8; HEADER];
         b[..8].copy_from_slice(MAGIC);
+        b[56..60].copy_from_slice(&crc32(map).to_le_bytes());
         b[8..16].copy_from_slice(&self.from.to_le_bytes());
         b[16..24].copy_from_slice(&self.to.to_le_bytes());
         b[24..32].copy_from_slice(&self.len.to_le_bytes());
@@ -89,7 +97,7 @@ impl Header {
     }
 
     fn parse(b: &[u8]) -> Option<Header> {
-        if b.len() < HEADER || &b[..8] != MAGIC {
+        if b.len() < HEADER || (&b[..8] != MAGIC && &b[..8] != MAGIC_V1) {
             return None;
         }
         let n = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
@@ -107,15 +115,27 @@ impl Header {
         self.len.div_ceil(self.chunk)
     }
 
-    /// The chunk copied `k`-th: front first when moving left, back first
-    /// when moving right.
-    pub fn order(&self, k: u64) -> u64 {
-        if self.to < self.from {
-            k
-        } else {
-            self.chunks() - 1 - k
+    /// The chunks to copy (`used`), in copy order: front first when moving
+    /// left, back first when moving right.
+    pub fn plan(&self, used: &[bool]) -> Vec<u64> {
+        let mut p: Vec<u64> = (0..self.chunks())
+            .filter(|&i| used.get(i as usize).copied().unwrap_or(true))
+            .collect();
+        if self.to > self.from {
+            p.reverse();
+        }
+        p
+    }
+}
+
+fn map_bytes(used: &[bool]) -> Vec<u8> {
+    let mut m = vec![0u8; used.len().div_ceil(8)];
+    for (i, &u) in used.iter().enumerate() {
+        if u {
+            m[i / 8] |= 1 << (i % 8);
         }
     }
+    m
 }
 
 /// An open move record.
@@ -123,9 +143,16 @@ pub struct Journal {
     log: File,
     chunk: File,
     pub header: Header,
+    /// Which chunks are copied (the rest holds nothing the file system
+    /// uses).
+    pub used: Vec<bool>,
+    /// The chunks to copy, in copy order.
+    pub plan: Vec<u64>,
+    /// Where the log's entries start.
+    entries: usize,
     /// Checksums of the chunks copied so far, by chunk index.
     pub sums: Vec<Option<u32>>,
-    /// Chunks copied so far (in copy order).
+    /// Chunks copied so far (the first `done` of `plan`).
     pub done: u64,
     /// A chunk staged but not logged: (index, its data).
     pub staged: Option<(u64, Vec<u8>)>,
@@ -136,8 +163,18 @@ fn io(what: &str, e: std::io::Error) -> String {
 }
 
 impl Journal {
-    /// Starts a new record. Fails if one exists already.
-    pub fn create(dir: &Path, name: &str, header: Header) -> Result<Journal, String> {
+    /// Starts a new record of a move that copies the chunks marked in
+    /// `used`. Fails if one exists already.
+    pub fn create(
+        dir: &Path,
+        name: &str,
+        header: Header,
+        used: &[bool],
+    ) -> Result<Journal, String> {
+        if used.len() as u64 != header.chunks() {
+            return Err("the move's chunk map does not fit the move".into());
+        }
+        let map = map_bytes(used);
         std::fs::create_dir_all(dir).map_err(|e| io("create its folder", e))?;
         let mut log = OpenOptions::new()
             .read(true)
@@ -154,13 +191,17 @@ impl Journal {
             .mode(0o600)
             .open(dir.join(format!("{name}.chunk")))
             .map_err(|e| io("create", e))?;
-        log.write_all(&header.bytes())
+        log.write_all(&header.bytes(&map))
+            .and_then(|_| log.write_all(&map))
             .and_then(|_| log.sync_all())
             .map_err(|e| io("write", e))?;
         Ok(Journal {
             log,
             chunk,
             header,
+            used: used.to_vec(),
+            plan: header.plan(used),
+            entries: HEADER + map.len(),
             sums: vec![None; header.chunks() as usize],
             done: 0,
             staged: None,
@@ -187,20 +228,32 @@ impl Journal {
                     .into(),
             );
         }
-        let mut sums = vec![None; header.chunks() as usize];
+        let n = header.chunks() as usize;
+        let (used, entries) = if &bytes[..8] == MAGIC_V1 {
+            (vec![true; n], HEADER)
+        } else {
+            let map = bytes
+                .get(HEADER..HEADER + n.div_ceil(8))
+                .filter(|m| crc32(m).to_le_bytes() == bytes[56..60])
+                .ok_or("the move's progress record is damaged")?;
+            let used: Vec<bool> = (0..n).map(|i| map[i / 8] >> (i % 8) & 1 == 1).collect();
+            (used, HEADER + map.len())
+        };
+        let plan = header.plan(&used);
+        let mut sums = vec![None; n];
         let mut done = 0u64;
         // Whole entries only: a torn last entry is ignored (that chunk is
         // still staged and is written again).
-        for e in bytes[HEADER..].chunks_exact(ENTRY) {
+        for e in bytes[entries..].chunks_exact(ENTRY) {
             let index = u64::from_le_bytes(e[..8].try_into().unwrap());
             let sum = u32::from_le_bytes(e[8..12].try_into().unwrap());
-            if done >= header.chunks() || index != header.order(done) {
+            if plan.get(done as usize) != Some(&index) {
                 return Err("the move's progress record is damaged".into());
             }
             sums[index as usize] = Some(sum);
             done += 1;
         }
-        let valid = (HEADER + done as usize * ENTRY) as u64;
+        let valid = (entries + done as usize * ENTRY) as u64;
         log.set_len(valid).map_err(|e| io("write", e))?;
         let mut chunk = open("chunk")?;
         let mut staged_bytes = Vec::new();
@@ -214,7 +267,7 @@ impl Journal {
                 let sum = u32::from_le_bytes(staged_bytes[16..20].try_into().unwrap());
                 let data = staged_bytes.get(20..20 + n)?;
                 // Only the next chunk, and only if completely staged.
-                (done < header.chunks() && index == header.order(done) && crc32(data) == sum)
+                (plan.get(done as usize) == Some(&index) && crc32(data) == sum)
                     .then(|| (index, data.to_vec()))
             })
             .flatten();
@@ -222,6 +275,9 @@ impl Journal {
             log,
             chunk,
             header,
+            used,
+            plan,
+            entries,
             sums,
             done,
             staged,
@@ -248,7 +304,7 @@ impl Journal {
         let mut e = [0u8; ENTRY];
         e[..8].copy_from_slice(&index.to_le_bytes());
         e[8..].copy_from_slice(&sum.to_le_bytes());
-        let at = (HEADER + self.done as usize * ENTRY) as u64;
+        let at = (self.entries + self.done as usize * ENTRY) as u64;
         self.log
             .write_all_at(&e, at)
             .and_then(|_| self.log.sync_all())
@@ -285,9 +341,13 @@ mod tests {
         let d = dir("progress");
         let h = header(1 << 20, 1 << 21);
         assert_eq!(h.chunks(), 11);
-        assert_eq!(h.order(0), 10, "moving right: back first");
-        let mut j = Journal::create(&d, "m", h).unwrap();
-        assert!(Journal::create(&d, "m", h).is_err(), "never two records");
+        let all = vec![true; 11];
+        assert_eq!(h.plan(&all)[0], 10, "moving right: back first");
+        let mut j = Journal::create(&d, "m", h, &all).unwrap();
+        assert!(
+            Journal::create(&d, "m", h, &all).is_err(),
+            "never two records"
+        );
         j.stage(10, b"last").unwrap();
         j.commit(10, crc32(b"last")).unwrap();
         j.stage(9, b"ninth").unwrap();
@@ -312,7 +372,7 @@ mod tests {
     fn a_torn_log_entry_or_staged_chunk_is_ignored() {
         let d = dir("torn");
         let h = header(1 << 21, 1 << 20);
-        let mut j = Journal::create(&d, "m", h).unwrap();
+        let mut j = Journal::create(&d, "m", h, &[true; 11]).unwrap();
         j.stage(0, b"zero").unwrap();
         j.commit(0, crc32(b"zero")).unwrap();
         j.stage(1, b"one").unwrap();
@@ -331,6 +391,54 @@ mod tests {
         let j = Journal::open(&d, "m", h).unwrap();
         assert_eq!(j.done, 1);
         assert_eq!(j.staged, None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn keeps_the_map_of_chunks_to_copy() {
+        let d = dir("map");
+        let h = header(1 << 20, 1 << 21);
+        let mut used = vec![false; 11];
+        for i in [0, 3, 4, 10] {
+            used[i] = true;
+        }
+        assert_eq!(h.plan(&used), vec![10, 4, 3, 0]);
+        let mut j = Journal::create(&d, "m", h, &used).unwrap();
+        j.stage(10, b"ten").unwrap();
+        j.commit(10, crc32(b"ten")).unwrap();
+        j.stage(4, b"four").unwrap();
+        drop(j);
+        let j = Journal::open(&d, "m", h).unwrap();
+        assert_eq!(j.used, used);
+        assert_eq!(j.plan, vec![10, 4, 3, 0]);
+        assert_eq!(j.done, 1);
+        assert_eq!(j.staged, Some((4, b"four".to_vec())));
+        drop(j);
+        // A damaged map is refused.
+        let f = OpenOptions::new()
+            .write(true)
+            .open(d.join("m.log"))
+            .unwrap();
+        f.write_all_at(&[0xFF], HEADER as u64).unwrap();
+        assert!(Journal::open(&d, "m", h).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reads_records_of_the_first_version() {
+        let d = dir("v1");
+        let h = header(1 << 21, 1 << 20);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut b = h.bytes(&[]).to_vec();
+        b[..8].copy_from_slice(MAGIC_V1);
+        b[56..60].fill(0);
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&crc32(b"zero").to_le_bytes());
+        std::fs::write(d.join("m.log"), b).unwrap();
+        std::fs::write(d.join("m.chunk"), b"").unwrap();
+        let j = Journal::open(&d, "m", h).unwrap();
+        assert_eq!(j.used, vec![true; 11]);
+        assert_eq!(j.done, 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
