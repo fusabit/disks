@@ -48,6 +48,12 @@ pub enum Task {
     /// Read-only: check the one disk in `disks`, or one of its partitions,
     /// for errors. Answered with [`Event::Checked`].
     Check { partition: Option<String> },
+    /// Finish the move a disconnection interrupted on the one disk in
+    /// `disks` (`crate::moves`), from its progress record.
+    ResumeMove,
+    /// Forget the interrupted move on the one disk in `disks`: its record
+    /// is deleted and the move can't be finished any more.
+    DiscardMove,
 }
 
 /// One request: Apply (the queue, in order, and the whole disks it
@@ -141,6 +147,19 @@ pub enum Event {
     /// them unmounted stopped before writing.
     InUse {
         items: Vec<InUse>,
+    },
+    /// The disk of `step` disappeared (disconnected) while it ran: the run
+    /// stopped there. `resumable`: the step was a move whose progress is
+    /// recorded, so it can be finished when the disk is back.
+    Disconnected {
+        step: usize,
+        disk: String,
+        resumable: bool,
+    },
+    /// "Stop after this step": the run stopped after `completed` steps;
+    /// the others did not run.
+    Stopped {
+        completed: usize,
     },
     /// Something the user should know after the run (e.g. a partition
     /// left unmounted because its step failed).

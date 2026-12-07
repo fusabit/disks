@@ -409,3 +409,58 @@ fn request_json_without_a_task_is_an_apply() {
     )
     .is_err());
 }
+
+#[test]
+fn an_interrupted_move_is_resumed_or_discarded_only_on_an_unprotected_disk() {
+    let mut internal = usb("disk0");
+    internal.location = Location::Internal;
+    let i = inv(vec![internal, usb("disk4"), image("disk7")]);
+    for task in [Task::ResumeMove, Task::DiscardMove] {
+        let r = |d: &str| read_request(&[d], task.clone());
+        assert!(validate_one_disk_change(&r("disk0"), &i, RELEASE)
+            .unwrap_err()
+            .contains("protected"));
+        assert!(validate_one_disk_change(&r("disk4"), &i, RELEASE).is_ok());
+        assert!(validate_one_disk_change(&r("disk4"), &i, IMAGES_ONLY)
+            .unwrap_err()
+            .contains("disk image"));
+        assert!(validate_one_disk_change(&r("disk7"), &i, IMAGES_ONLY).is_ok());
+        assert!(validate_one_disk_change(&r("disk9"), &i, RELEASE).is_err());
+        // Never through the read-only or the Apply path.
+        assert!(validate_read(&r("disk4"), &i, true).is_err());
+        assert!(validate(&r("disk4"), &i, RELEASE).is_err());
+    }
+    assert!(
+        validate_one_disk_change(&read_request(&["disk4"], Task::Inspect), &i, RELEASE).is_err()
+    );
+}
+
+#[test]
+fn a_move_record_matches_only_its_disk() {
+    use crate::moves::MoveRecord;
+    let d = image("disk7");
+    let rec = MoveRecord {
+        disk: "disk4".into(),
+        disk_size: d.size,
+        scheme: "GPT".into(),
+        media_name: d.media_name.clone(),
+        image_path: d.image_path.clone(),
+        name: "DATA".into(),
+        fs: "fat32".into(),
+        from: 1_048_576,
+        to: 2_097_152,
+        len: GB,
+        size: GB,
+    };
+    assert!(rec.matches(&d), "same image under another identifier");
+    let mut other = d.clone();
+    other.image_path = Some("/x/other.dmg".into());
+    assert!(!rec.matches(&other));
+    let mut moved = d.clone();
+    moved.partitions[0].offset = Some(5 * GB);
+    assert!(
+        !rec.matches(&moved),
+        "the partition is not where the move left it"
+    );
+    assert!(!rec.matches(&usb("disk7")));
+}

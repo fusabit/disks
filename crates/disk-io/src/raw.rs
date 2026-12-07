@@ -18,6 +18,7 @@ use fusabit_core::table::{
 };
 use fusabit_core::{Disk, PartitionScheme};
 
+use crate::journal;
 use crate::tool::{ToolError, ToolOutput};
 
 /// A parsed table command.
@@ -38,12 +39,15 @@ pub(crate) enum TableOp<'a> {
     },
     /// `move <disk> <GPT|MBR> <from> <to> <length> <fat|ntfs|->`: copy
     /// `length` bytes of the partition at `from` to `to` (verified), then
-    /// move its entry there with that length.
+    /// move its entry there with that length. `resume` (same arguments)
+    /// finishes a move a disconnection interrupted, from its progress
+    /// record (`journal`).
     Move {
         from: u64,
         to: u64,
         len: u64,
         boot: Boot,
+        resume: bool,
     },
 }
 
@@ -65,7 +69,7 @@ pub(crate) struct TableCmd<'a> {
 pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<TableCmd<'a>, String> {
     let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
     let (verb, target, scheme, rest) = match a[..] {
-        [verb @ ("add" | "edit" | "move"), target, scheme, ref rest @ ..] => {
+        [verb @ ("add" | "edit" | "move" | "resume"), target, scheme, ref rest @ ..] => {
             (verb, target, scheme, rest)
         }
         _ => return Err(format!("unexpected table command: {}", cmd.display())),
@@ -120,7 +124,7 @@ pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<TableCmd<'a
             }
             TableOp::Edit { start, size, kind }
         }
-        ("move", [from, to, len, boot]) => {
+        (verb @ ("move" | "resume"), [from, to, len, boot]) => {
             let (from, to, len) = (num(from)?, num(to)?, num(len)?);
             check(from, len)?;
             check(to, len)?;
@@ -138,6 +142,7 @@ pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<TableCmd<'a
                 to,
                 len,
                 boot,
+                resume: verb == "resume",
             }
         }
         _ => return Err(format!("unexpected table command: {}", cmd.display())),
@@ -220,8 +225,22 @@ pub fn write_table(
                 to,
                 len,
                 boot,
+                resume,
             },
         ) => {
+            // The progress record, on the Mac's disk: a move can be
+            // finished after the disk was disconnected.
+            let dir = journal::dir().ok_or_else(|| {
+                ToolError::Refused("no place to keep the move's progress record".into())
+            })?;
+            let name = journal::name(disk.size, from, to, len);
+            let header = journal::Header {
+                from,
+                to,
+                len,
+                chunk: CHUNK,
+                table_id: table_id(&read(0, b)?, &read(1, b)?, scheme),
+            };
             // The new table first, in memory: nothing is copied unless it
             // can be written afterwards.
             let table = if scheme == "MBR" {
@@ -231,11 +250,15 @@ pub fn write_table(
                         "only primary MBR partitions can be moved".into(),
                     ));
                 }
-                let new = mbr_move(&sector0[..512], disk.size / b, from / b, to / b, len / b)
-                    .map_err(failed)?;
-                let mut out = sector0;
-                out[..512].copy_from_slice(&new);
-                NewTable::Mbr(out)
+                match mbr_move(&sector0[..512], disk.size / b, from / b, to / b, len / b) {
+                    Ok(new) => {
+                        let mut out = sector0;
+                        out[..512].copy_from_slice(&new);
+                        NewTable::Mbr(out)
+                    }
+                    Err(_) if resume && moved_already(disk, to, len) => NewTable::Done,
+                    Err(e) => return Err(failed(e)),
+                }
             } else {
                 let primary = read(1, b)?;
                 let loc = gpt_locate(&primary, b).map_err(failed)?;
@@ -246,27 +269,57 @@ pub fn write_table(
                 }
                 let entries = read(loc.entries_lba, loc.entries_len)?;
                 let backup = read(loc.backup_lba, b)?;
-                NewTable::Gpt(
-                    gpt_move(
-                        &primary,
-                        &entries,
-                        &backup,
-                        from / b,
-                        to / b,
-                        to / b + len / b - 1,
-                    )
-                    .map_err(failed)?,
-                )
+                match gpt_move(
+                    &primary,
+                    &entries,
+                    &backup,
+                    from / b,
+                    to / b,
+                    to / b + len / b - 1,
+                ) {
+                    Ok(up) => NewTable::Gpt(up),
+                    Err(_) if resume && moved_already(disk, to, len) => NewTable::Done,
+                    Err(e) => return Err(failed(e)),
+                }
             };
-            copy_verified(&f, from, to, len, progress).map_err(|e| match e {
-                ToolError::Failed { command, output } => ToolError::Failed {
-                    command,
-                    output: format!(
-                        "{output}\nThe partition table was not changed: it still points to the old start (byte {from}). Data in the area the old and new places share may already be overwritten."
-                    ),
-                },
-                other => other,
-            })?;
+            let mut record = if resume {
+                journal::Journal::open(&dir, &name, header).map_err(|e| {
+                    ToolError::Refused(format!(
+                        "{e}. The interrupted move can't be finished without its progress record."
+                    ))
+                })?
+            } else {
+                journal::Journal::create(&dir, &name, header).map_err(|e| {
+                    ToolError::Refused(if journal::exists(&dir, &name) {
+                        "this partition has an interrupted move; resume it first".into()
+                    } else {
+                        e
+                    })
+                })?
+            };
+            let mut wrote = resume;
+            let copied = copy_verified(&f, from, to, len, Some(&mut record), &mut wrote, progress);
+            drop(record);
+            if let Err(e) = copied {
+                if !wrote {
+                    // Nothing reached the disk: no record needed.
+                    journal::remove(&dir, &name);
+                }
+                return Err(match e {
+                    ToolError::Failed { command, output } => ToolError::Failed {
+                        command,
+                        output: format!(
+                            "{output}\nThe partition table was not changed: it still points to the old start (byte {from}).{}",
+                            if wrote {
+                                " Data in the area the old and new places share may already be overwritten. The move's progress is recorded on this Mac: when the disk is connected again, Resume interrupted move finishes it."
+                            } else {
+                                " Nothing was written to the disk."
+                            }
+                        ),
+                    },
+                    other => other,
+                });
+            }
             match table {
                 NewTable::Mbr(sector0) => write(0, &sector0)?,
                 NewTable::Gpt(up) => {
@@ -275,10 +328,13 @@ pub fn write_table(
                     write(up.entries_lba, &up.entries)?;
                     write(1, &up.primary_header)?;
                 }
+                NewTable::Done => {}
             }
             let fixed = fix_hidden_sectors(&f, b, from, to, len, boot)?;
+            journal::remove(&dir, &name);
             format!(
-                "Moved {len} bytes from byte {from} to byte {to} on {} (copied, read back and verified) and moved its {scheme} table entry{fixed}",
+                "{} {len} bytes from byte {from} to byte {to} on {} (copied, read back and verified) and moved its {scheme} table entry{fixed}",
+                if resume { "Finished moving" } else { "Moved" },
                 disk.id
             )
         }
@@ -406,6 +462,60 @@ pub fn write_table(
 enum NewTable {
     Mbr(Vec<u8>),
     Gpt(fusabit_core::table::GptUpdate),
+    /// Resuming: the entry was already moved before the interruption.
+    Done,
+}
+
+/// The partition is listed at `to` with `len` bytes already.
+fn moved_already(disk: &Disk, to: u64, len: u64) -> bool {
+    disk.partitions
+        .iter()
+        .any(|p| p.offset == Some(to) && p.size >= len)
+}
+
+/// The partition table's identity: the GPT disk GUID (header at LBA 1,
+/// bytes 56..72), or the MBR disk signature (bytes 440..444).
+fn table_id(sector0: &[u8], sector1: &[u8], scheme: &str) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    if scheme == "GPT" && sector1.len() >= 72 {
+        id.copy_from_slice(&sector1[56..72]);
+    } else if sector0.len() >= 444 {
+        id[..4].copy_from_slice(&sector0[440..444]);
+    }
+    id
+}
+
+/// Asks the disk to write its cache to the medium (DKIOCSYNCHRONIZECACHE),
+/// so a chunk the record calls done is really on the disk. Disks that
+/// don't support it are not asked again; a disk that went away fails the
+/// read-back right after.
+fn flush_device(f: &File) {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    const DKIOCSYNCHRONIZECACHE: u64 = 0x2000_6416;
+    #[cfg(target_os = "macos")]
+    // SAFETY: an ioctl without arguments on a file descriptor we own.
+    unsafe {
+        ioctl(f.as_raw_fd(), DKIOCSYNCHRONIZECACHE);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = f.as_raw_fd();
+}
+
+/// Development builds only: slows the copy down (milliseconds per chunk)
+/// so a test can disconnect the test disk image in the middle of a move.
+fn test_delay() {
+    if cfg!(debug_assertions) {
+        if let Some(ms) = std::env::var("FUSABIT_TEST_MOVE_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms.min(2000)));
+        }
+    }
 }
 
 /// Bytes copied at a time.
@@ -416,60 +526,161 @@ const CHUNK: u64 = 4 * 1024 * 1024;
 /// (front first when moving left, back first when moving right). Every
 /// chunk is read back and compared; at the end the whole copy is read
 /// again and compared with checksums of what was read.
+///
+/// With a progress record (`journal`), each chunk is kept there before it
+/// is written and logged once it is verified, and a record of an
+/// interrupted move continues where it stopped. `wrote` is set once
+/// anything was written to the disk.
 pub(crate) fn copy_verified(
     f: &File,
     from: u64,
     to: u64,
     len: u64,
+    mut record: Option<&mut journal::Journal>,
+    wrote: &mut bool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), ToolError> {
     let fail = |output: String| ToolError::Failed {
         command: "move".into(),
         output,
     };
-    let chunks = len.div_ceil(CHUNK);
-    let total = len * 2;
-    let mut sums = vec![0u32; chunks as usize];
-    let mut buf = vec![0u8; CHUNK.min(len) as usize];
-    let mut back = vec![0u8; buf.len()];
-    let order: Box<dyn Iterator<Item = u64>> = if to < from {
-        Box::new(0..chunks)
-    } else {
-        Box::new((0..chunks).rev())
+    let keep = |e: String| fail(format!("{e}; nothing more was written"));
+    let header = journal::Header {
+        from,
+        to,
+        len,
+        chunk: CHUNK,
+        table_id: [0; 16],
     };
-    let mut done = 0;
-    for i in order {
-        let at = i * CHUNK;
-        let n = CHUNK.min(len - at) as usize;
-        f.read_exact_at(&mut buf[..n], from + at)
-            .map_err(|e| fail(format!("reading byte {} failed: {e}", from + at)))?;
-        sums[i as usize] = crc32(&buf[..n]);
-        f.write_all_at(&buf[..n], to + at)
-            .map_err(|e| fail(format!("writing byte {} failed: {e}", to + at)))?;
-        f.read_exact_at(&mut back[..n], to + at)
-            .map_err(|e| fail(format!("reading back byte {} failed: {e}", to + at)))?;
-        if back[..n] != buf[..n] {
+    let chunks = header.chunks();
+    let total = len * 2;
+    let size_of = |i: u64| CHUNK.min(len - i * CHUNK) as usize;
+    let mut sums: Vec<Option<u32>> = vec![None; chunks as usize];
+    let mut first = 0;
+    let mut done = 0u64;
+    let mut back = vec![0u8; CHUNK.min(len) as usize];
+    // Writes chunk `i` (its data in `data`) and reads it back.
+    let put = |i: u64, data: &[u8], back: &mut [u8], wrote: &mut bool| {
+        let at = to + i * CHUNK;
+        test_delay();
+        *wrote = true;
+        f.write_all_at(data, at)
+            .map_err(|e| fail(format!("writing byte {at} failed: {e}")))?;
+        flush_device(f);
+        f.read_exact_at(&mut back[..data.len()], at)
+            .map_err(|e| fail(format!("reading back byte {at} failed: {e}")))?;
+        if back[..data.len()] != *data {
             return Err(fail(format!(
-                "the copy at byte {} does not match what was read",
-                to + at
+                "the copy at byte {at} does not match what was read"
+            )));
+        }
+        Ok(())
+    };
+    if let Some(j) = record.as_deref_mut() {
+        sums.clone_from(&j.sums);
+        first = j.done;
+        done = (0..j.done).map(|k| size_of(header.order(k)) as u64).sum();
+        if j.done > 0 {
+            check_untouched(f, &header, j, &mut back)?;
+        }
+        if let Some((i, data)) = j.staged.take() {
+            // Staged but not logged: its source may be overwritten, so it
+            // is written again from the record.
+            put(i, &data, &mut back, wrote)?;
+            let sum = crc32(&data);
+            j.commit(i, sum).map_err(keep)?;
+            sums[i as usize] = Some(sum);
+            first += 1;
+            done += data.len() as u64;
+        }
+        progress(done, total);
+    }
+    let mut buf = vec![0u8; CHUNK.min(len) as usize];
+    for k in first..chunks {
+        let i = header.order(k);
+        let n = size_of(i);
+        let at = from + i * CHUNK;
+        f.read_exact_at(&mut buf[..n], at)
+            .map_err(|e| fail(format!("reading byte {at} failed: {e}")))?;
+        let sum = crc32(&buf[..n]);
+        if let Some(j) = record.as_deref_mut() {
+            j.stage(i, &buf[..n]).map_err(keep)?;
+        }
+        put(i, &buf[..n], &mut back, wrote)?;
+        if let Some(j) = record.as_deref_mut() {
+            j.commit(i, sum).map_err(keep)?;
+        }
+        sums[i as usize] = Some(sum);
+        done += n as u64;
+        progress(done, total);
+    }
+    for i in 0..chunks {
+        let at = to + i * CHUNK;
+        let n = size_of(i);
+        f.read_exact_at(&mut back[..n], at)
+            .map_err(|e| fail(format!("verifying byte {at} failed: {e}")))?;
+        if Some(crc32(&back[..n])) != sums[i as usize] {
+            return Err(fail(format!(
+                "verification failed: the copy at byte {at} differs from the original"
             )));
         }
         done += n as u64;
         progress(done, total);
     }
-    for i in 0..chunks {
-        let at = i * CHUNK;
-        let n = CHUNK.min(len - at) as usize;
-        f.read_exact_at(&mut back[..n], to + at)
-            .map_err(|e| fail(format!("verifying byte {} failed: {e}", to + at)))?;
-        if crc32(&back[..n]) != sums[i as usize] {
-            return Err(fail(format!(
-                "verification failed: the copy at byte {} differs from the original",
-                to + at
-            )));
+    Ok(())
+}
+
+/// Before an interrupted move goes on: the chunks it already copied must
+/// be exactly as they were (their copies, and their sources where no copy
+/// was written over them). A disk mounted or changed elsewhere in the
+/// meantime would otherwise end up with a mix of old and new data.
+fn check_untouched(
+    f: &File,
+    header: &journal::Header,
+    j: &journal::Journal,
+    buf: &mut [u8],
+) -> Result<(), ToolError> {
+    let (from, to, len) = (header.from, header.to, header.len);
+    let size_of = |i: u64| CHUNK.min(len - i * CHUNK) as usize;
+    // Where copies were (or may have been) written: the chunks done, and
+    // the one after them.
+    let written = (0..(j.done + 1).min(header.chunks())).map(|k| {
+        let i = header.order(k);
+        (to + i * CHUNK, to + i * CHUNK + size_of(i) as u64)
+    });
+    let (lo, hi) = written.fold((u64::MAX, 0), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
+    let changed = |at: u64| {
+        ToolError::Failed {
+        command: "resume".into(),
+        output: format!(
+            "the data at byte {at} changed after the move was interrupted (was the partition opened or the disk used elsewhere?). Nothing more was written; the move can't be finished safely."
+        ),
+    }
+    };
+    for (i, sum) in j.sums.iter().enumerate() {
+        let Some(sum) = *sum else { continue };
+        let i = i as u64;
+        let n = size_of(i);
+        let copy = to + i * CHUNK;
+        f.read_exact_at(&mut buf[..n], copy)
+            .map_err(|e| ToolError::Failed {
+                command: "resume".into(),
+                output: format!("reading byte {copy} failed: {e}"),
+            })?;
+        if crc32(&buf[..n]) != sum {
+            return Err(changed(copy));
         }
-        done += n as u64;
-        progress(done, total);
+        let source = from + i * CHUNK;
+        if source + n as u64 <= lo || source >= hi {
+            f.read_exact_at(&mut buf[..n], source)
+                .map_err(|e| ToolError::Failed {
+                    command: "resume".into(),
+                    output: format!("reading byte {source} failed: {e}"),
+                })?;
+            if crc32(&buf[..n]) != sum {
+                return Err(changed(source));
+            }
+        }
     }
     Ok(())
 }
@@ -642,7 +853,8 @@ mod tests {
         f.write_all_at(&data, from).unwrap();
         let mut calls = 0;
         let mut last = (0, 0);
-        copy_verified(&f, from, to, len, &mut |d, t| {
+        let mut wrote = false;
+        copy_verified(&f, from, to, len, None, &mut wrote, &mut |d, t| {
             calls += 1;
             last = (d, t);
         })
@@ -665,6 +877,77 @@ mod tests {
         moved_correctly(mib, 3 * mib, 13 * mib + 512);
         moved_correctly(2 * mib, 2 * mib + 4096, 9 * mib);
         moved_correctly(2 * mib + 4096, 2 * mib, 9 * mib);
+    }
+
+    /// A move interrupted after two chunks, with the third staged in the
+    /// record and its source already overwritten (old and new places
+    /// overlap), is finished from the record.
+    #[test]
+    fn an_interrupted_move_is_finished_from_its_record() {
+        let mib = 1u64 << 20;
+        for (from, to) in [(5 * mib, mib), (mib, 3 * mib), (25 * mib, mib)] {
+            let len = 13 * mib + 512;
+            let (path, f) = scratch(&format!("resume-{from}-{to}"), 40 << 20);
+            let data = pattern(len as usize, 99);
+            f.write_all_at(&data, from).unwrap();
+            let dir =
+                std::env::temp_dir().join(format!("fusabit-resume-{}-{from}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let header = journal::Header {
+                from,
+                to,
+                len,
+                chunk: CHUNK,
+                table_id: [1; 16],
+            };
+            let mut j = journal::Journal::create(&dir, "m", header).unwrap();
+            let mut wrote = false;
+            let mut chunks_done = 0;
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                copy_verified(&f, from, to, len, Some(&mut j), &mut wrote, &mut |_, _| {
+                    chunks_done += 1;
+                    assert!(chunks_done < 3, "disconnected"); // the first call is before any chunk
+                })
+            }));
+            assert!(stopped.is_err());
+            assert!(wrote);
+            drop(j);
+            let mut j = journal::Journal::open(&dir, "m", header).unwrap();
+            assert_eq!(j.done, 2);
+            // The third chunk: staged, half written, its source damaged.
+            let i = header.order(2);
+            let n = CHUNK.min(len - i * CHUNK) as usize;
+            let src = &data[(i * CHUNK) as usize..(i * CHUNK) as usize + n];
+            j.stage(i, src).unwrap();
+            drop(j);
+            f.write_all_at(&vec![0xEE; n / 2], to + i * CHUNK).unwrap();
+            f.write_all_at(&vec![0xDD; 4096], from + i * CHUNK).unwrap();
+            let mut j = journal::Journal::open(&dir, "m", header).unwrap();
+            assert_eq!(j.staged.as_ref().map(|s| s.0), Some(i));
+            // A source changed while the disk was away (mounted): refused.
+            let done0 = header.order(0);
+            let src0 = from + done0 * CHUNK;
+            let overlapped = src0 < to + len && src0 + CHUNK > to;
+            if !overlapped {
+                let mut keep = vec![0u8; 512];
+                f.read_exact_at(&mut keep, src0).unwrap();
+                f.write_all_at(&[0x42; 512], src0).unwrap();
+                let mut w = true;
+                let mut j2 = journal::Journal::open(&dir, "m", header).unwrap();
+                assert!(
+                    copy_verified(&f, from, to, len, Some(&mut j2), &mut w, &mut |_, _| {})
+                        .is_err()
+                );
+                f.write_all_at(&keep, src0).unwrap();
+            }
+            let mut wrote = true;
+            copy_verified(&f, from, to, len, Some(&mut j), &mut wrote, &mut |_, _| {}).unwrap();
+            let mut out = vec![0u8; len as usize];
+            f.read_exact_at(&mut out, to).unwrap();
+            assert!(out == data, "resumed copy from {from} to {to} differs");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     fn boot_sector(hidden: u32, fat32_backup: bool, ntfs_sectors: Option<u64>) -> Vec<u8> {

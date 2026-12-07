@@ -554,6 +554,57 @@ fn a_move_checks_copies_and_checks_again() {
 }
 
 #[test]
+fn an_interrupted_move_resumes_from_its_record() {
+    let mut d = disk_with(FsKind::Unknown);
+    d.partitions.remove(0);
+    d.partitions[0].size = 500 * MIB;
+    let from = d.partitions[0].offset.unwrap();
+    let len = 500 * MIB;
+    // The file system comes from the record: the source may be overwritten.
+    let cmds =
+        shown(&resume_move(&d, &current_layout(&d), from, MIB, len, len, FsKind::Ntfs).unwrap());
+    assert_eq!(
+        cmds,
+        vec![
+            "diskutil unmountDisk disk5".to_string(),
+            format!("fusabit-write-table resume disk5 GPT {from} 1048576 {len} ntfs"),
+            "ntfsresize -f -c -P /dev/<partition at byte 1048576>".into(),
+            "ntfsfix -d /dev/<partition at byte 1048576>".into(),
+        ]
+    );
+    // A move that also grew: grown after the copy.
+    let big = shown(
+        &resume_move(
+            &d,
+            &current_layout(&d),
+            from,
+            MIB,
+            len,
+            800 * MIB,
+            FsKind::Ext4,
+        )
+        .unwrap(),
+    );
+    assert!(big[1].starts_with("fusabit-write-table resume"));
+    assert!(big
+        .iter()
+        .any(|c| c.starts_with("resize2fs /dev/<partition at byte 1048576>")));
+    // Not the disk of the record: no partition at the old start.
+    assert!(resume_move(
+        &d,
+        &current_layout(&d),
+        from + MIB,
+        MIB,
+        len,
+        len,
+        FsKind::Ntfs
+    )
+    .is_err());
+    let resume = resume_move(&d, &current_layout(&d), from, MIB, len, len, FsKind::Fat32).unwrap();
+    assert_eq!(resume[1].change().unwrap(), format!("finished the interrupted move of a partition on disk5 (524 MB) from byte {from} to byte 1048576: data copied and verified, table entry updated"));
+}
+
+#[test]
 fn a_move_shrinks_before_and_grows_after() {
     // Smaller: the file system shrinks in place first, then only the new
     // size is copied.

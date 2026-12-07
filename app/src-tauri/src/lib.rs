@@ -14,6 +14,7 @@ mod helper_client;
 mod menu;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use fusabit_core::check;
@@ -163,6 +164,14 @@ fn read_launch(d: &fusabit_core::Disk) -> helper_client::Launch {
 
 /// Runs a read-only task in the helper and returns its events (after the
 /// helper said it finished without an error).
+/// "Stop after this step" (Apply) and Stop (Check for errors), pressed in
+/// the UI while the helper runs.
+static STOP_APPLY: AtomicBool = AtomicBool::new(false);
+static STOP_CHECK: AtomicBool = AtomicBool::new(false);
+
+/// A check the user stopped.
+const STOPPED_CHECK: &str = "Stopped. The check only reads the disk; nothing was changed.";
+
 fn run_read_task(d: &fusabit_core::Disk, task: Task, prompt: &str) -> Result<Vec<Event>, String> {
     let request = Request {
         version: PROTOCOL_VERSION,
@@ -172,13 +181,18 @@ fn run_read_task(d: &fusabit_core::Disk, task: Task, prompt: &str) -> Result<Vec
         images_only: !policy().allow_physical_writes,
     };
     let mut events = Vec::new();
-    let outcome = helper_client::run(&request, read_launch(d), prompt, &mut |ev| {
+    let stop = matches!(request.task, Task::Check { .. }).then(|| {
+        STOP_CHECK.store(false, Ordering::SeqCst);
+        &STOP_CHECK
+    });
+    let outcome = helper_client::run(&request, read_launch(d), prompt, stop, &mut |ev| {
         events.push(ev.clone())
     });
     match outcome {
         helper_client::Outcome::Finished { error: None, .. } => Ok(events),
         helper_client::Outcome::Finished { error: Some(e), .. } => Err(e),
         helper_client::Outcome::Cancelled => Err(CANCELLED.into()),
+        helper_client::Outcome::Stopped => Err(STOPPED_CHECK.into()),
         helper_client::Outcome::Refused(m) | helper_client::Outcome::Failed(m) => Err(m),
     }
 }
@@ -309,6 +323,32 @@ struct ApplyReport {
     /// Partitions apps are using: the run stopped before writing (the
     /// app offers Try again).
     in_use: Vec<fusabit_helper::protocol::InUse>,
+    /// "Stop after this step": the run stopped after `completed` steps;
+    /// the rest did not run and stays in the queue.
+    stopped: bool,
+    /// The disk disappeared during a step.
+    disconnected: Option<Disconnected>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Disconnected {
+    step: usize,
+    disk: String,
+    /// The step was a move whose progress is recorded: it can be resumed.
+    resumable: bool,
+}
+
+/// "Stop after this step" while Apply runs.
+#[tauri::command]
+fn stop_after_step() {
+    STOP_APPLY.store(true, Ordering::SeqCst);
+}
+
+/// Stop a running check for errors (read-only: at once).
+#[tauri::command]
+fn stop_check() {
+    STOP_CHECK.store(true, Ordering::SeqCst);
 }
 
 /// Run the queue, in order, after the user confirmed. Rescans before each
@@ -375,12 +415,24 @@ fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
         images_only: !policy.allow_physical_writes,
     };
 
-    let total = plan.steps.len();
-    let summary_of = |step: usize| {
-        plan.steps
-            .get(step)
-            .map_or(String::new(), |s| s.summary.clone())
-    };
+    let summaries: Vec<String> = plan.steps.iter().map(|s| s.summary.clone()).collect();
+    STOP_APPLY.store(false, Ordering::SeqCst);
+    run_change(app, &request, launch, &prompt, &summaries, report)
+}
+
+/// Runs a change request (Apply, Resume interrupted move) through the
+/// helper and collects what it reports; progress goes to the UI as
+/// `apply-progress` events.
+fn run_change(
+    app: &AppHandle,
+    request: &Request,
+    launch: helper_client::Launch,
+    prompt: &str,
+    summaries: &[String],
+    mut report: ApplyReport,
+) -> Result<ApplyReport, String> {
+    let total = summaries.len();
+    let summary_of = |step: usize| summaries.get(step).cloned().unwrap_or_default();
     let mut on_event = |ev: &Event| match ev {
         Event::Step { step, state } => {
             let _ = app.emit(
@@ -424,9 +476,21 @@ fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
         }),
         Event::Note { message } => report.notes.push(message.clone()),
         Event::InUse { items } => report.in_use.extend(items.iter().cloned()),
+        Event::Stopped { .. } => report.stopped = true,
+        Event::Disconnected {
+            step,
+            disk,
+            resumable,
+        } => {
+            report.disconnected = Some(Disconnected {
+                step: *step,
+                disk: disk.clone(),
+                resumable: *resumable,
+            })
+        }
         _ => {}
     };
-    let outcome = helper_client::run(&request, launch, &prompt, &mut on_event);
+    let outcome = helper_client::run(request, launch, prompt, Some(&STOP_APPLY), &mut on_event);
     match outcome {
         helper_client::Outcome::Finished {
             completed,
@@ -436,7 +500,7 @@ fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
             report.completed = completed;
             report.needs_admin = needs_admin;
             report.error = error.map(|e| {
-                let summary = plan.steps.get(completed).map_or("", |s| s.summary.as_str());
+                let summary = summaries.get(completed).map_or("", |s| s.as_str());
                 format!("Step {} ({summary}): {e}", completed + 1)
             });
             Ok(report)
@@ -445,6 +509,7 @@ fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
             report.cancelled = true;
             Ok(report)
         }
+        helper_client::Outcome::Stopped => Ok(report),
         helper_client::Outcome::Refused(m) if report.changes.is_empty() => Err(m),
         helper_client::Outcome::Failed(m) if report.changes.is_empty() => Err(m),
         // The helper changed something and then ended without a normal
@@ -454,6 +519,126 @@ fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
             Ok(report)
         }
     }
+}
+
+/// A move a disconnection interrupted, on a disk that is connected now.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct PendingMove {
+    /// The disk's identifier now.
+    disk: String,
+    /// The partition's name.
+    name: String,
+    /// File-system label ("FAT32").
+    fs: String,
+    from: u64,
+    to: u64,
+    len: u64,
+    size: u64,
+}
+
+/// Records of interrupted moves: the helper's as root (physical disks)
+/// and as the user (disk images).
+fn move_records() -> Vec<fusabit_helper::moves::MoveRecord> {
+    let home = std::env::var("HOME").ok();
+    let mut all = fusabit_helper::moves::load_all(&fusabit_helper::moves::dir(true, None));
+    all.extend(fusabit_helper::moves::load_all(
+        &fusabit_helper::moves::dir(false, home.as_deref()),
+    ));
+    all
+}
+
+/// Interrupted moves on the disks connected now (from the last scan).
+#[tauri::command]
+fn interrupted_moves(state: State<'_, AppState>) -> Vec<PendingMove> {
+    let Some(inv) = state.inventory.lock().unwrap().clone() else {
+        return Vec::new();
+    };
+    let records = move_records();
+    inv.disks
+        .iter()
+        .filter_map(|d| {
+            let r = fusabit_helper::moves::pending_for(&records, d)?;
+            Some(PendingMove {
+                disk: d.id.clone(),
+                name: r.name.clone(),
+                fs: r.fs_kind().label().to_string(),
+                from: r.from,
+                to: r.to,
+                len: r.len,
+                size: r.size,
+            })
+        })
+        .collect()
+}
+
+/// How the helper is started to change `disk`: as the user for a disk
+/// image, as root otherwise.
+fn change_launch(d: &fusabit_core::Disk) -> helper_client::Launch {
+    if fusabit_helper::is_disk_image(d) {
+        helper_client::Launch::Direct
+    } else {
+        helper_client::Launch::Authorized
+    }
+}
+
+/// Finishes the interrupted move on `disk` (the user confirmed).
+#[tauri::command]
+async fn resume_move(app: AppHandle, disk: String) -> Result<ApplyReport, String> {
+    blocking(move || {
+        let d = find_disk(&discover()?, &disk)?;
+        let name = move_records()
+            .into_iter()
+            .find(|r| r.matches(&d))
+            .map(|r| r.name)
+            .ok_or_else(|| format!("{disk} has no interrupted move."))?;
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            task: Task::ResumeMove,
+            disks: vec![disk.clone()],
+            operations: vec![],
+            images_only: !policy().allow_physical_writes,
+        };
+        let prompt = format!("Fusabit Disks wants to finish moving {name} on {disk}.");
+        STOP_APPLY.store(false, Ordering::SeqCst);
+        run_change(
+            &app,
+            &request,
+            change_launch(&d),
+            &prompt,
+            &[format!("{disk}: finish moving {name}")],
+            ApplyReport::default(),
+        )
+    })
+    .await
+}
+
+/// Forgets the interrupted move on `disk` (the user confirmed the
+/// warning): its record is deleted; the move can't be finished any more.
+#[tauri::command]
+async fn discard_move(disk: String) -> Result<(), String> {
+    blocking(move || {
+        let d = find_disk(&discover()?, &disk)?;
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            task: Task::DiscardMove,
+            disks: vec![disk.clone()],
+            operations: vec![],
+            images_only: !policy().allow_physical_writes,
+        };
+        let prompt =
+            format!("Fusabit Disks wants to delete the record of the interrupted move on {disk}.");
+        match helper_client::run(&request, change_launch(&d), &prompt, None, &mut |_| {}) {
+            helper_client::Outcome::Finished { error: None, .. } => Ok(()),
+            helper_client::Outcome::Finished { error: Some(e), .. } => Err(e),
+            helper_client::Outcome::Cancelled => {
+                Err("Cancelled. The interrupted move was kept.".into())
+            }
+            helper_client::Outcome::Stopped => Ok(()),
+            helper_client::Outcome::Refused(m) | helper_client::Outcome::Failed(m) => Err(m),
+        }
+    })
+    .await
 }
 
 #[derive(Serialize)]
@@ -578,6 +763,11 @@ pub fn run() {
             check_for_errors,
             inspect_disk,
             apply_operations,
+            stop_after_step,
+            stop_check,
+            interrupted_moves,
+            resume_move,
+            discard_move,
             app_info,
             open_link,
             set_menu_state,

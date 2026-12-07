@@ -312,6 +312,10 @@ impl ToolCommand {
                 "moved a partition on {d} ({}) from byte {from} to byte {to}: data copied and verified, table entry updated",
                 size(len)
             ),
+            (Program::PartitionTable, ["resume", d, _, from, to, len, _]) => format!(
+                "finished the interrupted move of a partition on {d} ({}) from byte {from} to byte {to}: data copied and verified, table entry updated",
+                size(len)
+            ),
             (Program::Bundled(FsTool::Mke2fs), _) => {
                 format!("made an ext4 file system on {}", dev(last))
             }
@@ -969,26 +973,7 @@ fn move_commands(
     let block = block_of(d);
     let size = size / block * block;
     let scheme = disk_scheme(d)?;
-    let tag = match p.fs {
-        crate::FsKind::Fat16 | crate::FsKind::Fat32 => "fat",
-        crate::FsKind::Ntfs => "ntfs",
-        fs if is_ext(fs) || fs == crate::FsKind::HfsPlus => "-",
-        fs => return Err(format!("{} partitions can't be moved.", fs.label())),
-    };
-    // Read-only: a damaged file system is never moved, and the copy is
-    // checked the same way.
-    let check = |target: &str| match p.fs {
-        fs if is_ext(fs) => {
-            ToolCommand::bundled(id, FsTool::E2fsck, false, &["-f", "-n", &device(target)])
-        }
-        crate::FsKind::Ntfs => ToolCommand::bundled(
-            id,
-            FsTool::Ntfsresize,
-            false,
-            &["-f", "-c", "-P", &block_device(target)],
-        ),
-        _ => ToolCommand::new(id, false, &["verifyVolume", target]),
-    };
+    let tag = move_tag(p.fs)?;
     let mut cmds = Vec::new();
     let mut len = p.size / block * block;
     if size < len {
@@ -1008,11 +993,61 @@ fn move_commands(
         offset_placeholder(from)
     };
     cmds.push(ToolCommand::new(id, true, &["unmountDisk", id]));
-    cmds.push(check(&source));
-    cmds.push(ToolCommand::table(
+    // Read-only: a damaged file system is never moved.
+    cmds.push(fs_check(id, p.fs, &source));
+    cmds.extend(move_tail(
+        d, before, partition, "move", scheme, tag, from, to, len, size, p.fs,
+    )?);
+    Ok(cmds)
+}
+
+/// What `fusabit-write-table move` corrects in the boot sector.
+fn move_tag(fs: crate::FsKind) -> Result<&'static str, String> {
+    Ok(match fs {
+        crate::FsKind::Fat16 | crate::FsKind::Fat32 => "fat",
+        crate::FsKind::Ntfs => "ntfs",
+        fs if is_ext(fs) || fs == crate::FsKind::HfsPlus => "-",
+        fs => return Err(format!("{} partitions can't be moved.", fs.label())),
+    })
+}
+
+/// Read-only check of a file system before and after a move.
+fn fs_check(id: &str, fs: crate::FsKind, target: &str) -> ToolCommand {
+    match fs {
+        fs if is_ext(fs) => {
+            ToolCommand::bundled(id, FsTool::E2fsck, false, &["-f", "-n", &device(target)])
+        }
+        crate::FsKind::Ntfs => ToolCommand::bundled(
+            id,
+            FsTool::Ntfsresize,
+            false,
+            &["-f", "-c", "-P", &block_device(target)],
+        ),
+        _ => ToolCommand::new(id, false, &["verifyVolume", target]),
+    }
+}
+
+/// The copy (`verb` "move" or "resume"), the same check on the copy, then
+/// growing at the new place when `size` is larger than the copied `len`.
+#[allow(clippy::too_many_arguments)]
+fn move_tail(
+    d: &Disk,
+    before: &DiskPreview,
+    partition: &str,
+    verb: &str,
+    scheme: &str,
+    tag: &str,
+    from: u64,
+    to: u64,
+    len: u64,
+    size: u64,
+    fs: crate::FsKind,
+) -> Result<Vec<ToolCommand>, String> {
+    let id = d.id.as_str();
+    let mut cmds = vec![ToolCommand::table(
         id,
         &[
-            "move",
+            verb,
             id,
             scheme,
             &from.to_string(),
@@ -1020,9 +1055,9 @@ fn move_commands(
             &len.to_string(),
             tag,
         ],
-    ));
+    )];
     let moved = offset_placeholder(to);
-    cmds.push(check(&moved));
+    cmds.push(fs_check(id, fs, &moved));
     if size > len {
         // Grow at the new place, as if the partition had always been there.
         let mut d2 = d.clone();
@@ -1030,10 +1065,11 @@ fn move_commands(
             .partitions
             .iter_mut()
             .find(|q| q.id == partition)
-            .expect("found above");
+            .ok_or_else(|| format!("{partition} is not on this disk."))?;
         q.id = moved.clone();
         q.offset = Some(to);
         q.size = len;
+        q.fs = fs;
         let grow = Operation::ResizePartition {
             disk: id.into(),
             partition: moved.clone(),
@@ -1042,9 +1078,46 @@ fn move_commands(
             new_start: None,
         };
         cmds.extend(for_operation(&grow, &d2, before)?);
-    } else if p.fs == crate::FsKind::Ntfs {
+    } else if fs == crate::FsKind::Ntfs {
         cmds.push(ntfs_clean(id, &moved));
     }
+    Ok(cmds)
+}
+
+/// Finishes a move a disconnection interrupted: the copy goes on from its
+/// progress record (`fusabit-write-table resume`), then the copy is
+/// checked and, when the move also grew the partition, grown. The
+/// partition is still listed at `from` (its table entry is moved last); its
+/// file system `fs` comes from the record, since the data at `from` may be
+/// partly overwritten. No check before: the source is half moved.
+#[allow(clippy::too_many_arguments)]
+pub fn resume_move(
+    d: &Disk,
+    before: &DiskPreview,
+    from: u64,
+    to: u64,
+    len: u64,
+    size: u64,
+    fs: crate::FsKind,
+) -> Result<Vec<ToolCommand>, String> {
+    let id = d.id.as_str();
+    let block = block_of(d);
+    let scheme = disk_scheme(d)?;
+    let tag = move_tag(fs)?;
+    if len == 0 || len % block != 0 || size < len {
+        return Err("The interrupted move's record is not valid.".into());
+    }
+    let p = d
+        .partitions
+        .iter()
+        .find(|p| p.offset == Some(from) && p.size >= len)
+        .ok_or_else(|| {
+            format!("{id} has no partition at byte {from} any more: this is not the disk the move was interrupted on, or it was changed since.")
+        })?;
+    let mut cmds = vec![ToolCommand::new(id, true, &["unmountDisk", id])];
+    cmds.extend(move_tail(
+        d, before, &p.id, "resume", scheme, tag, from, to, len, size, fs,
+    )?);
     Ok(cmds)
 }
 

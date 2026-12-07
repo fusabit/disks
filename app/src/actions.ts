@@ -5,7 +5,7 @@
 import { api, onProgress, type Progress } from "./api";
 import { h } from "./dom";
 import { diskTitle, formatBytes } from "./format";
-import type { CheckItem, CheckStatus, Disk, FsKey, Inventory, NewFs, Operation, Partition, Plan, ResizeInfo, TableScheme } from "./types";
+import type { CheckItem, CheckStatus, Disk, FsKey, Inventory, NewFs, Operation, Partition, PendingMove, Plan, ResizeInfo, TableScheme } from "./types";
 import { openDialog, type Dialog } from "./ui";
 
 const MIB = 1024 * 1024;
@@ -734,7 +734,16 @@ export function checkForErrors(opts: {
     title: opts.title,
     dismissable: false,
     body: [h("p", { class: "busy" }, h("span", { class: "spinner", "aria-hidden": "true" }), "Checking… This only reads the disk; it can take a minute.")],
-    buttons: [],
+    // Read-only, so it can stop at once.
+    buttons: [
+      {
+        label: "Stop",
+        action: () => {
+          void api.stopCheck();
+          return false;
+        },
+      },
+    ],
   }) as Dialog & { dismissable: boolean };
 
   const LABEL: Record<CheckStatus, string> = { ok: "No problems", problems: "Problems found", notChecked: "Not checked" };
@@ -832,6 +841,8 @@ export function checkForErrors(opts: {
       if (text.startsWith("Cancelled")) {
         // The administrator prompt (physical disks) was cancelled.
         dialog.setBody(h("p", { class: "result" }, "Cancelled. Nothing was checked."));
+      } else if (text.startsWith("Stopped")) {
+        dialog.setBody(h("p", { class: "result" }, text));
       } else {
         dialog.setBody(h("p", { class: "result bad" }, "The check could not run."), h("p", {}, text));
       }
@@ -931,12 +942,14 @@ export function applyChanges(opts: {
   queue: Operation[];
   plan: Plan;
   setApplying: (on: boolean) => void;
-  /** Called once the dialog closes; `keepQueue` when nothing was written. */
-  finished: (keepQueue: boolean) => void;
+  /** Called once the dialog closes, with the queue from now on: all of it
+   *  when nothing was written, the steps that did not run after "Stop
+   *  after this step", else none. */
+  finished: (queue: Operation[]) => void;
 }): void {
   const { inventory, plan } = opts;
   const queue = [...opts.queue];
-  let keepQueue = true;
+  let nextQueue: Operation[] = queue;
   let ran = false;
 
   const byDisk = new Map<string, string[]>();
@@ -958,11 +971,19 @@ export function applyChanges(opts: {
     h("pre", { class: "pre" }, plan.steps.flatMap((s, i) => [`# ${i + 1}. ${s.summary}`, ...s.commands]).join("\n")),
   );
   const moves = queue.some((o) => o.kind === "resizePartition" && o.newStart != null);
-  const moveWarning = moves
+  const resizes = queue.some((o) => o.kind === "resizePartition");
+  const moveWarning = resizes
     ? h(
-        "p",
+        "div",
         { class: "warn-box apply-warning" },
-        "Moving a partition copies all of its data block by block. This can take a long time (on a slow USB stick, an hour or more). Don't remove the disk, let the Mac sleep or turn it off until it is done: an interrupted move destroys the data on that partition.",
+        moves
+          ? h(
+              "p",
+              {},
+              "Moving a partition copies all of its data block by block. This can take a long time (on a slow USB stick, an hour or more). Don't remove the disk, let the Mac sleep or turn it off until it is done. If the disk is disconnected anyway, the move can be resumed when it is connected again.",
+            )
+          : h("p", {}, "Don't remove the disk or let the Mac sleep while the partition is resized: an interrupted resize can damage its file system."),
+        h("p", {}, "Connect the disk directly to the Mac, not through a hub or dock: they are the most common cause of a disk disconnecting in the middle of a change."),
       )
     : null;
   const dialog = openDialog({
@@ -979,7 +1000,7 @@ export function applyChanges(opts: {
       { label: "Apply", kind: "danger", action: () => run() },
     ],
     onClose: () => {
-      if (ran) opts.finished(keepQueue);
+      if (ran) opts.finished(nextQueue);
     },
   }) as Dialog & { dismissable: boolean };
 
@@ -995,7 +1016,18 @@ export function applyChanges(opts: {
     const copied = h("p", { class: "muted small", "aria-live": "polite" });
     const copy = h("div", { hidden: true }, h("div", { class: "apply-progress-bar", role: "progressbar", "aria-label": "Moving data" }, barFill), copied);
     dialog.setBody(h("ol", { class: "steps" }, ...items), status, copy);
-    dialog.setButtons([]);
+    const STOP = "Stop after this step";
+    dialog.setButtons([
+      {
+        label: STOP,
+        action: () => {
+          void api.stopAfterStep();
+          status.replaceChildren(h("span", { class: "spinner", "aria-hidden": "true" }), "Stopping after the current step finishes… The step that is running always finishes normally.");
+          dialog.setDisabled(STOP, true);
+          return false;
+        },
+      },
+    ]);
     const stop = onProgress((p: Progress) => {
       steps[p.step]?.set(p.state as StepState);
       if (p.done != null && p.bytes) {
@@ -1037,12 +1069,14 @@ export function applyChanges(opts: {
           );
           return;
         }
-        // Something may have been written: the queue no longer matches the disks.
-        keepQueue = false;
+        // Something may have been written: the queue no longer matches the
+        // disks. After "Stop after this step", the steps that did not run
+        // stay queued.
+        nextQueue = r.stopped && !r.error ? remainingAfter(queue, r.completed) : [];
         steps.forEach((s, i) => {
           if (i < r.completed) s.set("done");
-          else if (i === r.completed && r.error) s.set("failed", r.error);
-          else if (i > r.completed) s.set("skipped");
+          else if (i === r.completed && r.error) s.set("failed", r.disconnected ? "Interrupted: the disk was disconnected." : r.error);
+          else s.set("skipped");
         });
         // Exactly what was changed, step by step, also when a step failed.
         const changed = r.changes.length
@@ -1054,6 +1088,48 @@ export function applyChanges(opts: {
             )
           : null;
         const notes = r.notes.map((n) => h("p", { class: "muted" }, n));
+        const listOf = (title: string, from: number, to: number) =>
+          to > from
+            ? h(
+                "section",
+                { class: "apply-group" },
+                h("h3", {}, title),
+                h("ul", {}, ...plan.steps.slice(from, to).map((s, i) => h("li", {}, `${from + i + 1}. ${s.summary}`))),
+              )
+            : null;
+        if (r.disconnected) {
+          const x = r.disconnected;
+          dialog.setBody(
+            h("ol", { class: "steps" }, ...items),
+            h("p", { class: "result bad" }, `${x.disk} was disconnected during step ${x.step + 1}. Everything stopped there.`),
+            listOf("Finished", 0, x.step),
+            listOf("Interrupted", x.step, x.step + 1),
+            listOf("Not run", x.step + 1, queue.length),
+            changed,
+            h(
+              "p",
+              {},
+              x.resumable
+                ? "The move's progress is saved on this Mac. Connect the same disk again, directly to the Mac (not through a hub or dock), then choose Resume interrupted move for it. Until then no other change to that disk is possible. Don't open the partition in the meantime."
+                : "The partition that step was changing may be left half changed. Connect the disk again, directly to the Mac (not through a hub or dock), and check it for errors before using it.",
+            ),
+            ...notes,
+            queue.length - x.step - 1 > 0 ? h("p", { class: "muted" }, "The changes that did not run were removed from the queue.") : null,
+          );
+          return;
+        }
+        if (r.stopped && !r.error) {
+          dialog.setBody(
+            h("ol", { class: "steps" }, ...items),
+            h("p", { class: "result" }, `Stopped after ${r.completed} of ${queue.length} changes, as you asked.`),
+            listOf("Done", 0, r.completed),
+            changed,
+            listOf("Still in the queue (not run)", r.completed, queue.length),
+            ...notes,
+            h("p", { class: "muted" }, "Press Apply when you want to run the rest."),
+          );
+          return;
+        }
         if (r.error) {
           const notRun = queue.length - r.completed - 1;
           const failedChanged = r.changes.some((c) => c.step === r.completed);
@@ -1070,7 +1146,6 @@ export function applyChanges(opts: {
             ...notes,
             r.needsAdmin ? h("p", {}, ADMIN_HELP) : null,
             ...r.inUse.map((u) => h("p", {}, `${inUseLine(u)}. That step stopped before writing.`)),
-            ...r.inUse.map((u) => h("p", {}, `${inUseLine(u)}.`)),
             notRun > 0 ? h("p", { class: "muted" }, `The ${notRun === 1 ? "next change was" : `${notRun} later changes were`} not run and ${notRun === 1 ? "has" : "have"} been removed from the queue.`) : null,
             h("p", { class: "muted" }, "The disks are scanned again so you see their real state."),
           );
@@ -1102,6 +1177,152 @@ export function applyChanges(opts: {
       });
     return false;
   }
+}
+
+// ---------------------------------------------------------------- interrupted move
+
+const HUB_ADVICE = "Connect the disk directly to the Mac, not through a hub or dock.";
+
+/** Finish a move a disconnection interrupted. */
+export function resumeMoveDialog(opts: {
+  disk: Disk;
+  move: PendingMove;
+  setApplying: (on: boolean) => void;
+  finished: () => void;
+}): void {
+  const { disk, move } = opts;
+  let ran = false;
+  const dialog = openDialog({
+    title: "Resume interrupted move",
+    wide: true,
+    body: [
+      h(
+        "p",
+        {},
+        `${move.name} (${move.fs}, ${formatBytes(move.len)}) on ${diskTitle(disk)} (${disk.id}) was being moved when the disk was disconnected. Its partition table entry still points to the old place, and part of its data is already at the new place.`,
+      ),
+      h(
+        "p",
+        {},
+        "Resume first checks that nothing changed what was already copied, then copies the rest from where it stopped (each piece read back and compared), verifies the whole copy, moves the partition's table entry and checks its file system.",
+      ),
+      h("div", { class: "warn-box apply-warning" }, h("p", {}, `${HUB_ADVICE} Don't remove it or let the Mac sleep until the move is finished.`)),
+    ],
+    buttons: [
+      { label: "Cancel", autofocus: true },
+      { label: "Resume", kind: "primary", action: () => run() },
+    ],
+    onClose: () => {
+      if (ran) opts.finished();
+    },
+  }) as Dialog & { dismissable: boolean };
+
+  function run(): false {
+    ran = true;
+    dialog.dismissable = false;
+    opts.setApplying(true);
+    const step = stepItem(`${disk.id}: finish moving ${move.name}`);
+    const barFill = h("div", {});
+    const copied = h("p", { class: "muted small", "aria-live": "polite" });
+    const copy = h("div", { hidden: true }, h("div", { class: "apply-progress-bar", role: "progressbar", "aria-label": "Moving data" }, barFill), copied);
+    dialog.setBody(h("ol", { class: "steps" }, step.li), h("p", { class: "busy" }, h("span", { class: "spinner", "aria-hidden": "true" }), "Finishing the move… Don't disconnect the disk."), copy);
+    dialog.setButtons([]);
+    const stop = onProgress((p: Progress) => {
+      step.set(p.state as StepState);
+      if (p.done != null && p.bytes) {
+        const pct = Math.floor((p.done / p.bytes) * 100);
+        copy.hidden = p.done >= p.bytes;
+        barFill.style.width = `${pct}%`;
+        copied.textContent = `Moving data: ${pct}% (copying, then verifying). Don't remove the disk.`;
+      }
+    });
+    api
+      .resumeMove(disk.id)
+      .then((r) => {
+        const changed = r.changes.length
+          ? h("section", { class: "apply-group" }, h("h3", {}, "What was changed"), h("ul", {}, ...r.changes.map((c) => h("li", {}, c.change))))
+          : null;
+        const notes = r.notes.map((n) => h("p", { class: "muted" }, n));
+        if (r.cancelled) {
+          step.set("skipped");
+          dialog.setBody(h("p", { class: "result bad" }, "Cancelled. Nothing was changed; the move can still be resumed."));
+        } else if (r.disconnected) {
+          step.set("failed", "Interrupted: the disk was disconnected.");
+          dialog.setBody(
+            h("ol", { class: "steps" }, step.li),
+            h("p", { class: "result bad" }, `${r.disconnected.disk} was disconnected again.`),
+            changed,
+            h("p", {}, r.disconnected.resumable ? `The progress is saved. Connect the disk again and resume once more. ${HUB_ADVICE}` : r.error ?? ""),
+          );
+        } else if (r.error) {
+          step.set("failed", r.error);
+          dialog.setBody(h("ol", { class: "steps" }, step.li), h("p", { class: "result bad" }, "The move could not be finished."), changed, ...notes);
+        } else {
+          step.set("done");
+          dialog.setBody(h("ol", { class: "steps" }, step.li), h("p", { class: "result ok" }, `The move of ${move.name} was finished.`), changed, ...notes);
+        }
+      })
+      .catch((e) => {
+        step.set("skipped");
+        dialog.setBody(h("p", { class: "result bad" }, "Nothing was changed."), h("p", { class: "error-text" }, String(e)));
+      })
+      .finally(() => {
+        void stop.then((f) => f());
+        opts.setApplying(false);
+        dialog.dismissable = true;
+        dialog.setButtons([{ label: "Close", kind: "primary", autofocus: true }]);
+      });
+    return false;
+  }
+}
+
+/** Forget an interrupted move, after a clear warning. */
+export function discardMoveDialog(opts: { disk: Disk; move: PendingMove; finished: () => void }): void {
+  const { disk, move } = opts;
+  const error = h("p", { class: "form-error", role: "alert" });
+  openDialog({
+    title: "Discard the interrupted move?",
+    body: [
+      h(
+        "p",
+        { class: "warn-box" },
+        `${move.name} on ${disk.id} is only partly moved. Its table entry still points to the old place, where part of its data may already be overwritten by the copy. After you discard the move it can't be finished any more, and ${move.name} is probably damaged: everything on it may be lost.`,
+      ),
+      h("p", {}, "Discard it only if you don't need the data on this partition or have a backup. To keep the data, choose Cancel and resume the move instead."),
+      error,
+    ],
+    buttons: [
+      { label: "Cancel", autofocus: true },
+      {
+        label: "Discard Move",
+        kind: "danger",
+        action: async () => {
+          try {
+            await api.discardMove(disk.id);
+          } catch (e) {
+            error.textContent = String(e);
+            return false;
+          }
+          opts.finished();
+          return undefined;
+        },
+      },
+    ],
+  });
+}
+
+/** The steps after the first `done`, with later steps' starts following
+ *  the partitions the done steps moved. */
+function remainingAfter(queue: Operation[], done: number): Operation[] {
+  const moved = queue
+    .slice(0, done)
+    .flatMap((o) => (o.kind === "resizePartition" && o.newStart != null && o.offset != null ? [{ disk: o.disk, from: o.offset, to: o.newStart }] : []));
+  return queue.slice(done).map((o) => {
+    if (!("offset" in o) || o.offset == null || o.kind === "createPartition") return o;
+    let offset = o.offset;
+    for (const m of moved) if (m.disk === o.disk && m.from === offset) offset = m.to;
+    return offset === o.offset ? o : { ...o, offset };
+  });
 }
 
 /** "Microsoft Word is using files on UNTITLED" */

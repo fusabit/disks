@@ -23,7 +23,7 @@ use std::process::ExitCode;
 
 use fusabit_helper::log::{self, Log};
 use fusabit_helper::protocol::{Event, Task};
-use fusabit_helper::{discover, execute, files, inspect, validate};
+use fusabit_helper::{discover, execute, files, inspect, moves, validate};
 
 extern "C" {
     fn getuid() -> u32;
@@ -70,7 +70,7 @@ fn run(args: &[String], log: &mut Log) -> u8 {
             return 64;
         }
     };
-    let (_, owner) = match files::work_dir(request, events) {
+    let (dir, owner) = match files::work_dir(request, events) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("fusabit-helper: {e}");
@@ -105,6 +105,22 @@ fn run(args: &[String], log: &mut Log) -> u8 {
                 }
             }
             Event::Note { message } => log.line(&format!("note: {message}")),
+            Event::Disconnected {
+                step,
+                disk,
+                resumable,
+            } => log.line(&format!(
+                "step {}: {disk} disappeared (disconnected){}",
+                step + 1,
+                if *resumable {
+                    "; the move's progress is recorded"
+                } else {
+                    ""
+                }
+            )),
+            Event::Stopped { completed } => {
+                log.line(&format!("stopped by the user after {completed} step(s)"))
+            }
             Event::InUse { items } => {
                 for i in items {
                     log.line(&format!(
@@ -170,6 +186,53 @@ fn run(args: &[String], log: &mut Log) -> u8 {
         Err(e) => return refuse(log, format!("Could not scan the disks: {e}")),
     };
 
+    // Interrupted moves: kept on this Mac (root: for physical disks; the
+    // user: for disk images), never on the disk being changed.
+    let moves_dir = moves::dir(
+        ROOT.load(std::sync::atomic::Ordering::Relaxed),
+        std::env::var("HOME").ok().as_deref(),
+    );
+    fusabit_disk_io::journal::set_dir(moves_dir.clone());
+    let records = moves::load_all(&moves_dir);
+
+    // Finish or forget an interrupted move: one disk, which must match
+    // the record.
+    if matches!(req.task, Task::ResumeMove | Task::DiscardMove) {
+        let d = match validate::validate_one_disk_change(&req, &inv, policy) {
+            Ok(d) => d,
+            Err(e) => return refuse(log, e),
+        };
+        let Some(rec) = moves::pending_for(&records, d).cloned() else {
+            return refuse(log, format!("{} has no interrupted move.", d.id));
+        };
+        log.line(&format!(
+            "interrupted move of {} ({} bytes from byte {} to byte {}) on {}",
+            rec.name, rec.len, rec.from, rec.to, d.id
+        ));
+        if req.task == Task::DiscardMove {
+            emit(log, Event::Started { steps: 1 });
+            moves::remove(&moves_dir, &rec);
+            emit(
+                log,
+                Event::Finished {
+                    completed: 1,
+                    error: None,
+                    needs_admin: false,
+                },
+            );
+            return 0;
+        }
+        let id = d.id.clone();
+        let mut failed = false;
+        execute::resume(&rec, &id, policy, inv, &discover, &moves_dir, &mut |ev| {
+            if let Event::Finished { error: Some(_), .. } = &ev {
+                failed = true;
+            }
+            emit(log, ev);
+        });
+        return u8::from(failed);
+    }
+
     // Read-only tasks: one disk, nothing written.
     if req.task != Task::Apply {
         let root = ROOT.load(std::sync::atomic::Ordering::Relaxed);
@@ -201,7 +264,7 @@ fn run(args: &[String], log: &mut Log) -> u8 {
                 }
                 Err(e) => Some(e),
             },
-            Task::Apply => unreachable!(),
+            Task::Apply | Task::ResumeMove | Task::DiscardMove => unreachable!(),
         };
         let failed = error.is_some();
         emit(
@@ -219,13 +282,41 @@ fn run(args: &[String], log: &mut Log) -> u8 {
         Ok(ops) => ops,
         Err(e) => return refuse(log, e),
     };
+    // A disk with an interrupted move takes no other change until the move
+    // is finished or discarded.
+    for id in &req.disks {
+        if let Some(d) = inv.disks.iter().find(|d| &d.id == id) {
+            if let Some(rec) = moves::pending_for(&records, d) {
+                return refuse(
+                    log,
+                    format!(
+                        "{id} has an interrupted move of {}. Resume it or discard it first. Nothing was changed.",
+                        rec.name
+                    ),
+                );
+            }
+        }
+    }
+    // "Stop after this step": the app creates this file in the private
+    // folder of the request.
+    let stop_file = dir.join("stop");
+    let stop = || stop_file.symlink_metadata().is_ok();
     let allowed: BTreeSet<String> = req.disks.iter().cloned().collect();
     let mut failed = false;
-    execute::run(&ops, &allowed, policy, inv, &discover, &mut |ev| {
-        if let Event::Finished { error: Some(_), .. } = &ev {
-            failed = true;
-        }
-        emit(log, ev);
-    });
+    execute::run(
+        &ops,
+        &allowed,
+        policy,
+        inv,
+        &discover,
+        &stop,
+        &moves_dir,
+        &mut |ev| {
+            if let Event::Finished { error: Some(_), .. } = &ev {
+                failed = true;
+            }
+            emit(log, ev);
+        },
+    );
     u8::from(failed)
 }

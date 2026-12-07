@@ -53,6 +53,9 @@ pub enum Outcome {
     Cancelled,
     /// The helper could not be started or ended without a report.
     Failed(String),
+    /// A read-only task was stopped by the user: its result is not
+    /// waited for (the helper finishes on its own; it only reads).
+    Stopped,
 }
 
 /// `Contents/Helpers/fusabit-helper` in the app bundle; development builds
@@ -277,12 +280,23 @@ fn start(
 
 /// Runs `req` through the helper, calling `on_event` for every event as it
 /// arrives. Blocks until the helper has exited.
+///
+/// `stop`: the user asked to stop. For an Apply, the helper is told (a
+/// `stop` file in the request's private folder) and stops before its next
+/// step; the current step always finishes. A read-only task is not waited
+/// for: [`Outcome::Stopped`] at once.
 pub fn run(
     req: &Request,
     launch: Launch,
     prompt: &str,
+    stop: Option<&std::sync::atomic::AtomicBool>,
     on_event: &mut dyn FnMut(&Event),
 ) -> Outcome {
+    let read_only = matches!(
+        req.task,
+        fusabit_helper::protocol::Task::Inspect | fusabit_helper::protocol::Task::Check { .. }
+    );
+    let stopping = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst));
     let helper = match helper_path() {
         Ok(p) => p,
         Err(e) => return Outcome::Failed(e),
@@ -321,10 +335,29 @@ pub fn run(
         }
     };
     let began = std::time::Instant::now();
+    let mut told = false;
     loop {
         reader.poll(&mut handle);
         if running.exited() {
             break;
+        }
+        if stopping() && !told {
+            told = true;
+            if read_only {
+                // Nothing to wait for: it only reads. The folder is
+                // removed once the helper has ended.
+                std::thread::spawn(move || {
+                    let mut running = running;
+                    while !running.exited() {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    drop(dir);
+                });
+                return Outcome::Stopped;
+            }
+            if let Err(e) = File::create(dir.0.join("stop")) {
+                eprintln!("fusabit: could not tell the helper to stop: {e}");
+            }
         }
         // Started as root but never reported anything: it could not run.
         if matches!(running, Running::Authorized(..))

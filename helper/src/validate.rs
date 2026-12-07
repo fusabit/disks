@@ -142,7 +142,7 @@ pub fn validate_read<'a>(
             req.version
         ));
     }
-    if req.task == Task::Apply {
+    if !matches!(req.task, Task::Inspect | Task::Check { .. }) {
         return Err("This request is not read-only.".into());
     }
     if !req.operations.is_empty() {
@@ -169,6 +169,51 @@ pub fn validate_read<'a>(
         if !d.partitions.iter().any(|x| x.id == *p) {
             return Err(format!("{p} is not a partition of {id}."));
         }
+    }
+    Ok(d)
+}
+
+/// Checks a request that changes one disk without operations
+/// ([`Task::ResumeMove`], [`Task::DiscardMove`]): one connected disk that
+/// is not protected and, with `FUSABIT_IMAGES_ONLY=1`, a disk image.
+pub fn validate_one_disk_change<'a>(
+    req: &Request,
+    inv: &'a Inventory,
+    policy: Policy,
+) -> Result<&'a fusabit_core::Disk, String> {
+    if req.version != PROTOCOL_VERSION {
+        return Err(format!(
+            "The helper speaks protocol version {PROTOCOL_VERSION}, the request is version {}.",
+            req.version
+        ));
+    }
+    if !matches!(req.task, Task::ResumeMove | Task::DiscardMove) {
+        return Err("This request is not about an interrupted move.".into());
+    }
+    if !req.operations.is_empty() {
+        return Err("This request has no operations.".into());
+    }
+    let [id] = req.disks.as_slice() else {
+        return Err("This request names exactly one disk.".into());
+    };
+    if !is_whole_disk_id(id) {
+        return Err(format!("{id:?} is not a whole-disk identifier."));
+    }
+    let d = inv
+        .disks
+        .iter()
+        .find(|d| d.id == *id)
+        .ok_or_else(|| format!("{id} is no longer connected."))?;
+    if let Some(r) = assess(d).reasons.first() {
+        return Err(format!(
+            "{id} is protected: {}. Nothing was changed.",
+            reason_text(r)
+        ));
+    }
+    if !is_disk_image(d) && !policy.allow_physical_writes {
+        return Err(format!(
+            "{id} is not a disk image, and FUSABIT_IMAGES_ONLY=1 allows only disk images."
+        ));
     }
     Ok(d)
 }

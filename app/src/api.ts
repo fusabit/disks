@@ -4,7 +4,7 @@
 
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AppInfo, ApplyReport, CheckResult, Inventory, NameCheck, NewFs, Operation, Plan } from "./types";
+import type { AppInfo, ApplyReport, CheckResult, Inventory, NameCheck, NewFs, Operation, PendingMove, Plan } from "./types";
 
 export const inApp = isTauri();
 
@@ -16,6 +16,13 @@ export const api = {
   inspect: (disk: string) => invoke<Inventory>("inspect_disk", { disk }),
   check: (disk: string, partition: string | null) => invoke<CheckResult>("check_for_errors", { disk, partition }),
   apply: (ops: Operation[]) => invoke<ApplyReport>("apply_operations", { ops }),
+  /** "Stop after this step" while Apply runs. */
+  stopAfterStep: () => invoke<void>("stop_after_step"),
+  /** Stop a running check for errors (read-only: at once). */
+  stopCheck: () => invoke<void>("stop_check"),
+  interruptedMoves: () => invoke<PendingMove[]>("interrupted_moves"),
+  resumeMove: (disk: string) => invoke<ApplyReport>("resume_move", { disk }),
+  discardMove: (disk: string) => invoke<void>("discard_move", { disk }),
   info: () => invoke<AppInfo>("app_info"),
   setMenu: (enabled: Record<string, boolean>) => invoke<void>("set_menu_state", { enabled }),
   openLink: (which: "website" | "repository") => invoke<void>("open_link", { which }),

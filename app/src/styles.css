@@ -908,7 +908,11 @@ select.input { padding-right: 6px; }
 .apply-progress-bar { height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; }
 .apply-progress-bar > div { height: 100%; background: var(--accent); width: 0; transition: width 200ms linear; }
 .summary-line { font-weight: 500; min-height: 1.4em; }
-.warn-box { border-color: var(--err-line); background: var(--err-bg); }
+.warn-box { border: 1px solid var(--err-line); background: var(--err-bg); border-radius: var(--radius); padding: 10px 12px; }
+.warn-box p { margin: 0; }
+.warn-box p + p { margin-top: 6px; }
+.notice.interrupted { border-color: var(--err-line); background: var(--err-bg); }
+.notice-actions { display: flex; gap: 8px; margin-top: 10px; }
 .question { font-weight: 600; }
 .apply-group h3 { font-family: var(--font-text); font-size: 13.5px; font-weight: 600; }
 .apply-group ul { margin: 4px 0 0; padding-left: 20px; -webkit-user-select: text; user-select: text; }

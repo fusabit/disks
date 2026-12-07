@@ -12,6 +12,8 @@
 //! (reading their first bytes) happens here, in [`probe`].
 
 #[cfg(unix)]
+pub mod journal;
+#[cfg(unix)]
 pub mod probe;
 #[cfg(unix)]
 pub mod raw;

@@ -15,12 +15,14 @@
 //! new ones, are mounted again; a partition whose step failed is not.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use fusabit_core::commands::{self, Program, ToolCommand};
 use fusabit_core::ops::{self, Operation, Policy};
 use fusabit_core::{assess, Disk, FsKind, Inventory};
 use fusabit_disk_io::tool::{self as diskio, ToolError};
 
+use crate::moves::{self, MoveRecord};
 use crate::protocol::{Event, InUse, StepState};
 
 const MIB: u64 = 1024 * 1024;
@@ -202,12 +204,18 @@ fn near(list: &[(String, u64)], disk: &str, offset: u64) -> bool {
 /// `scan` is called before every step after the first; `first` is the scan
 /// the request was validated against. Reports through `emit`, ending with
 /// [`Event::Finished`].
+/// `stop()` says the user pressed "Stop after this step": checked before
+/// every step after the first, never during one. Moves keep their progress
+/// record in `moves_dir`.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     ops: &[Operation],
     allowed: &BTreeSet<String>,
     policy: Policy,
     first: Inventory,
     scan: &dyn Fn() -> Result<Inventory, String>,
+    stop: &dyn Fn() -> bool,
+    moves_dir: &Path,
     emit: &mut dyn FnMut(Event),
 ) {
     emit(Event::Started { steps: ops.len() });
@@ -221,13 +229,6 @@ pub fn run(
             Err(e) => eprintln!("fusabit-helper: can't hold {disk} unmounted: {e}"),
         }
     }
-    let allow = |holds: &[(String, Box<dyn Hold>)], disk: &str, yes: bool| {
-        for (d, h) in holds {
-            if d == disk {
-                h.allow(yes);
-            }
-        }
-    };
     // Partitions moved by earlier steps: (disk, old start, new start).
     let mut moves: Vec<(String, u64, u64)> = Vec::new();
     let mut current = first;
@@ -247,6 +248,10 @@ pub fn run(
     }
     for (i, queued) in ops.iter().enumerate() {
         if error.is_some() {
+            break;
+        }
+        if i > 0 && stop() {
+            emit(Event::Stopped { completed });
             break;
         }
         emit(Event::Step {
@@ -290,18 +295,23 @@ pub fn run(
             | Operation::Repair { offset, .. } => *offset,
             Operation::NewPartitionTable { .. } => None,
         };
-        let result = (|| -> Result<(), ToolError> {
-            let refuse = |m: String| ToolError::Refused(m);
+        // What a move of this step records before its copy starts.
+        let mut record: Option<MoveRecord> = None;
+        let result = (|| -> Result<(), Halt> {
+            let refuse = |m: String| Halt::Tool(ToolError::Refused(m));
+            let id = op.disk().to_string();
             if i > 0 {
                 current = scan().map_err(refuse)?;
+                if !current.disks.iter().any(|d| d.id == id) && is_gone(&id) {
+                    return Err(Halt::Gone(id));
+                }
             }
-            let id = op.disk().to_string();
             if !allowed.contains(&id) {
                 return Err(refuse(format!(
                     "{id} is not one of the disks in the request"
                 )));
             }
-            let mut disk = find(&current, &id).map_err(refuse)?;
+            let disk = find(&current, &id).map_err(refuse)?;
             op.rebind(&disk).map_err(refuse)?;
             let check = ops::plan(&current, std::slice::from_ref(&op), policy);
             if let Some(e) = check.error {
@@ -309,94 +319,43 @@ pub fn run(
             }
             let cmds =
                 commands::for_operation(&op, &disk, &ops::current_layout(&disk)).map_err(refuse)?;
-            for mut cmd in cmds {
-                if let Some((_, offset)) = cmd.offset_placeholder() {
-                    // A partition an earlier command of this step created
-                    // or moved: wait for macOS to list it, then use its
-                    // identifier.
-                    let (fresh, new_id) = wait_for_partition(scan, &id, offset).map_err(refuse)?;
-                    disk = fresh;
-                    cmd.resolve_placeholder(offset, &new_id);
-                }
-                emit(Event::Command {
-                    command: cmd.display(),
-                });
-                let opens = lets_mount(&cmd);
-                if opens {
-                    allow(&holds, &id, true);
-                }
-                let mut last = 0u64;
-                let out = diskio::run_with_progress(&cmd, &disk, policy, &mut |done, total| {
-                    // About every 1%, and at the end.
-                    if done == total || done - last >= total / 100 {
-                        last = done;
-                        emit(Event::Progress {
-                            step: i,
-                            done,
-                            total,
-                        });
-                    }
-                });
-                if opens {
-                    allow(&holds, &id, false);
-                }
-                match out {
-                    Ok(out) if !out.success && !cmd.writes && !cmd.optional => {
-                        // A read-only check before (or after) a change
-                        // found problems: stop here.
-                        return Err(ToolError::Failed {
-                            command: cmd.display(),
-                            output: out.text(),
-                        });
-                    }
-                    Ok(_) => {
-                        if let Some(change) = cmd.change() {
-                            emit(Event::Changed { step: i, change });
-                        }
-                    }
-                    Err(e) if cmd.optional => {
-                        eprintln!("fusabit-helper: optional command failed: {e}");
-                    }
-                    Err(e) if is_unmount(&cmd) => {
-                        // Refused (never forced): say who is using what.
-                        let text = e.to_string();
-                        let mounted: Vec<String> = disk
-                            .partitions
-                            .iter()
-                            .filter(|p| p.mount_point.is_some())
-                            .map(|p| p.id.clone())
-                            .collect();
-                        let mut items = in_use_of(&disk, &mounted);
-                        if items.is_empty() {
-                            #[cfg(target_os = "macos")]
-                            let dissenter = fusabit_platform::macos::in_use::parse_dissenter(&text);
-                            #[cfg(not(target_os = "macos"))]
-                            let dissenter: Option<String> = None;
-                            if let (Some(app), Some(p)) = (
-                                dissenter,
-                                disk.partitions.iter().find(|p| p.mount_point.is_some()),
-                            ) {
-                                items.push(InUse {
-                                    partition: p.id.clone(),
-                                    name: p.display_name.clone(),
-                                    apps: vec![app],
-                                });
-                            }
-                        }
-                        if items.is_empty() {
-                            return Err(e);
-                        }
-                        let message = format!(
-                            "{}. This step stopped before writing anything. Quit the app or close those files, then try again.",
-                            in_use_text(&items)
-                        );
-                        emit(Event::InUse { items });
-                        return Err(ToolError::Refused(message));
-                    }
-                    Err(e) => return Err(e),
+            // Partition moved by this step: kept in a record, so the move
+            // can be finished if the disk goes away during the copy.
+            if let Operation::ResizePartition {
+                offset: Some(_),
+                partition,
+                size,
+                new_start: Some(_),
+                ..
+            } = &op
+            {
+                if let Some(p) = disk.partitions.iter().find(|p| &p.id == partition) {
+                    record = Some(MoveRecord {
+                        disk: id.clone(),
+                        disk_size: disk.size,
+                        scheme: String::new(),
+                        media_name: disk.media_name.clone(),
+                        image_path: disk.image_path.clone(),
+                        name: p.display_name.clone(),
+                        fs: p.fs.key().to_string(),
+                        from: 0,
+                        to: 0,
+                        len: 0,
+                        size: *size,
+                    });
                 }
             }
-            Ok(())
+            run_commands(
+                i,
+                cmds,
+                disk,
+                policy,
+                scan,
+                &holds,
+                moves_dir,
+                record.as_mut(),
+                emit,
+            )
         })();
         match result {
             Ok(()) => {
@@ -422,7 +381,7 @@ pub fn run(
                     state: StepState::Done,
                 });
             }
-            Err(e) => {
+            Err(Halt::Tool(e)) => {
                 emit(Event::Step {
                     step: i,
                     state: StepState::Failed,
@@ -430,6 +389,22 @@ pub fn run(
                 needs_admin = matches!(e, ToolError::NeedsAdmin { .. });
                 error = Some(e.to_string());
                 failed_at = target_start.map(|o| (op.disk().to_string(), o));
+                break;
+            }
+            Err(Halt::Gone(disk)) => {
+                emit(Event::Step {
+                    step: i,
+                    state: StepState::Failed,
+                });
+                let resumable = record
+                    .as_ref()
+                    .is_some_and(|r| r.len > 0 && moves::interrupted(moves_dir, r));
+                error = Some(disconnected_text(&disk, resumable));
+                emit(Event::Disconnected {
+                    step: i,
+                    disk: disk.clone(),
+                    resumable,
+                });
                 break;
             }
         }
@@ -457,6 +432,308 @@ pub fn run(
         completed,
         error,
         needs_admin,
+    });
+}
+
+/// Why a step stopped.
+enum Halt {
+    Tool(ToolError),
+    /// The disk disappeared (disconnected) during the step.
+    Gone(String),
+}
+
+impl From<ToolError> for Halt {
+    fn from(e: ToolError) -> Halt {
+        Halt::Tool(e)
+    }
+}
+
+/// The whole disk's device node is gone (it was disconnected). macOS
+/// removes it a moment after the device; a failing command waits up to
+/// about two seconds for that.
+fn is_gone(disk: &str) -> bool {
+    let node = format!("/dev/{disk}");
+    for attempt in 0..10 {
+        if !Path::new(&node).exists() {
+            return true;
+        }
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    false
+}
+
+/// What the user learns when the disk went away during a step.
+pub fn disconnected_text(disk: &str, resumable: bool) -> String {
+    if resumable {
+        format!(
+            "{disk} was disconnected during this step, in the middle of moving the partition's data. The progress of the move is saved on this Mac. Connect the same disk again (directly to the Mac, not through a hub or dock) and choose Resume interrupted move; until then no other change to that disk is possible. Don't open the partition in the meantime."
+        )
+    } else {
+        format!(
+            "{disk} was disconnected during this step. The file system it was changing may be left half changed: connect the disk again and check it for errors before using it."
+        )
+    }
+}
+
+/// Runs one step's commands on `disk`, in order. A command that fails on a
+/// disk that disappeared stops with [`Halt::Gone`]. `record`: the step
+/// moves a partition; the record is saved before the copy starts and
+/// removed once the move is done (and kept when it was interrupted).
+#[allow(clippy::too_many_arguments)]
+fn run_commands(
+    i: usize,
+    cmds: Vec<ToolCommand>,
+    mut disk: Disk,
+    policy: Policy,
+    scan: &dyn Fn() -> Result<Inventory, String>,
+    holds: &[(String, Box<dyn Hold>)],
+    moves_dir: &Path,
+    mut record: Option<&mut MoveRecord>,
+    emit: &mut dyn FnMut(Event),
+) -> Result<(), Halt> {
+    let id = disk.id.clone();
+    let refuse = |m: String| Halt::Tool(ToolError::Refused(m));
+    let allow = |yes: bool| {
+        for (d, h) in holds {
+            if *d == id {
+                h.allow(yes);
+            }
+        }
+    };
+    for mut cmd in cmds {
+        if is_gone_now(&id) {
+            return Err(Halt::Gone(id));
+        }
+        if let Some((_, offset)) = cmd.offset_placeholder() {
+            // A partition an earlier command of this step created
+            // or moved: wait for macOS to list it, then use its
+            // identifier.
+            let (fresh, new_id) = match wait_for_partition(scan, &id, offset) {
+                Ok(x) => x,
+                Err(_) if is_gone(&id) => return Err(Halt::Gone(id)),
+                Err(e) => return Err(refuse(e)),
+            };
+            disk = fresh;
+            cmd.resolve_placeholder(offset, &new_id);
+        }
+        // The copy of a move: its record first.
+        let copies = cmd.program == Program::PartitionTable
+            && matches!(
+                cmd.args.first().map(String::as_str),
+                Some("move" | "resume")
+            );
+        if copies {
+            if let Some(rec) = record.as_deref_mut() {
+                if cmd.args[0] == "move" {
+                    let num = |k: usize| cmd.args.get(k).and_then(|a| a.parse::<u64>().ok());
+                    rec.scheme = cmd.args[2].clone();
+                    rec.from = num(3).unwrap_or(0);
+                    rec.to = num(4).unwrap_or(0);
+                    rec.len = num(5).unwrap_or(0);
+                    moves::save(moves_dir, rec).map_err(|e| {
+                        refuse(format!(
+                            "Could not keep the move's progress record ({e}); nothing was moved"
+                        ))
+                    })?;
+                }
+            }
+        }
+        emit(Event::Command {
+            command: cmd.display(),
+        });
+        let opens = lets_mount(&cmd);
+        if opens {
+            allow(true);
+        }
+        let mut last = 0u64;
+        let out = diskio::run_with_progress(&cmd, &disk, policy, &mut |done, total| {
+            // About every 1%, and at the end.
+            if done == total || done - last >= total / 100 {
+                last = done;
+                emit(Event::Progress {
+                    step: i,
+                    done,
+                    total,
+                });
+            }
+        });
+        if opens {
+            allow(false);
+        }
+        if copies {
+            if let Some(rec) = record.as_deref() {
+                // Done, or failed before anything was written: no record.
+                if out.is_ok() || !moves::interrupted(moves_dir, rec) {
+                    moves::remove(moves_dir, rec);
+                }
+            }
+        }
+        let failed = match &out {
+            Ok(o) => !o.success && !cmd.writes && !cmd.optional,
+            Err(_) => !cmd.optional,
+        };
+        if failed && is_gone(&id) {
+            return Err(Halt::Gone(id));
+        }
+        match out {
+            Ok(out) if !out.success && !cmd.writes && !cmd.optional => {
+                // A read-only check before (or after) a change
+                // found problems: stop here.
+                return Err(Halt::Tool(ToolError::Failed {
+                    command: cmd.display(),
+                    output: out.text(),
+                }));
+            }
+            Ok(_) => {
+                if let Some(change) = cmd.change() {
+                    emit(Event::Changed { step: i, change });
+                }
+            }
+            Err(e) if cmd.optional => {
+                eprintln!("fusabit-helper: optional command failed: {e}");
+            }
+            Err(e) if is_unmount(&cmd) => {
+                // Refused (never forced): say who is using what.
+                let text = e.to_string();
+                let mounted: Vec<String> = disk
+                    .partitions
+                    .iter()
+                    .filter(|p| p.mount_point.is_some())
+                    .map(|p| p.id.clone())
+                    .collect();
+                let mut items = in_use_of(&disk, &mounted);
+                if items.is_empty() {
+                    #[cfg(target_os = "macos")]
+                    let dissenter = fusabit_platform::macos::in_use::parse_dissenter(&text);
+                    #[cfg(not(target_os = "macos"))]
+                    let dissenter: Option<String> = None;
+                    if let (Some(app), Some(p)) = (
+                        dissenter,
+                        disk.partitions.iter().find(|p| p.mount_point.is_some()),
+                    ) {
+                        items.push(InUse {
+                            partition: p.id.clone(),
+                            name: p.display_name.clone(),
+                            apps: vec![app],
+                        });
+                    }
+                }
+                if items.is_empty() {
+                    return Err(Halt::Tool(e));
+                }
+                let message = format!(
+                    "{}. This step stopped before writing anything. Quit the app or close those files, then try again.",
+                    in_use_text(&items)
+                );
+                emit(Event::InUse { items });
+                return Err(Halt::Tool(ToolError::Refused(message)));
+            }
+            Err(e) => return Err(Halt::Tool(e)),
+        }
+    }
+    Ok(())
+}
+
+/// The device node is gone right now (no waiting).
+fn is_gone_now(disk: &str) -> bool {
+    !Path::new(&format!("/dev/{disk}")).exists()
+}
+
+/// Finishes the move `rec` describes on `disk_id` (validated: the disk
+/// matches the record and may be changed). One step, reported like an
+/// Apply of one operation.
+pub fn resume(
+    rec: &MoveRecord,
+    disk_id: &str,
+    policy: Policy,
+    first: Inventory,
+    scan: &dyn Fn() -> Result<Inventory, String>,
+    moves_dir: &Path,
+    emit: &mut dyn FnMut(Event),
+) {
+    emit(Event::Started { steps: 1 });
+    emit(Event::Step {
+        step: 0,
+        state: StepState::Running,
+    });
+    let allowed: BTreeSet<String> = [disk_id.to_string()].into();
+    let mut holds: Vec<(String, Box<dyn Hold>)> = Vec::new();
+    match hold(disk_id) {
+        Ok(h) => holds.push((disk_id.to_string(), h)),
+        Err(e) => eprintln!("fusabit-helper: can't hold {disk_id} unmounted: {e}"),
+    }
+    let known = all_starts(&first, &allowed);
+    let result = (|| -> Result<(), Halt> {
+        let disk = find(&first, disk_id).map_err(|e| Halt::Tool(ToolError::Refused(e)))?;
+        let cmds = commands::resume_move(
+            &disk,
+            &ops::current_layout(&disk),
+            rec.from,
+            rec.to,
+            rec.len,
+            rec.size,
+            rec.fs_kind(),
+        )
+        .map_err(|e| Halt::Tool(ToolError::Refused(e)))?;
+        let mut copy = rec.clone();
+        run_commands(
+            0,
+            cmds,
+            disk,
+            policy,
+            scan,
+            &holds,
+            moves_dir,
+            Some(&mut copy),
+            emit,
+        )
+    })();
+    let (completed, error) = match result {
+        Ok(()) => {
+            emit(Event::Step {
+                step: 0,
+                state: StepState::Done,
+            });
+            (1, None)
+        }
+        Err(Halt::Tool(e)) => {
+            emit(Event::Step {
+                step: 0,
+                state: StepState::Failed,
+            });
+            (0, Some(e.to_string()))
+        }
+        Err(Halt::Gone(d)) => {
+            emit(Event::Step {
+                step: 0,
+                state: StepState::Failed,
+            });
+            let resumable = moves::interrupted(moves_dir, rec);
+            emit(Event::Disconnected {
+                step: 0,
+                disk: d.clone(),
+                resumable,
+            });
+            (0, Some(disconnected_text(&d, resumable)))
+        }
+    };
+    drop(holds);
+    let failed_at = error.as_ref().map(|_| (disk_id.to_string(), rec.from));
+    remount(
+        &allowed,
+        policy,
+        scan,
+        &[],
+        &known,
+        failed_at.as_ref(),
+        emit,
+    );
+    emit(Event::Finished {
+        completed,
+        error,
+        needs_admin: false,
     });
 }
 

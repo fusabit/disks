@@ -210,6 +210,23 @@ export interface ApplyReport {
   notes: string[];
   /** Partitions apps have files open on: the run stopped before writing. */
   inUse: { partition: string; name: string; apps: string[] }[];
+  /** "Stop after this step": `completed` steps ran, the rest did not. */
+  stopped: boolean;
+  /** The disk disappeared during step `step`; `resumable`: it was a move
+   *  whose progress is recorded. */
+  disconnected: { step: number; disk: string; resumable: boolean } | null;
+}
+
+/** A move a disconnection interrupted, on a disk connected now. */
+export interface PendingMove {
+  disk: string;
+  name: string;
+  /** File-system label. */
+  fs: string;
+  from: number;
+  to: number;
+  len: number;
+  size: number;
 }
 
 export interface AppInfo {

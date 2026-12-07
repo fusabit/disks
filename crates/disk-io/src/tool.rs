@@ -99,7 +99,9 @@ impl std::error::Error for ToolError {}
 fn subcommand_writes(program: Program, args: &[String]) -> Option<bool> {
     let first = args.first()?.as_str();
     match program {
-        Program::PartitionTable => return matches!(first, "add" | "edit" | "move").then_some(true),
+        Program::PartitionTable => {
+            return matches!(first, "add" | "edit" | "move" | "resume").then_some(true)
+        }
         Program::Bundled(tool) => return bundled_writes(tool, args),
         Program::Diskutil => {}
     }

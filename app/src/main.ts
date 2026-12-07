@@ -11,10 +11,10 @@ import { h } from "./dom";
 import { bestUsedFor, diskTitle, formatBytes, locationLabel, protectionSummary, schemeLabel, UNALLOCATED } from "./format";
 import { icon } from "./icons";
 import { runIntro } from "./logo";
-import { applyChanges, checkForErrors, confirmDiscard, formatDialog, newPartitionDialog, newTableDialog, resizeDialog, snapStep } from "./actions";
+import { applyChanges, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, newPartitionDialog, newTableDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
 import { initTheme, themeSwitch } from "./theme";
 import { attachTooltip } from "./tooltip";
-import type { ApfsContainer, ApfsVolume, Disk, DiskPreview, FsKind, Inventory, Operation, Partition, Plan, ResizeInfo } from "./types";
+import type { ApfsContainer, ApfsVolume, Disk, DiskPreview, FsKind, Inventory, Operation, Partition, PendingMove, Plan, ResizeInfo } from "./types";
 import { dialogOpen, openContextMenu, alertDialog, type MenuEntry } from "./ui";
 import { loadViewPrefs, viewMenu } from "./view";
 
@@ -41,6 +41,8 @@ let reading = false;
 let scannedAt: Date | null = null;
 /** Pending changes, in order. Nothing is written until Apply. */
 let queue: Operation[] = [];
+/** Moves a disconnection interrupted, by the disk's identifier now. */
+let interrupted = new Map<string, PendingMove>();
 /** The queue as planned by core against the last full scan. */
 let plan: Plan | null = null;
 let applying = false;
@@ -105,6 +107,9 @@ async function load(): Promise<void> {
   try {
     inventory = demo ? demoInventory : await api.list();
     scannedAt = new Date();
+    const pending = demo ? [] : await api.interruptedMoves().catch(() => [] as PendingMove[]);
+    interrupted = new Map(pending.map((m) => [m.disk, m]));
+    rebindQueue();
     pickDisk();
     await replan();
     render();
@@ -190,11 +195,45 @@ async function apply(): Promise<void> {
       applying = on;
       render();
     },
-    finished(keepQueue) {
-      if (!keepQueue) queue = [];
+    finished(next) {
+      queue = next;
       void load();
     },
   });
+}
+
+/** Queued operations name partitions by identifier, which macOS changes
+ *  when a table changes: after a scan, each one is matched again by where
+ *  its partition starts (operations that were kept after "Stop after
+ *  this step"). */
+function rebindQueue(): void {
+  if (!inventory) return;
+  queue = queue.map((op) => {
+    if (!("partition" in op) || op.partition == null || !("offset" in op) || op.offset == null) return op;
+    const d = inventory!.disks.find((x) => x.id === op.disk);
+    const p = d?.partitions.find((x) => x.offset === op.offset);
+    return p && p.id !== op.partition ? { ...op, partition: p.id } : op;
+  });
+}
+
+function resumeMove(d: Disk): void {
+  const move = interrupted.get(d.id);
+  if (!move || applying) return;
+  resumeMoveDialog({
+    disk: d,
+    move,
+    setApplying(on) {
+      applying = on;
+      render();
+    },
+    finished: () => void load(),
+  });
+}
+
+function discardMove(d: Disk): void {
+  const move = interrupted.get(d.id);
+  if (!move || applying) return;
+  discardMoveDialog({ disk: d, move, finished: () => void load() });
 }
 
 // ---------------------------------------------------------------- locks
@@ -208,6 +247,8 @@ function lockReason(d: Disk): string | null {
     const { lines } = protectionSummary(d.protection.reasons);
     return `This disk is locked. ${lines[0] ?? ""}`.trim();
   }
+  const move = interrupted.get(d.id);
+  if (move) return `The move of ${move.name} was interrupted. Resume it (or discard it) before any other change to this disk.`;
   return null;
 }
 
@@ -490,6 +531,13 @@ function diskMenu(d: Disk): MenuEntry[] {
   return [
     { header: diskTitle(d) },
     ...lockedEntries(lock ?? checkLock),
+    ...(interrupted.has(d.id)
+      ? [
+          { label: "Resume Interrupted Move…", disabled: applying, onSelect: () => resumeMove(d) },
+          { label: "Discard Interrupted Move…", disabled: applying, danger: true, onSelect: () => discardMove(d) },
+          "separator" as const,
+        ]
+      : []),
     { label: "New Partition Table…", disabled: !!lock, onSelect: () => newTable(d) },
     { label: "Check Disk for Errors", disabled: !!checkLock, onSelect: () => check(d, null) },
   ];
@@ -816,6 +864,7 @@ function renderDisk(d: Disk): HTMLElement {
     h("h1", {}, diskTitle(d)),
     h("dl", { class: "facts" }, ...facts.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
     d.protection.isProtected ? renderProtection(d) : null,
+    renderInterrupted(d),
     pv.newTable
       ? h(
           "div",
@@ -829,7 +878,7 @@ function renderDisk(d: Disk): HTMLElement {
       { class: "section-head" },
       h("h2", {}, pendingCount(d.id) ? "Layout after pending changes" : "Layout"),
       lock && !demo
-        ? h("span", { class: "locked-chip", title: lock }, icon("lock", "icon lock"), d.protection.isProtected ? "Locked" : lockShort())
+        ? h("span", { class: "locked-chip", title: lock }, icon("lock", "icon lock"), d.protection.isProtected ? "Locked" : lockShort(d))
         : null,
     ),
     renderMap(d, key),
@@ -840,10 +889,33 @@ function renderDisk(d: Disk): HTMLElement {
   );
 }
 
-function lockShort(): string {
+function lockShort(d: Disk): string {
   if (applying) return "Applying…";
+  if (interrupted.has(d.id)) return "Interrupted move";
   if (!plan || inventory?.detailsPending) return "Loading details…";
   return "Locked";
+}
+
+/** A move a disconnection interrupted: resume it, or discard it. */
+function renderInterrupted(d: Disk): HTMLElement | null {
+  const m = interrupted.get(d.id);
+  if (!m || demo) return null;
+  return h(
+    "div",
+    { class: "notice interrupted", role: "alert" },
+    h("strong", {}, `Interrupted move: ${m.name} (${m.fs}, ${formatBytes(m.len)})`),
+    h(
+      "p",
+      {},
+      "The disk was disconnected while this partition was being moved. Its progress is saved on this Mac. Resume the move to finish it; until then no other change to this disk is possible. Don't open the partition in the meantime.",
+    ),
+    h(
+      "div",
+      { class: "notice-actions" },
+      h("button", { class: "btn btn-primary", disabled: applying, onclick: () => resumeMove(d) }, "Resume Interrupted Move…"),
+      h("button", { class: "btn btn-danger", disabled: applying, onclick: () => discardMove(d) }, "Discard…"),
+    ),
+  );
 }
 
 function renderProtection(d: Disk): HTMLElement {
