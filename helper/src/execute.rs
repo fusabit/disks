@@ -1,17 +1,20 @@
 //! Runs a validated queue, step by step, through `disk-io`.
 //!
-//! Before every step the disks are scanned again, the target partition is
-//! found again by where it starts (macOS renumbers identifiers when a table
-//! changes), protection is assessed again, and the single step is planned
-//! again by `core`. The first failure stops the run.
+//! Every step starts from a fresh scan of the disks being changed (the one
+//! that verified the step before, or a new one with the resize limits
+//! before a resize), the target partition is found again by where it
+//! starts (macOS renumbers identifiers when a table changes), protection
+//! is assessed again, and the single step is planned again by `core`.
+//! After its commands the disk is scanned again and compared with the
+//! step's preview. The first failure stops the run.
 //!
 //! For the whole run, macOS is kept from mounting the partitions of the
 //! disks being changed (DiskArbitration declines it; see
 //! `fusabit_platform::macos::mount_guard`): after a table write macOS
 //! re-reads the table and would otherwise mount a partition between two
 //! commands, which then fail with "Resource busy". Only while `diskutil`
-//! itself formats, adds or resizes (it mounts what it made) are mounts let
-//! through. At the end, partitions that were mounted before the run, and
+//! resizes HFS+ or APFS (done mounted) are mounts let through; so a step's
+//! `unmountDisk` is skipped when nothing of the disk is mounted. At the end, partitions that were mounted before the run, and
 //! new ones, are mounted again; a partition whose step failed is not.
 
 use std::collections::BTreeSet;
@@ -26,6 +29,10 @@ use fusabit_disk_io::tool::{self as diskio, ToolError};
 
 use crate::moves::{self, MoveRecord};
 use crate::protocol::{Event, InUse, StepState};
+use crate::Detail;
+
+/// Rescans the disks being changed ([`crate::discover_disks`]).
+pub type Scan<'a> = &'a dyn Fn(Detail) -> Result<Inventory, String>;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -69,12 +76,52 @@ fn is_unmount(cmd: &ToolCommand) -> bool {
 }
 
 fn lets_mount(cmd: &ToolCommand) -> bool {
+    // HFS+ and APFS are resized while mounted; diskutil mounts them
+    // itself. Everything else (eraseVolume, deleteContainer, repairs)
+    // works on the unmounted partition, which stays unmounted.
+    let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
     cmd.program == Program::Diskutil
         && cmd.writes
-        && !matches!(
-            cmd.args.first().map(String::as_str),
-            Some("unmount" | "unmountDisk" | "mount" | "mountDisk")
+        && matches!(
+            a[..],
+            ["resizeVolume", ..] | ["apfs", "resizeContainer", ..]
         )
+}
+
+/// A command after which macOS may list the disk's partitions under
+/// other identifiers: any table write, and diskutil's own changes.
+fn changes_identifiers(cmd: &ToolCommand) -> bool {
+    match cmd.program {
+        Program::PartitionTable => true,
+        Program::Diskutil => {
+            cmd.writes
+                && !matches!(
+                    cmd.args.first().map(String::as_str),
+                    Some("unmount" | "unmountDisk" | "mount" | "mountDisk")
+                )
+        }
+        Program::Bundled(_) => false,
+    }
+}
+
+/// Whether anything of `disk` (its partitions, its APFS containers) is
+/// mounted right now, from the kernel's mount table.
+fn anything_mounted(disk: &Disk) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let mut ids = vec![disk.id.clone()];
+        ids.extend(
+            disk.partitions
+                .iter()
+                .filter_map(|p| p.apfs_container.as_ref().map(|c| c.id.clone())),
+        );
+        fusabit_platform::macos::mounts::any_mounted(&ids)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = disk;
+        true
+    }
 }
 
 /// Apps with files open on the volume mounted at `mount_point`.
@@ -215,11 +262,12 @@ pub fn run(
     allowed: &BTreeSet<String>,
     policy: Policy,
     first: Inventory,
-    scan: &dyn Fn() -> Result<Inventory, String>,
+    scan: Scan,
     stop: &dyn Fn() -> bool,
     moves_dir: &Path,
     emit: &mut dyn FnMut(Event),
 ) {
+    let run_started = std::time::Instant::now();
     emit(Event::Started { steps: ops.len() });
     // Mounted before the run (partition starts), and every start.
     let mut was_mounted = mounted_starts(&first, allowed);
@@ -238,13 +286,18 @@ pub fn run(
     // Partitions moved by earlier steps: (disk, old start, new start).
     let mut moves: Vec<(String, u64, u64)> = Vec::new();
     let mut current = first;
+    // The scan that verified the last step: nothing ran since, so the
+    // next step starts from it instead of scanning again.
+    let mut last: Option<Inventory> = None;
     let mut completed = 0;
     let mut error = None;
     let mut needs_admin = false;
     // The partition (disk, start) of the step that failed.
     let mut failed_at: Option<(String, u64)> = None;
     // Apps using a partition the queue needs: stop before anything runs.
+    let t = std::time::Instant::now();
     let busy = preflight(ops, &current, allowed);
+    crate::log::time("check which apps use the partitions", t);
     if !busy.is_empty() {
         error = Some(format!(
             "Nothing was changed: {}. Quit the app or close those files, then try again.",
@@ -305,12 +358,25 @@ pub fn run(
         let mut record: Option<MoveRecord> = None;
         // Partition starts this step creates or formats.
         let mut made_now: Vec<u64> = Vec::new();
+        let step_started = std::time::Instant::now();
         let result = (|| -> Result<(), Halt> {
             let refuse = |m: String| Halt::Tool(ToolError::Refused(m));
             let id = op.disk().to_string();
             if i > 0 {
-                current = scan().map_err(refuse)?;
-                if !current.disks.iter().any(|d| d.id == id) && is_gone(&id) {
+                // A resize needs the space in use and the limits, read
+                // again now; other steps start from the last step's scan.
+                let full = matches!(op, Operation::ResizePartition { .. });
+                current = match last.take() {
+                    Some(inv) if !full && is_listed(&inv, &id) => inv,
+                    _ => {
+                        let t = std::time::Instant::now();
+                        let inv = scan(if full { Detail::Full } else { Detail::Layout })
+                            .map_err(refuse)?;
+                        crate::log::time("rescan before the step", t);
+                        inv
+                    }
+                };
+                if is_gone_now(&id) || !current.disks.iter().any(|d| d.id == id) && is_gone(&id) {
                     return Err(Halt::Gone(id));
                 }
             }
@@ -378,8 +444,13 @@ pub fn run(
                 record.as_mut(),
                 emit,
             )?;
-            confirm(&expected, &disk, scan)
+            let t = std::time::Instant::now();
+            let confirmed = confirm(&expected, &disk, scan);
+            crate::log::time("verify the step's result", t);
+            last = Some(confirmed?);
+            Ok(())
         })();
+        crate::log::time(&format!("step {}", i + 1), step_started);
         match result {
             Ok(()) => {
                 completed += 1;
@@ -454,17 +525,23 @@ pub fn run(
         }
     }
     drop(holds);
+    let t = std::time::Instant::now();
     remount(
         allowed,
         policy,
         scan,
+        last.take(),
         &was_mounted,
         &known,
         &fresh,
         failed_at.as_ref(),
         emit,
     );
+    crate::log::time("mount again", t);
+    let t = std::time::Instant::now();
     send_details(allowed, scan, emit);
+    crate::log::time("read the details for the app", t);
+    crate::log::time("whole run", run_started);
     emit(Event::Finished {
         completed,
         error,
@@ -526,7 +603,7 @@ fn run_commands(
     cmds: Vec<ToolCommand>,
     mut disk: Disk,
     policy: Policy,
-    scan: &dyn Fn() -> Result<Inventory, String>,
+    scan: Scan,
     holds: &[(String, Box<dyn Hold>)],
     moves_dir: &Path,
     mut record: Option<&mut MoveRecord>,
@@ -541,21 +618,46 @@ fn run_commands(
             }
         }
     };
+    let held = holds.iter().any(|(d, _)| *d == id);
+    // Placeholders already resolved since the last command that may have
+    // changed the identifiers: (start, identifier).
+    let mut resolved: Vec<(u64, String)> = Vec::new();
     for mut cmd in cmds {
         if is_gone_now(&id) {
             return Err(Halt::Gone(id));
         }
-        if let Some((_, offset)) = cmd.offset_placeholder() {
+        while let Some((_, offset)) = cmd.offset_placeholder() {
+            if let Some((_, known)) = resolved.iter().find(|(o, _)| *o == offset) {
+                // Listed already, and nothing changed the table since.
+                cmd.resolve_placeholder(offset, &known.clone());
+                continue;
+            }
             // A partition an earlier command of this step created
             // or moved: wait for macOS to list it, then use its
             // identifier.
-            let (fresh, new_id) = match wait_for_partition(scan, &id, offset) {
+            let waited = std::time::Instant::now();
+            let found = wait_for_partition(scan, &id, offset);
+            crate::log::time("wait for the new partition to be listed", waited);
+            let (fresh, new_id) = match found {
                 Ok(x) => x,
                 Err(_) if is_gone(&id) => return Err(Halt::Gone(id)),
                 Err(e) => return Err(refuse(e)),
             };
             disk = fresh;
             cmd.resolve_placeholder(offset, &new_id);
+            resolved.push((offset, new_id));
+        }
+        // The disk's partitions are held unmounted for the whole run
+        // (the first unmount of the disk did it): another unmount is only
+        // run when the kernel's mount table shows something of the disk
+        // mounted (APFS volumes, or what a resize mounted).
+        if held
+            && cmd.program == Program::Diskutil
+            && cmd.args.first().map(String::as_str) == Some("unmountDisk")
+            && !anything_mounted(&disk)
+        {
+            crate::log::note(&format!("skipped (nothing mounted): {}", cmd.display()));
+            continue;
         }
         // The copy of a move: its record first.
         let copies = cmd.program == Program::PartitionTable
@@ -587,6 +689,7 @@ fn run_commands(
             allow(true);
         }
         let mut last = 0u64;
+        let started = std::time::Instant::now();
         let out = diskio::run_with_progress(&cmd, &disk, policy, &mut |done, total| {
             // About every 1%, and at the end.
             if done == total || done - last >= total / 100 {
@@ -598,8 +701,12 @@ fn run_commands(
                 });
             }
         });
+        crate::log::time(&format!("command: {}", cmd.display()), started);
         if opens {
             allow(false);
+        }
+        if changes_identifiers(&cmd) {
+            resolved.clear();
         }
         if copies {
             if let Some(rec) = record.as_deref() {
@@ -675,6 +782,11 @@ fn run_commands(
     Ok(())
 }
 
+/// `id` is in the scan `inv`.
+fn is_listed(inv: &Inventory, id: &str) -> bool {
+    inv.disks.iter().any(|d| d.id == id)
+}
+
 /// The device node is gone right now (no waiting).
 fn is_gone_now(disk: &str) -> bool {
     !Path::new(&format!("/dev/{disk}")).exists()
@@ -688,7 +800,7 @@ pub fn resume(
     disk_id: &str,
     policy: Policy,
     first: Inventory,
-    scan: &dyn Fn() -> Result<Inventory, String>,
+    scan: Scan,
     moves_dir: &Path,
     emit: &mut dyn FnMut(Event),
 ) {
@@ -777,6 +889,7 @@ pub fn resume(
         &allowed,
         policy,
         scan,
+        None,
         &[],
         &known,
         &[],
@@ -798,14 +911,16 @@ pub fn resume(
 fn remount(
     allowed: &BTreeSet<String>,
     policy: Policy,
-    scan: &dyn Fn() -> Result<Inventory, String>,
+    scan: Scan,
+    last: Option<Inventory>,
     was_mounted: &[(String, u64)],
     known: &[(String, u64)],
     fresh: &[(String, u64)],
     failed_at: Option<&(String, u64)>,
     emit: &mut dyn FnMut(Event),
 ) {
-    let Ok(inv) = scan() else {
+    // The scan that verified the last step, when the run ended with it.
+    let Some(inv) = last.or_else(|| scan(Detail::Layout).ok()) else {
         return;
     };
     for d in inv.disks.iter().filter(|d| allowed.contains(&d.id)) {
@@ -814,7 +929,13 @@ fn remount(
         };
         for p in &disk.partitions {
             let Some(o) = p.offset else { continue };
-            if p.mount_point.is_some() || matches!(p.fs, FsKind::Apfs | FsKind::Unallocated) {
+            // macOS can't mount ext2/3/4; asking only takes time.
+            if p.mount_point.is_some()
+                || matches!(
+                    p.fs,
+                    FsKind::Apfs | FsKind::Unallocated | FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4
+                )
+            {
                 continue;
             }
             // A partition made in this run counts as new even where one
@@ -836,7 +957,10 @@ fn remount(
                 continue;
             }
             let cmd = commands::mount_partition(&d.id, &p.id);
-            if let Err(e) = diskio::run(&cmd, &disk, policy) {
+            let t = std::time::Instant::now();
+            let mounted = diskio::run(&cmd, &disk, policy);
+            crate::log::time(&format!("command: {}", cmd.display()), t);
+            if let Err(e) = mounted {
                 eprintln!("fusabit-helper: could not mount {} again: {e}", p.id);
             }
         }
@@ -877,17 +1001,13 @@ fn real_fs(d: &Disk, p: &Partition) -> Option<Option<FsKind>> {
 /// After a step's commands: the disk must be what the step's preview
 /// shows (`verify::verify_step`). macOS may list a changed table a moment
 /// late, so a mismatch is looked at again for up to about 10 seconds.
-fn confirm(
-    expected: &ops::DiskPreview,
-    before: &Disk,
-    scan: &dyn Fn() -> Result<Inventory, String>,
-) -> Result<(), Halt> {
+fn confirm(expected: &ops::DiskPreview, before: &Disk, scan: Scan) -> Result<Inventory, Halt> {
     let mut why = String::new();
     for attempt in 0..20 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        let inv = match scan() {
+        let inv = match scan(Detail::Layout) {
             Ok(inv) => inv,
             Err(e) => {
                 why = e;
@@ -902,7 +1022,7 @@ fn confirm(
             continue;
         };
         match verify::verify_step(expected, before, after, &|p| real_fs(after, p)) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(inv),
             Err(e) => why = e,
         }
     }
@@ -911,17 +1031,15 @@ fn confirm(
 
 /// After a resumed move: the partition is at its new start with its size
 /// and still holds its file system.
-fn confirm_moved(
-    disk_id: &str,
-    rec: &MoveRecord,
-    scan: &dyn Fn() -> Result<Inventory, String>,
-) -> Result<(), Halt> {
+fn confirm_moved(disk_id: &str, rec: &MoveRecord, scan: Scan) -> Result<(), Halt> {
     let mut why = String::new();
     for attempt in 0..20 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        let Ok(inv) = scan() else { continue };
+        let Ok(inv) = scan(Detail::Layout) else {
+            continue;
+        };
         let Some(d) = inv.disks.iter().find(|d| d.id == disk_id) else {
             continue;
         };
@@ -959,12 +1077,8 @@ fn confirm_moved(
 /// physical disk): the app puts it into its own scans, which can't read
 /// physical disks, so it never shows "Unknown" for a file system macOS
 /// can't name (ext4) or has not looked at again.
-fn send_details(
-    allowed: &BTreeSet<String>,
-    scan: &dyn Fn() -> Result<Inventory, String>,
-    emit: &mut dyn FnMut(Event),
-) {
-    let Ok(inv) = scan() else { return };
+fn send_details(allowed: &BTreeSet<String>, scan: Scan, emit: &mut dyn FnMut(Event)) {
+    let Ok(inv) = scan(Detail::Full) else { return };
     for d in inv.disks.iter().filter(|d| allowed.contains(&d.id)) {
         let empty_mbr = d.scheme == fusabit_core::PartitionScheme::Mbr && d.partitions.is_empty();
         emit(Event::Details {
@@ -992,16 +1106,12 @@ fn find(inv: &Inventory, id: &str) -> Result<Disk, String> {
 
 /// Rescans until the partition starting at `offset` (within 1 MiB) is
 /// listed on `disk`, for up to about 10 seconds.
-fn wait_for_partition(
-    scan: &dyn Fn() -> Result<Inventory, String>,
-    disk: &str,
-    offset: u64,
-) -> Result<(Disk, String), String> {
+fn wait_for_partition(scan: Scan, disk: &str, offset: u64) -> Result<(Disk, String), String> {
     for attempt in 0..20 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        let inv = scan()?;
+        let inv = scan(Detail::Layout)?;
         let Ok(d) = find(&inv, disk) else {
             continue;
         };

@@ -13,8 +13,9 @@ use std::os::unix::fs::FileExt;
 use fusabit_core::commands::ToolCommand;
 use fusabit_core::probe::PROBE_LEN;
 use fusabit_core::table::{
-    crc32, ebr_chain, gpt_add, gpt_edit, gpt_locate, gpt_move, mbr_add, mbr_edit, mbr_edit_logical,
-    mbr_extended, mbr_move, mbr_primary_at, new_table, EntryKind, NewScheme,
+    crc32, ebr_chain, gpt_add, gpt_delete, gpt_edit, gpt_locate, gpt_move, mbr_add, mbr_delete,
+    mbr_delete_logical, mbr_edit, mbr_edit_logical, mbr_extended, mbr_move, mbr_primary_at,
+    new_table, EntryKind, NewScheme,
 };
 use fusabit_core::{Disk, PartitionScheme};
 
@@ -40,6 +41,10 @@ pub(crate) enum TableOp<'a> {
         size: Option<u64>,
         kind: Option<EntryKind>,
     },
+    /// `delete <disk> <GPT|MBR> <start>`: removes exactly the entry that
+    /// starts there (nothing next to it, unlike `diskutil eraseVolume
+    /// free`, which also removes a helper partition such as Apple_Boot).
+    Delete { start: u64 },
     /// `move <disk> <GPT|MBR> <from> <to> <length> <fat|ntfs|exfat|->`:
     /// copy the blocks the file system uses within `length` bytes of the
     /// partition at `from` to `to` (verified), then
@@ -87,7 +92,7 @@ pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<TableCmd<'a
         });
     }
     let (verb, target, scheme, rest) = match a[..] {
-        [verb @ ("add" | "edit" | "move" | "resume"), target, scheme, ref rest @ ..] => {
+        [verb @ ("add" | "edit" | "delete" | "move" | "resume"), target, scheme, ref rest @ ..] => {
             (verb, target, scheme, rest)
         }
         _ => return Err(format!("unexpected table command: {}", cmd.display())),
@@ -125,6 +130,17 @@ pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<TableCmd<'a
                 kind: kind_of(kind)?,
                 name,
             }
+        }
+        ("delete", [start]) => {
+            let start = num(start)?;
+            check(start, block)?;
+            if !disk.partitions.iter().any(|p| p.offset == Some(start)) {
+                return Err(format!(
+                    "no partition of {} starts at byte {start}",
+                    disk.id
+                ));
+            }
+            TableOp::Delete { start }
         }
         ("edit", [start, size, kind]) => {
             let start = num(start)?;
@@ -407,6 +423,26 @@ pub fn write_table(
                 sparse.map_or(String::new(), |s| format!(" {s}"))
             )
         }
+        ("MBR", &TableOp::Delete { start }) if !mbr_primary_at(&read(0, b)?[..512], start / b) => {
+            // A logical partition: unlinked from the chain of EBRs.
+            let sector0 = read(0, b)?;
+            let (_, ext_start, ext_sectors) = mbr_extended(&sector0[..512])
+                .ok_or_else(|| failed("no partition starts at that position".into()))?;
+            let mut read512 = |lba: u64| {
+                read(lba, b)
+                    .map(|mut v| {
+                        v.truncate(512);
+                        v
+                    })
+                    .map_err(|e| e.to_string())
+            };
+            let chain = ebr_chain(ext_start, ext_sectors, &mut read512).map_err(failed)?;
+            let (lba, data) = mbr_delete_logical(&chain, start / b).map_err(failed)?;
+            let mut block = read(lba, b)?;
+            block[..512].copy_from_slice(&data);
+            write(lba, &block)?;
+            describe(&parsed, disk)
+        }
         ("MBR", TableOp::Edit { start, size, kind })
             if !mbr_primary_at(&read(0, b)?[..512], start / b)
                 && mbr_extended(&read(0, b)?[..512]).is_some() =>
@@ -453,6 +489,7 @@ pub fn write_table(
                     size.map(|s| s / b),
                     kind,
                 ),
+                TableOp::Delete { start } => mbr_delete(&sector0[..512], start / b),
                 TableOp::Move { .. } | TableOp::New => unreachable!("handled above"),
             }
             .map_err(failed)?;
@@ -501,6 +538,7 @@ pub fn write_table(
                         kind,
                     )
                 }
+                TableOp::Delete { start } => gpt_delete(&primary, &entries, &backup, start / b),
                 TableOp::Move { .. } | TableOp::New => unreachable!("handled above"),
             }
             .map_err(failed)?;
@@ -924,6 +962,10 @@ fn describe(t: &TableCmd, disk: &Disk) -> String {
             kind.arg(),
             t.scheme,
             disk.id
+        ),
+        TableOp::Delete { start } => format!(
+            "Removed the entry at byte {start} from the {} table of {}",
+            t.scheme, disk.id
         ),
         TableOp::Edit { start, size, kind } => format!(
             "Changed the entry at byte {start} in the {} table of {}:{}{}",

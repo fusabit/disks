@@ -440,6 +440,62 @@ pub fn mbr_edit_logical(
     Ok(writes)
 }
 
+/// Removes the primary entry that starts at block `start` (never the
+/// extended partition: its logical partitions are removed one by one).
+/// Only that entry changes: nothing next to it is touched (`diskutil
+/// eraseVolume free` also removes a helper partition after it, such as
+/// Apple_Boot). Returns the new sector 0.
+pub fn mbr_delete(sector0: &[u8], start: u64) -> Result<Vec<u8>, String> {
+    if sector0.len() < 512 || sector0[510] != 0x55 || sector0[511] != 0xAA {
+        return Err("the disk has no valid MBR".into());
+    }
+    let mut slot = None;
+    for i in 0..4 {
+        let e = &sector0[MBR_TABLE + i * 16..MBR_TABLE + (i + 1) * 16];
+        let (ty, s, n) = (e[4], u32_at(e, 8) as u64, u32_at(e, 12) as u64);
+        if ty == 0xEE {
+            return Err("this is a GPT disk (protective MBR)".into());
+        }
+        if ty != 0 && n != 0 && s == start && !matches!(ty, 0x05 | 0x0F | 0x85) {
+            slot = Some(i);
+        }
+    }
+    let slot = slot.ok_or("no partition starts at that position")?;
+    let mut out = sector0[..512].to_vec();
+    out[MBR_TABLE + slot * 16..MBR_TABLE + (slot + 1) * 16].fill(0);
+    Ok(out)
+}
+
+/// Removes the logical partition that starts at block `start` from the
+/// chain of EBRs (like fdisk): the EBR before it links past it; the first
+/// EBR, which the extended entry points to, stays and only its partition
+/// entry is cleared. Returns the one block to write.
+pub fn mbr_delete_logical(chain: &[Ebr], start: u64) -> Result<(u64, Vec<u8>), String> {
+    let entry = |e: &Ebr, i: usize| {
+        let x = &e.sector[MBR_TABLE + i * 16..MBR_TABLE + (i + 1) * 16];
+        (x[4], u32_at(x, 8) as u64, u32_at(x, 12) as u64)
+    };
+    let k = chain
+        .iter()
+        .position(|e| {
+            let (ty, rel, n) = entry(e, 0);
+            ty != 0 && n != 0 && e.lba + rel == start
+        })
+        .ok_or("no partition starts at that position")?;
+    if k == 0 {
+        let mut own = chain[0].sector[..512].to_vec();
+        own[MBR_TABLE..MBR_TABLE + 16].fill(0);
+        return Ok((chain[0].lba, own));
+    }
+    // The link to the next EBR (start relative to the extended partition,
+    // size from that EBR to the end of its partition) is the same seen
+    // from any EBR before it.
+    let mut prev = chain[k - 1].sector[..512].to_vec();
+    let link = chain[k].sector[MBR_TABLE + 16..MBR_TABLE + 32].to_vec();
+    prev[MBR_TABLE + 16..MBR_TABLE + 32].copy_from_slice(&link);
+    Ok((chain[k - 1].lba, prev))
+}
+
 // ------------------------------------------------------------------ GPT
 
 /// Where the GPT lives on a disk, read from the primary header.
@@ -664,6 +720,56 @@ fn gpt_change(
     }
     e[32..40].copy_from_slice(&first.to_le_bytes());
     e[40..48].copy_from_slice(&last.to_le_bytes());
+    let entries_crc = crc32(&new_entries[..used]);
+    let finish = |hdr: &[u8]| -> Vec<u8> {
+        let mut out = hdr.to_vec();
+        out[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        out[16..20].fill(0);
+        let crc = crc32(&out[..size]);
+        out[16..20].copy_from_slice(&crc.to_le_bytes());
+        out
+    };
+    Ok(GptUpdate {
+        primary_header: finish(h),
+        entries: new_entries,
+        entries_lba: u64_at(h, 72),
+        backup_header: finish(backup_header),
+        backup_lba: u64_at(h, 32),
+        backup_entries_lba: u64_at(backup_header, 72),
+    })
+}
+
+/// Removes the entry whose first block is `first` (its 128 bytes become
+/// zero). Only that entry changes: nothing next to it is touched. Both
+/// copies and checksums are updated.
+pub fn gpt_delete(
+    primary_header: &[u8],
+    entries: &[u8],
+    backup_header: &[u8],
+    first: u64,
+) -> Result<GptUpdate, String> {
+    let h = primary_header;
+    let size = u32_at(h, 12) as usize;
+    let count = u32_at(h, 80) as usize;
+    let esize = u32_at(h, 84) as usize;
+    let used = count * esize;
+    if entries.len() < used {
+        return Err("short GPT entry array".into());
+    }
+    if crc32(&entries[..used]) != u32_at(h, 88) {
+        return Err("the GPT entry checksum is wrong; repair the disk first".into());
+    }
+    if backup_header.len() < size || &backup_header[0..8] != b"EFI PART" {
+        return Err("the backup GPT header is missing; repair the disk first".into());
+    }
+    let slot = (0..count)
+        .find(|&i| {
+            let e = &entries[i * esize..(i + 1) * esize];
+            !e[0..16].iter().all(|&b| b == 0) && u64_at(e, 32) == first
+        })
+        .ok_or("no partition starts at that position")?;
+    let mut new_entries = entries.to_vec();
+    new_entries[slot * esize..(slot + 1) * esize].fill(0);
     let entries_crc = crc32(&new_entries[..used]);
     let finish = |hdr: &[u8]| -> Vec<u8> {
         let mut out = hdr.to_vec();

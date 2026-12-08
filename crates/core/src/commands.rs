@@ -11,8 +11,10 @@
 //!   GParted), and every new partition is our own table entry, exactly
 //!   where the preview puts it, then formatted (`eraseVolume`, or the
 //!   bundled `mke2fs`/`mkntfs`);
-//! - `eraseVolume free` deletes a partition; an APFS partition is deleted
-//!   with `apfs deleteContainer`;
+//! - partitions are deleted by our own table writer (`delete`): `eraseVolume
+//!   free` also removes a helper partition after it (Apple_Boot), which
+//!   the preview does not show; an APFS container is first turned into an
+//!   HFS+ volume with `apfs deleteContainer <container> <name>`;
 //! - APFS is only allowed on GPT;
 //! - our table entries are written by `disk-io` (`crate::table`) while
 //!   the disk is unmounted;
@@ -315,6 +317,9 @@ impl ToolCommand {
                 "added a partition table entry on {d} at byte {start} ({})",
                 size(sz)
             ),
+            (Program::PartitionTable, ["delete", d, _, start]) => {
+                format!("deleted the partition on {d} at byte {start} (its table entry)")
+            }
             (Program::PartitionTable, ["edit", d, _, start, sz, kind]) => {
                 let mut what = Vec::new();
                 if *sz != "-" {
@@ -492,7 +497,18 @@ fn make_fs(
         }
         _ => {
             let dev = block_device(target);
-            let mut args = vec!["-F", "-q", "-t", "ext4"];
+            // Quick format: the inode tables and the journal are not
+            // zeroed now (Linux initialises the inode tables in the
+            // background on first mount; uninitialised groups are
+            // flagged, so nothing reads them as data).
+            let mut args = vec![
+                "-F",
+                "-q",
+                "-t",
+                "ext4",
+                "-E",
+                "lazy_itable_init=1,lazy_journal_init=1",
+            ];
             args.extend(&label);
             args.push(&dev);
             vec![ToolCommand::bundled(id, FsTool::Mke2fs, true, &args)]
@@ -671,13 +687,28 @@ pub fn for_operation(
             Ok(cmds)
         }
 
+        // Our own table write removes exactly this entry: `diskutil
+        // eraseVolume free` (and `apfs deleteContainer` without a name)
+        // also remove a helper partition after it (Apple_Boot), which
+        // the preview does not show. An APFS container is first turned
+        // into a plain HFS+ volume (the entry stays), so macOS lets go of
+        // the container before the entry goes.
         Operation::DeletePartition { partition, .. } => {
-            Ok(vec![match container_of(d, partition) {
-                Some(container) => {
-                    ToolCommand::new(id, true, &["apfs", "deleteContainer", container])
-                }
-                None => ToolCommand::new(id, true, &["eraseVolume", "free", "none", partition]),
-            }])
+            let start = partition_offset(d, partition)?;
+            let mut cmds = Vec::new();
+            if let Some(container) = container_of(d, partition) {
+                cmds.push(ToolCommand::new(
+                    id,
+                    true,
+                    &["apfs", "deleteContainer", container, "Untitled"],
+                ));
+            }
+            cmds.push(ToolCommand::new(id, true, &["unmountDisk", id]));
+            cmds.push(ToolCommand::table(
+                id,
+                &["delete", id, disk_scheme(d)?, &start.to_string()],
+            ));
+            Ok(cmds)
         }
 
         Operation::FormatPartition {

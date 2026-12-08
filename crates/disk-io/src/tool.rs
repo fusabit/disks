@@ -100,7 +100,8 @@ fn subcommand_writes(program: Program, args: &[String]) -> Option<bool> {
     let first = args.first()?.as_str();
     match program {
         Program::PartitionTable => {
-            return matches!(first, "new" | "add" | "edit" | "move" | "resume").then_some(true)
+            return matches!(first, "new" | "add" | "edit" | "delete" | "move" | "resume")
+                .then_some(true)
         }
         Program::Bundled(tool) => return bundled_writes(tool, args),
         Program::Diskutil => {}
@@ -643,6 +644,16 @@ mod tests {
         assert!(p(&["new", "disk6", "GPT"]).is_err());
         assert!(p(&["new", "disk5", "GPT", "extra"]).is_err());
         check(&table(&["new", "disk5", "MBR"]), &d, DEV).unwrap();
+        // Delete: exactly one entry, which must be one macOS lists.
+        let at = d.partitions[0].offset.unwrap().to_string();
+        p(&["delete", "disk5", "GPT", &at]).unwrap();
+        check(&table(&["delete", "disk5", "GPT", &at]), &d, DEV).unwrap();
+        assert!(p(&["delete", "disk5", "GPT", "3145728"])
+            .unwrap_err()
+            .contains("no partition"));
+        assert!(p(&["delete", "disk5", "GPT", "1000"]).is_err());
+        assert!(p(&["delete", "disk5", "GPT"]).is_err());
+        assert!(p(&["delete", "disk5", "MBR", &at]).is_err());
     }
 
     fn bundled(tool: FsTool, writes: bool, args: &[&str]) -> ToolCommand {

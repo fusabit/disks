@@ -232,11 +232,11 @@ fn create_ext4_and_ntfs_writes_the_entry_then_makes_the_file_system() {
                 "fusabit-write-table add disk5 GPT {start} {} linux LINUX",
                 300 * MIB
             ),
-            format!("mke2fs -F -q -t ext4 -L LINUX /dev/<partition at byte {start}>"),
+            format!("mke2fs -F -q -t ext4 -E 'lazy_itable_init=1,lazy_journal_init=1' -L LINUX /dev/<partition at byte {start}>"),
         ]
     );
     assert_eq!(ext[2].program, Program::Bundled(FsTool::Mke2fs));
-    assert_eq!(ext[2].offset_placeholder(), Some((6, start)));
+    assert_eq!(ext[2].offset_placeholder(), Some((8, start)));
     assert_eq!(device_target("/dev/rdisk5s2"), Some("disk5s2"));
     assert_eq!(device_target("/dev/disk5s2"), Some("disk5s2"));
     assert_eq!(
@@ -295,7 +295,7 @@ fn format_as_ext4_sets_the_linux_type_first() {
         vec![
             "diskutil unmountDisk disk5",
             "fusabit-write-table edit disk5 GPT 600020480 - linux",
-            "mke2fs -F -q -t ext4 -L DATA /dev/<partition at byte 600020480>",
+            "mke2fs -F -q -t ext4 -E 'lazy_itable_init=1,lazy_journal_init=1' -L DATA /dev/<partition at byte 600020480>",
         ]
     );
     // An APFS store loses its container first.

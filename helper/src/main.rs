@@ -23,7 +23,7 @@ use std::process::ExitCode;
 
 use fusabit_helper::log::{self, Log};
 use fusabit_helper::protocol::{Event, Task};
-use fusabit_helper::{discover, execute, files, inspect, moves, validate};
+use fusabit_helper::{discover, discover_disks, execute, files, inspect, moves, validate};
 
 extern "C" {
     fn getuid() -> u32;
@@ -227,7 +227,9 @@ fn run(args: &[String], log: &mut Log) -> u8 {
         }
         let id = d.id.clone();
         let mut failed = false;
-        execute::resume(&rec, &id, policy, inv, &discover, &moves_dir, &mut |ev| {
+        let disks = vec![id.clone()];
+        let scan = |detail| discover_disks(&disks, detail);
+        execute::resume(&rec, &id, policy, inv, &scan, &moves_dir, &mut |ev| {
             if let Event::Finished { error: Some(_), .. } = &ev {
                 failed = true;
             }
@@ -283,7 +285,10 @@ fn run(args: &[String], log: &mut Log) -> u8 {
         return u8::from(failed);
     }
 
-    let ops = match validate::validate(&req, &inv, policy) {
+    let t = std::time::Instant::now();
+    let validated = validate::validate(&req, &inv, policy);
+    log::time("validate the request", t);
+    let ops = match validated {
         Ok(ops) => ops,
         Err(e) => return refuse(log, e),
     };
@@ -308,12 +313,14 @@ fn run(args: &[String], log: &mut Log) -> u8 {
     let stop = || stop_file.symlink_metadata().is_ok();
     let allowed: BTreeSet<String> = req.disks.iter().cloned().collect();
     let mut failed = false;
+    let disks: Vec<String> = allowed.iter().cloned().collect();
+    let scan = |detail| discover_disks(&disks, detail);
     execute::run(
         &ops,
         &allowed,
         policy,
         inv,
-        &discover,
+        &scan,
         &stop,
         &moves_dir,
         &mut |ev| {

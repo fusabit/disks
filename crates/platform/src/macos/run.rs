@@ -85,6 +85,21 @@ fn run(query: ReadOnlyQuery<'_>) -> Result<Vec<u8>, Error> {
 /// If `diskutil info` fails for one device, that device is still listed
 /// with fewer details (and is treated as protected).
 pub fn discover() -> Result<Inventory, Error> {
+    discover_some(None, true)
+}
+
+/// Like [`discover`], but `diskutil info` is asked only about the whole
+/// disks `disks` and their partitions (every other disk is listed, without
+/// those details, and so is protected), and macOS's resize limits of
+/// APFS/HFS+ partitions only when `limits` is set. For the helper's
+/// rescans during Apply, which only look at the disks it changes: a full
+/// [`discover`] asks about every volume of the Mac, several times per
+/// step.
+pub fn discover_disks(disks: &[String], limits: bool) -> Result<Inventory, Error> {
+    discover_some(Some(disks), limits)
+}
+
+fn discover_some(only: Option<&[String]>, limits: bool) -> Result<Inventory, Error> {
     let started = std::time::Instant::now();
     // `hdiutil info` runs alongside the diskutil queries.
     let (list, images) = std::thread::scope(|scope| {
@@ -93,14 +108,27 @@ pub fn discover() -> Result<Inventory, Error> {
         (list, images.join().unwrap_or_default())
     });
     let list = list?;
-    let ids = ids_needing_info(&list);
+    let mut ids = ids_needing_info(&list);
+    if let Some(disks) = only {
+        ids.retain(|id| disks.iter().any(|d| whole_disk(id) == d));
+    }
     let infos = query_infos_in_parallel(&ids);
     let mut inventory = build_inventory(&list, &infos, &images);
-    add_resize_limits(&mut inventory);
+    if limits {
+        add_resize_limits(&mut inventory);
+    }
     if std::env::var_os("FUSABIT_TIMING").is_some() {
         eprintln!("fusabit: discovery took {:?}", started.elapsed());
     }
     Ok(inventory)
+}
+
+/// "disk4" for "disk4s2" (and for "disk4").
+fn whole_disk(id: &str) -> &str {
+    match id.get(4..).and_then(|r| r.find('s')) {
+        Some(i) => &id[..4 + i],
+        None => id,
+    }
 }
 
 /// Asks macOS how far each resizable partition (APFS physical store,

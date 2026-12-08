@@ -10,6 +10,8 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Instant;
 
 const O_NOFOLLOW: i32 = 0x0100; // macOS <sys/fcntl.h>
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -25,6 +27,26 @@ pub fn path(root: bool, home: Option<&str>) -> PathBuf {
 
 pub struct Log {
     file: Option<fs::File>,
+}
+
+/// The same log file, for [`time`]: the run's parts are timed deep inside
+/// `execute`, which has no handle to the [`Log`].
+static TIMES: Mutex<Option<fs::File>> = Mutex::new(None);
+
+/// Logs how long `what` took since `since` ("time: scan: 812 ms"). Only
+/// in the log, never in the app: it is for finding where Apply spends
+/// its time.
+pub fn time(what: &str, since: Instant) {
+    note(&format!("time: {what}: {} ms", since.elapsed().as_millis()));
+}
+
+/// One line in the log from anywhere in the run.
+pub fn note(text: &str) {
+    if let Ok(mut guard) = TIMES.lock() {
+        if let Some(f) = guard.as_mut() {
+            let _ = writeln!(f, "{} [{}] {text}", now_utc(), std::process::id());
+        }
+    }
 }
 
 impl Log {
@@ -44,6 +66,9 @@ impl Log {
                 .open(&path)
         })()
         .ok();
+        if let (Some(f), Ok(mut guard)) = (file.as_ref(), TIMES.lock()) {
+            *guard = f.try_clone().ok();
+        }
         Log { file }
     }
 

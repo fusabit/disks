@@ -6,6 +6,8 @@ pub mod disk_events;
 pub mod in_use;
 #[cfg(target_os = "macos")]
 pub mod mount_guard;
+#[cfg(target_os = "macos")]
+pub mod mounts;
 mod plist_types;
 #[cfg(target_os = "macos")]
 mod run;
@@ -16,7 +18,7 @@ pub use plist_types::{
     HdiutilInfo,
 };
 #[cfg(target_os = "macos")]
-pub use run::{discover, discover_quick, is_valid_device_id};
+pub use run::{discover, discover_disks, discover_quick, is_valid_device_id};
 
 /// Errors from macOS discovery.
 #[derive(Debug, thiserror::Error)]

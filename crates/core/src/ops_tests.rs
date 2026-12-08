@@ -231,9 +231,23 @@ fn delete_frees_and_merges_space() {
         plan.steps[0].summary,
         "disk5: delete partition TEST FAT32 (400 MB)"
     );
+    // Our own table write removes exactly that entry (eraseVolume free
+    // would also remove an Apple_Boot after it).
     assert_eq!(
         plan.steps[0].commands,
-        vec!["diskutil eraseVolume free none disk5s3"]
+        vec![
+            "diskutil unmountDisk disk5".to_string(),
+            format!(
+                "fusabit-write-table delete disk5 GPT {}",
+                i.disks[0]
+                    .partitions
+                    .iter()
+                    .find(|p| p.id == "disk5s3")
+                    .unwrap()
+                    .offset
+                    .unwrap()
+            ),
+        ]
     );
     let p = &plan.previews[0];
     assert_eq!(p.deleted, vec!["disk5s3"]);
@@ -248,9 +262,14 @@ fn delete_frees_and_merges_space() {
 fn deleting_apfs_deletes_its_container() {
     let i = inv(vec![test_image()]);
     let plan = plan(&i, &[delete("disk5s1")], DEV);
+    let at = i.disks[0].partitions[0].offset.unwrap();
     assert_eq!(
         plan.steps[0].commands,
-        vec!["diskutil apfs deleteContainer disk6"]
+        vec![
+            "diskutil apfs deleteContainer disk6 Untitled".to_string(),
+            "diskutil unmountDisk disk5".to_string(),
+            format!("fusabit-write-table delete disk5 GPT {at}"),
+        ]
     );
 }
 

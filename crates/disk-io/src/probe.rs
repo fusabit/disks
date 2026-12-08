@@ -45,6 +45,19 @@ fn query(cmd: Option<commands::ToolCommand>, disk: &Disk) -> Option<String> {
 }
 
 pub fn enrich(inv: &mut Inventory) {
+    enrich_with(inv, true);
+}
+
+/// Only what the partitions hold (ext/NTFS/FAT from their first bytes,
+/// the ext label) and empty MBRs: no bundled tool is run and nothing is
+/// read for used space or files. For the helper's rescans between and
+/// after steps, which only compare the layout with the preview; a step
+/// that needs the limits (a resize) scans with [`enrich`].
+pub fn enrich_layout(inv: &mut Inventory) {
+    enrich_with(inv, false);
+}
+
+fn enrich_with(inv: &mut Inventory, full: bool) {
     for d in &mut inv.disks {
         if d.protection.is_protected {
             continue;
@@ -75,6 +88,21 @@ pub fn enrich(inv: &mut Inventory) {
                 }
                 Err(_) => continue,
             };
+            if !full {
+                let kind = parse_ext(&start)
+                    .map(|info| {
+                        let p = &mut d.partitions[i];
+                        p.volume_name = info.label.clone().or(p.volume_name.take());
+                        info.kind
+                    })
+                    .or_else(|| probe::is_ntfs(&start).then_some(FsKind::Ntfs))
+                    .or_else(|| probe::parse_fat(&start).map(|f| f.kind));
+                let Some(kind) = kind else { continue };
+                let p = &mut d.partitions[i];
+                p.fs = kind;
+                p.display_name = partition_display_name(p.volume_name.as_deref(), p.fs, false);
+                continue;
+            }
             if let Some(info) = parse_ext(&start) {
                 d.partitions[i].fs = info.kind;
                 let id = d.partitions[i].id.clone();
@@ -124,6 +152,9 @@ pub fn enrich(inv: &mut Inventory) {
             }
             let p = &mut d.partitions[i];
             p.display_name = partition_display_name(p.volume_name.as_deref(), p.fs, false);
+        }
+        if !full {
+            continue;
         }
         for i in 0..d.partitions.len() {
             let files = files_of(d, &d.partitions[i]);

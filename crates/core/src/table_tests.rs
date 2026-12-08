@@ -653,3 +653,83 @@ fn crc32_by_words_matches_byte_by_byte() {
     }
     assert_eq!(crc32(&data), !crc);
 }
+
+// ------------------------------------------------------------ delete
+
+#[test]
+fn gpt_delete_removes_only_that_entry_in_both_copies() {
+    // A partition followed by a small helper partition (like Apple_Boot):
+    // deleting the first leaves the helper exactly as it was.
+    let g = gpt(
+        DISK,
+        &[(2048, 409_599), (409_600, 411_647), (411_648, 819_199)],
+    );
+    let up = gpt_delete(&g.primary, &g.entries, &g.backup, 2048).unwrap();
+    assert!(up.entries[..128].iter().all(|&b| b == 0), "entry cleared");
+    assert_eq!(up.entries[128..], g.entries[128..], "the rest untouched");
+    assert!(header_ok(&up.primary_header, &up.entries));
+    assert!(header_ok(&up.backup_header, &up.entries));
+    assert_eq!(up.primary_header[20..88], g.primary[20..88]);
+    assert_eq!(up.backup_header[20..88], g.backup[20..88]);
+    assert_eq!(up.backup_entries_lba, DISK - 33);
+    // Nothing starts there (any more): refused.
+    assert!(
+        gpt_delete(&up.primary_header, &up.entries, &up.backup_header, 2048)
+            .unwrap_err()
+            .contains("no partition")
+    );
+    assert!(gpt_delete(&g.primary, &g.entries, &g.backup, 409_599).is_err());
+    let mut bad = g.entries.clone();
+    bad[200] ^= 1;
+    assert!(gpt_delete(&g.primary, &bad, &g.backup, 2048)
+        .unwrap_err()
+        .contains("checksum"));
+}
+
+#[test]
+fn mbr_delete_removes_only_that_primary_entry() {
+    let s0 = mbr(&[
+        (0x07, 2048, 409_600),
+        (0xAB, 411_648, 2048),
+        (0x0B, 413_696, 1000),
+    ]);
+    let out = mbr_delete(&s0, 2048).unwrap();
+    assert_eq!(mbr_entry(&out, 0), (0, 0, 0));
+    assert_eq!(mbr_entry(&out, 1), (0xAB, 411_648, 2048), "next entry kept");
+    assert_eq!(mbr_entry(&out, 2), (0x0B, 413_696, 1000));
+    assert_eq!(out[..446], s0[..446], "boot code and signature kept");
+    assert_eq!(out[510..512], [0x55, 0xAA]);
+    assert!(mbr_delete(&out, 2048).unwrap_err().contains("no partition"));
+    // Never the extended partition itself, never a protective MBR.
+    let (s0, _) = with_logical();
+    assert!(mbr_delete(&s0, 2_152_664).is_err());
+    assert!(mbr_delete(&mbr(&[(0xEE, 1, 1000)]), 1)
+        .unwrap_err()
+        .contains("GPT"));
+}
+
+#[test]
+fn deletes_a_logical_partition_from_the_chain() {
+    let ext = 2_000_000u64;
+    let chain = vec![
+        ebr(ext, (0x07, 63, 1000), (0x05, 2000, 1063)),
+        ebr(ext + 2000, (0x83, 63, 1000), (0x05, 4000, 1063)),
+        ebr(ext + 4000, (0x0B, 63, 1000), (0, 0, 0)),
+    ];
+    // The middle one: the first EBR links straight to the third.
+    let (lba, s) = mbr_delete_logical(&chain, ext + 2000 + 63).unwrap();
+    assert_eq!(lba, ext);
+    assert_eq!(mbr_entry(&s, 0), (0x07, 63, 1000), "its own partition kept");
+    assert_eq!(mbr_entry(&s, 1), (0x05, 4000, 1063));
+    // The last one: the link before it ends the chain.
+    let (lba, s) = mbr_delete_logical(&chain, ext + 4000 + 63).unwrap();
+    assert_eq!(lba, ext + 2000);
+    assert_eq!(mbr_entry(&s, 1), (0, 0, 0));
+    // The first one: its EBR stays (the extended entry points to it), with
+    // an empty partition entry and the same link.
+    let (lba, s) = mbr_delete_logical(&chain, ext + 63).unwrap();
+    assert_eq!(lba, ext);
+    assert_eq!(mbr_entry(&s, 0), (0, 0, 0));
+    assert_eq!(mbr_entry(&s, 1), (0x05, 2000, 1063));
+    assert!(mbr_delete_logical(&chain, ext + 1).is_err());
+}

@@ -26,9 +26,45 @@ use fusabit_core::Inventory;
 /// Scans the disks (read-only), with ext/NTFS details from `disk-io`.
 #[cfg(target_os = "macos")]
 pub fn discover() -> Result<Inventory, String> {
+    let started = std::time::Instant::now();
     let mut inv = fusabit_platform::discover().map_err(|e| e.to_string())?;
     fusabit_disk_io::probe::enrich(&mut inv);
+    log::time("scan of every disk", started);
     Ok(inv)
+}
+
+/// How much a rescan during Apply reads ([`discover_disks`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    /// The layout and what each partition holds: enough to find
+    /// partitions and to verify a step against its preview.
+    Layout,
+    /// Also the space in use and the resize limits (bundled tools and
+    /// macOS asked): before a step that resizes or moves.
+    Full,
+}
+
+/// Scans only `disks` (and lists the rest without details, as
+/// protected): the helper's rescans during Apply.
+#[cfg(target_os = "macos")]
+pub fn discover_disks(disks: &[String], detail: Detail) -> Result<Inventory, String> {
+    let started = std::time::Instant::now();
+    let mut inv = fusabit_platform::discover_disks(disks, detail == Detail::Full)
+        .map_err(|e| e.to_string())?;
+    match detail {
+        Detail::Full => fusabit_disk_io::probe::enrich(&mut inv),
+        Detail::Layout => fusabit_disk_io::probe::enrich_layout(&mut inv),
+    }
+    log::time(
+        &format!("scan of {} ({detail:?})", disks.join(", ")),
+        started,
+    );
+    Ok(inv)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn discover_disks(_disks: &[String], _detail: Detail) -> Result<Inventory, String> {
+    Err("Disk listing is only implemented for macOS so far.".into())
 }
 
 #[cfg(not(target_os = "macos"))]
