@@ -166,6 +166,12 @@ export interface ResizeInfo {
   start: number;
   minStart: number;
   maxEnd: number;
+  /** The start edge's range with the end kept (core's
+   *  `start_edge_range`): earlier grows into free space before it, later
+   *  shrinks it from the left. The map's left handle and the Move/Resize
+   *  dialog use only these, so neither allows what the other refuses. */
+  edgeMinStart: number;
+  edgeMaxStart: number;
   /** Set when it can't be moved (minStart = start then). */
   moveReason: string | null;
   /** A physical disk only root can read: Resize first reads the partition

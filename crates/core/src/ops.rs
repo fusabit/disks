@@ -418,6 +418,15 @@ pub struct ResizeInfo {
     pub start: u64,
     pub min_start: u64,
     pub max_end: u64,
+    /// The range of the start edge with the end kept (dragging the left
+    /// edge in the map or in the Move/Resize dialog): earlier grows the
+    /// partition into free space before it, later shrinks it from the left
+    /// and leaves free space at its start. Both whole MiB (or the current
+    /// start). Both = `start` when the start can't change that way.
+    /// From [`start_edge_range`]: the map and the dialog use only these,
+    /// so neither allows what the plan refuses.
+    pub edge_min_start: u64,
+    pub edge_max_start: u64,
     pub move_reason: Option<String>,
     /// The limits can't be read without administrator rights (a physical
     /// disk): the app reads them through the helper when the user asks to
@@ -677,6 +686,27 @@ struct Range {
     max_end: u64,
     /// FAT's own largest size, if any.
     fat_max: Option<u64>,
+    /// Whether the size can change (exFAT: no).
+    fixed: bool,
+}
+
+/// The start edge's range with the end kept: from the free space before
+/// the partition (but no larger than the file system's own maximum) to
+/// the smallest size (its start a whole MiB). The one rule for both the
+/// map's left handle and the Move/Resize dialog's; `simulate` accepts
+/// exactly these starts.
+fn start_edge_range(r: &Range, move_reason: Option<&str>) -> (u64, u64) {
+    if move_reason.is_some() || r.fixed {
+        return (r.start, r.start);
+    }
+    let end = r.start + r.current;
+    let lo = match r.fat_max {
+        Some(f) => r.min_start.max(round_up_mib(end.saturating_sub(f))),
+        None => r.min_start,
+    }
+    .min(r.start);
+    let hi = (end.saturating_sub(r.min) / MIB * MIB).max(r.start);
+    (lo, hi)
 }
 
 /// The resize range, with the move range (and why it can't move).
@@ -774,6 +804,7 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
             min_start,
             max_end,
             fat_max,
+            fixed,
         },
         move_reason,
     ))
@@ -781,18 +812,23 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
 
 fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
     match move_range(d, sim, id) {
-        Ok((r, move_reason)) => ResizeInfo {
-            partition: id.into(),
-            current: r.current,
-            min: r.min,
-            max: r.max,
-            reason: None,
-            start: r.start,
-            min_start: r.min_start,
-            max_end: r.max_end,
-            move_reason,
-            needs_admin: false,
-        },
+        Ok((r, move_reason)) => {
+            let (edge_min_start, edge_max_start) = start_edge_range(&r, move_reason.as_deref());
+            ResizeInfo {
+                partition: id.into(),
+                current: r.current,
+                min: r.min,
+                max: r.max,
+                reason: None,
+                start: r.start,
+                min_start: r.min_start,
+                max_end: r.max_end,
+                edge_min_start,
+                edge_max_start,
+                move_reason,
+                needs_admin: false,
+            }
+        }
         Err(reason) if reason == RESIZE_NEEDS_ADMIN => unread_info(d, sim, id),
         Err(reason) => {
             let (start, current) = sim
@@ -806,6 +842,8 @@ fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
                 start,
                 min_start: start,
                 max_end: start + current,
+                edge_min_start: start,
+                edge_max_start: start,
                 move_reason: Some(reason.clone()),
                 needs_admin: reason == RESIZE_NEEDS_ADMIN,
                 reason: Some(reason),
@@ -841,6 +879,9 @@ fn unread_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
     let after = free(idx.map(|i| i + 1)).map_or(0, |r| max_new_partition_size(r.size));
     let before = free(idx.and_then(|i| i.checked_sub(1)));
     let movable = move_reason.is_none();
+    let min_start = before
+        .filter(|_| movable)
+        .map_or(start, |r| round_up_mib(r.offset).min(start));
     ResizeInfo {
         partition: id.into(),
         current,
@@ -848,10 +889,12 @@ fn unread_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
         max: current,
         reason: Some(RESIZE_NEEDS_ADMIN.into()),
         start,
-        min_start: before
-            .filter(|_| movable)
-            .map_or(start, |r| round_up_mib(r.offset).min(start)),
+        min_start,
         max_end: start + current + after,
+        // Unknown until the partition is read (the app reads it when a
+        // handle is grabbed, then uses the real range).
+        edge_min_start: min_start,
+        edge_max_start: start,
         move_reason,
         needs_admin: true,
     }

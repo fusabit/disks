@@ -479,6 +479,14 @@ export function formatDialog(opts: {
  *  after. The partition can grow or move into free space on either side
  *  (left only for file systems that can be moved; `info.moveReason` says
  *  why not). Only queues the change. */
+/** The start can change at all: its edge can be dragged (core's range,
+ *  end kept), or the partition can move into free space before or after
+ *  it. One rule for the map and the Move/Resize dialog. */
+export function canMoveAtAll(info: ResizeInfo): boolean {
+  if (info.moveReason) return false;
+  return info.edgeMinStart < info.edgeMaxStart || info.minStart < info.start || info.maxEnd > info.start + info.current;
+}
+
 export function resizeDialog(opts: {
   disk: Disk;
   part: Partition;
@@ -498,7 +506,7 @@ export function resizeDialog(opts: {
   let recreate = false;
   let min = info.min;
   /** Can move at all (into free space before or after it). */
-  const movable = !info.moveReason && (info.minStart < info.start || info.maxEnd > info.start + info.current);
+  const movable = canMoveAtAll(info);
   let canMove = movable;
   /** exFAT: moved at its size, never resized. */
   const fixedSize = () => !recreate && info.min === info.max && info.max === info.current;
@@ -587,8 +595,13 @@ export function resizeDialog(opts: {
     if (ns < lo) ns = lo;
     if (ns !== info.start && ns % MIB) ns = Math.ceil(ns / MIB) * MIB;
     if (keep === "end") {
-      ns = Math.min(ns, end - min);
-      if (ns < lo || !canMove) ns = canMove ? lo : info.start;
+      // The end where it is now: exactly core's range for the start edge.
+      const [first, last] =
+        !recreate && end === info.start + info.current
+          ? [info.edgeMinStart, info.edgeMaxStart]
+          : [lo, Math.max(lo, Math.floor((end - min) / MIB) * MIB)];
+      ns = Math.min(Math.max(ns, first), last);
+      if (!canMove) ns = info.start;
       // A start within a step of where it is stays there.
       if (Math.abs(ns - info.start) < MIB) ns = info.start;
       start = ns;
@@ -657,6 +670,9 @@ export function resizeDialog(opts: {
     if (which === "before") {
       const s = lo + v;
       start = Math.abs(s - info.start) < MIB ? info.start : Math.round(s / MIB) * MIB;
+      // The size stays where it fits; otherwise the end stays at the
+      // last place it can be, and the partition shrinks from the left.
+      if (!fixedSize() && start + size > hi) size = hi - start;
     } else if (which === "size") size = v;
     else if (fixedSize()) start = Math.round((hi - v - size) / MIB) * MIB;
     else size = hi - start - v;
@@ -697,13 +713,13 @@ export function resizeDialog(opts: {
     right.hidden = fixedSize();
     sizeInput.disabled = fixedSize();
     beforeInput.disabled = !canMove;
-    beforeInput.title = canMove ? "" : info.moveReason ?? "There is no free space before this partition.";
+    beforeInput.title = canMove ? "" : info.moveReason ?? "The start of this partition can't change.";
     fill.title = canMove ? "Drag to move the partition" : "";
     moveNote.textContent = recreate
       ? "Nothing is copied: the partition is deleted and created again, empty, so this is instant."
       : canMove
         ? "Moving copies only the data the file system uses, block by block, and verifies it."
-        : info.moveReason ?? "There is no free space right before this partition, so its start stays where it is.";
+        : info.moveReason ?? "Its start stays where it is: there is no free space around it and it can't get smaller.";
     limitsNote.textContent = fixedSize()
       ? `${part.fs.label} partitions can be moved but not resized: no tool can resize ${part.fs.label}. Drag the partition to move it.`
       : recreate

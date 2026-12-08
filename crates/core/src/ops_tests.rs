@@ -1313,3 +1313,174 @@ fn a_new_partition_can_start_inside_free_space() {
     let p = plan(&i, &[delete("disk5s2"), create], RELEASE);
     assert!(p.error.is_some());
 }
+
+/// A USB stick: one NTFS partition from 1 MiB to the end of the disk, no
+/// free space before or after it (the owner's case).
+pub(crate) fn usb_stick() -> Disk {
+    let size = 8_000_000_000u64;
+    let mut ntfs = part("disk4s1", MIB, 0, FsKind::Ntfs, "STICK");
+    ntfs.size = (size - MIB) / 512 * 512;
+    ntfs.resize_limits = Some(ResizeLimits {
+        min: 1_000_000_000,
+        max: ntfs.size,
+    });
+    let mut d = Disk {
+        id: "disk4".into(),
+        device_node: "/dev/disk4".into(),
+        size,
+        media_name: Some("USB Stick".into()),
+        scheme: PartitionScheme::Mbr,
+        bus: Some("USB".into()),
+        location: Location::External,
+        is_virtual: false,
+        image_path: None,
+        removable: true,
+        ejectable: true,
+        block_size: Some(512),
+        partitions: vec![ntfs],
+        protection: Protection::default(),
+    };
+    d.protection = assess(&d);
+    d
+}
+
+fn edge_move(disk: &str, p: &str, offset: u64, start: u64, size: u64) -> Operation {
+    Operation::ResizePartition {
+        disk: disk.into(),
+        partition: p.into(),
+        offset: Some(offset),
+        size,
+        new_start: Some(start),
+    }
+}
+
+/// The map's handles and the Move/Resize dialog take their limits only
+/// from `ResizeInfo` (start edge: `edge_min_start..=edge_max_start` with
+/// the end kept; end edge: `min..=max` with the start kept). The plan must
+/// accept both ends of each range and refuse one MiB beyond them, so the
+/// map and the dialog can never allow what the other (or Apply) refuses.
+fn assert_edges_match_plan(i: &Inventory) {
+    let p = plan(i, &[], RELEASE);
+    assert_eq!(p.error, None);
+    let mut checked = 0;
+    for pv in &p.previews {
+        for info in pv.resize.iter().filter(|r| r.reason.is_none()) {
+            let (d, id) = (pv.disk.as_str(), info.partition.as_str());
+            let (start, end) = (info.start, info.start + info.current);
+            let at = |s: u64| plan(i, &[edge_move(d, id, start, s, end - s)], RELEASE);
+            let ok = |s: u64| {
+                let p = at(s);
+                assert_eq!(p.error, None, "{id}: start {s} in the edge range");
+            };
+            let refused = |s: u64| {
+                assert!(
+                    at(s).error.is_some(),
+                    "{id}: start {s} outside the edge range"
+                );
+            };
+            assert!(info.edge_min_start <= start && start <= info.edge_max_start);
+            if info.edge_min_start != start {
+                assert_eq!(info.edge_min_start % MIB, 0, "{id}");
+            }
+            if info.edge_max_start != start {
+                assert_eq!(info.edge_max_start % MIB, 0, "{id}");
+                ok(info.edge_max_start);
+                checked += 1;
+            }
+            if info.edge_min_start != start {
+                ok(info.edge_min_start);
+                checked += 1;
+            }
+            if info.move_reason.is_none() && info.min < info.max {
+                refused(info.edge_max_start + MIB);
+                if info.edge_min_start >= MIB {
+                    refused(info.edge_min_start - MIB);
+                }
+            }
+            // The end edge, start kept.
+            let size = |n: u64| plan(i, &[resize_on(d, id, start, n)], RELEASE);
+            if info.min < info.current {
+                assert_eq!(size(info.min).error, None, "{id}: smallest size");
+                assert!(size(info.min - MIB).error.is_some(), "{id}");
+            }
+            if info.max > info.current {
+                assert_eq!(size(info.max).error, None, "{id}: largest size");
+                assert!(size(info.max + MIB).error.is_some(), "{id}");
+            }
+        }
+    }
+    assert!(checked > 0, "no edge was checked");
+}
+
+fn resize_on(disk: &str, p: &str, offset: u64, size: u64) -> Operation {
+    Operation::ResizePartition {
+        disk: disk.into(),
+        partition: p.into(),
+        offset: Some(offset),
+        size,
+        new_start: None,
+    }
+}
+
+#[test]
+fn a_partition_at_the_start_of_the_disk_can_shrink_from_the_left() {
+    let i = inv(vec![usb_stick()]);
+    let p = plan(&i, &[], RELEASE);
+    let info = &p.previews[0].resize[0];
+    assert_eq!(info.move_reason, None);
+    // No free space before or after it, yet its start can move right.
+    assert_eq!((info.min_start, info.start), (MIB, MIB));
+    assert_eq!(info.edge_min_start, MIB);
+    let end = info.start + info.current;
+    assert_eq!(info.edge_max_start, (end - info.min) / MIB * MIB);
+    assert!(info.edge_max_start > info.start);
+    // Shrinking from the left leaves free space at the start.
+    let to = 1000 * MIB;
+    let p = plan(
+        &i,
+        &[edge_move("disk4", "disk4s1", MIB, to, end - to)],
+        RELEASE,
+    );
+    assert_eq!(p.error, None);
+    let r = &p.previews[0].regions;
+    assert!(matches!(r[0].content, RegionContent::Free));
+    assert_eq!((r[1].offset, r[1].offset + r[1].size), (to, end));
+    assert_edges_match_plan(&i);
+}
+
+#[test]
+fn edge_ranges_are_exactly_what_the_plan_accepts() {
+    // The test image (APFS can't move; exFAT moves at its size; FAT32
+    // readable here), free space after the last partition.
+    let mut d = image_with_limits();
+    d.partitions[2].resize_limits = Some(ResizeLimits {
+        min: 20 * MIB,
+        max: 2 << 40,
+    });
+    assert_edges_match_plan(&inv(vec![d.clone()]));
+    // Free space before and after FAT32 (exFAT deleted first).
+    let p = plan(&inv(vec![d.clone()]), &[delete("disk5s2")], RELEASE);
+    assert_eq!(p.error, None);
+    let mut freed = d.clone();
+    freed.partitions.remove(1);
+    let i = inv(vec![freed]);
+    let info = plan(&i, &[], RELEASE).previews[0].resize[1].clone();
+    assert!(info.edge_min_start < info.start && info.edge_max_start > info.start);
+    assert_edges_match_plan(&i);
+    // FAT16 can't grow past 65,520 clusters, also not to the left.
+    let mut fat16 = d.clone();
+    fat16.partitions.remove(1);
+    fat16.partitions[1].fs = FsKind::Fat16;
+    fat16.partitions[1].resize_limits = Some(ResizeLimits {
+        min: 5 * MIB,
+        max: 0xfff0 * 8192,
+    });
+    let i = inv(vec![fat16]);
+    let info = plan(&i, &[], RELEASE).previews[0].resize[1].clone();
+    let end = info.start + info.current;
+    assert!(info.edge_min_start > info.min_start);
+    assert!(end - info.edge_min_start <= 0xfff0 * 8192);
+    assert_edges_match_plan(&i);
+    // The stick.
+    assert_edges_match_plan(&inv(vec![usb_stick()]));
+}

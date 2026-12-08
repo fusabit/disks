@@ -11,7 +11,7 @@ import { h } from "./dom";
 import { bestUsedFor, diskTitle, formatBytes, locationLabel, protectionSummary, schemeLabel, UNALLOCATED } from "./format";
 import { icon } from "./icons";
 import { runIntro } from "./logo";
-import { applyChanges, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, mountNow, newPartitionDialog, newTableDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
+import { applyChanges, canMoveAtAll, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, mountNow, newPartitionDialog, newTableDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
 import { initTheme, themeSwitch } from "./theme";
 import { attachTooltip } from "./tooltip";
 import type { ApfsContainer, ApfsVolume, Disk, DiskPreview, FsKey, FsKind, Inventory, NewFs, Operation, Partition, PendingMove, Plan, ResizeInfo } from "./types";
@@ -441,12 +441,6 @@ function resizeInfoOf(d: Disk, partition: string): ResizeInfo | null {
  *  first (a physical disk only root can read). */
 function canOfferResize(info: ResizeInfo | null): boolean {
   return !!info && (info.needsAdmin || (!info.reason && (info.min < info.max || canMoveAtAll(info))));
-}
-
-/** There is free space before or after the partition and it can move
- *  into it (exFAT: only that). */
-function canMoveAtAll(info: ResizeInfo): boolean {
-  return !info.moveReason && (info.minStart < info.start || info.maxEnd > info.start + info.current);
 }
 
 function pendingCount(diskId: string): number {
@@ -1100,10 +1094,10 @@ function renderMap(d: Disk, key: string | null): HTMLElement {
       if (!info || (info.reason && !info.needsAdmin)) continue;
       const prev = rows[i - 1]?.kind === "free" ? { row: rows[i - 1], el: wraps[i - 1] } : null;
       const next = rows[i + 1]?.kind === "free" ? { row: rows[i + 1], el: wraps[i + 1] } : null;
-      const end = info.start + info.current;
       // A fixed size (exFAT) has no edges: the dialog moves it.
       const fixed = !info.needsAdmin && info.min === info.max && info.max === info.current;
-      const canStart = info.needsAdmin || info.minStart < info.start || info.start < end - info.min;
+      // Core's range for the start edge (the dialog uses the same).
+      const canStart = info.needsAdmin || info.edgeMinStart < info.edgeMaxStart;
       if (!info.moveReason && !fixed && canStart) {
         const edge = startDivider(d, map, row, info, wraps[i], prev);
         edge.classList.add("at-start");
@@ -1235,8 +1229,9 @@ function startDivider(
   let freeEl: HTMLElement | null = free?.el ?? null;
   const MIB = 1048576;
   const step = Math.max(MIB, Math.round(snapStep(d.size) / MIB) * MIB);
-  const lo = info.minStart;
-  const hi = end - info.min;
+  // Core's range for the start edge, the same the dialog uses.
+  const lo = info.edgeMinStart;
+  const hi = info.edgeMaxStart;
   const snap = (s: number) => {
     if (Math.abs(s - info.start) < step / 2) return info.start;
     if (s - lo < step / 2) return lo;

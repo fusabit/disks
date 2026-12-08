@@ -8,9 +8,12 @@
 //!   now to where it ends up (none at all if it ends up where it was);
 //! - a partition created and then deleted before Apply leaves the queue.
 //!
-//! Every simplification is checked: the shorter queue must plan without
-//! error and give exactly the same final layout as the longer one;
-//! otherwise the queue is kept as it is. The app keeps the queue before
+//! The rules apply to the whole queue, whatever order the changes were
+//! queued in. Every simplification is checked: the shorter queue must plan
+//! without error and give exactly the same final layout as the longer one;
+//! otherwise the queue is kept as it is. Only a new partition table's
+//! erasing is applied when the longer queue no longer plans against the
+//! latest scan (what it erases is gone either way). The app keeps the queue before
 //! each change, so Undo brings removed changes back.
 
 use serde::Serialize;
@@ -102,105 +105,162 @@ fn note(removed: usize) -> Option<String> {
     }
 }
 
-/// Add `op` to `queue` (already checked by the caller with `plan`) and drop
-/// what it makes pointless.
-pub fn add(inv: &Inventory, queue: &[Operation], op: Operation, policy: Policy) -> Simplified {
-    let disk = op.disk().to_string();
-    let mut full = queue.to_vec();
-    full.push(op.clone());
-    let unchanged = Simplified {
-        ops: full.clone(),
-        removed: 0,
-        note: None,
+/// How a rule shortens the queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A new partition table erases everything before it on that disk:
+    /// whatever those changes did is gone, so dropping them is right even
+    /// when the longer queue no longer plans against the latest scan.
+    Erase,
+    /// Checked: the shorter queue must give exactly the same result.
+    Checked,
+}
+
+/// Every way one rule could shorten `ops`, wherever its operations are.
+fn candidates(inv: &Inventory, ops: &[Operation]) -> Vec<(Kind, String, Vec<Operation>)> {
+    let mut out = Vec::new();
+    let without = |drop: &[usize]| -> Vec<Operation> {
+        ops.iter()
+            .enumerate()
+            .filter(|(i, _)| !drop.contains(i))
+            .map(|(_, o)| o.clone())
+            .collect()
     };
-    let same_disk = |o: &Operation| o.disk() == disk;
-    let (kept, add): (Vec<Operation>, Option<Operation>) = match &op {
-        Operation::NewPartitionTable { .. } => (
-            queue.iter().filter(|o| !same_disk(o)).cloned().collect(),
-            Some(op.clone()),
-        ),
-        Operation::DeletePartition { partition, .. } => (
-            queue
+    for (j, op) in ops.iter().enumerate() {
+        let disk = op.disk();
+        let earlier = |f: &dyn Fn(&Operation) -> bool| -> Vec<usize> {
+            ops[..j]
                 .iter()
-                .filter(|o| !(same_disk(o) && target(o) == Some(partition)))
-                .cloned()
-                .collect(),
-            Some(op.clone()),
-        ),
-        Operation::FormatPartition { partition, .. } => (
-            queue
-                .iter()
-                .filter(|o| {
-                    !(same_disk(o)
-                        && matches!(o, Operation::FormatPartition { .. })
-                        && target(o) == Some(partition))
-                })
-                .cloned()
-                .collect(),
-            Some(op.clone()),
-        ),
-        Operation::ResizePartition {
+                .enumerate()
+                .filter(|(_, o)| o.disk() == disk && f(o))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let (kind, drop) = match op {
+            // Everything earlier on that disk.
+            Operation::NewPartitionTable { .. } => (Kind::Erase, earlier(&|_| true)),
+            // Earlier changes to the same partition.
+            Operation::DeletePartition { partition, .. } => (
+                Kind::Checked,
+                earlier(&|o| target(o) == Some(partition.as_str())),
+            ),
+            // An earlier format of the same partition.
+            Operation::FormatPartition { partition, .. } => (
+                Kind::Checked,
+                earlier(&|o| {
+                    matches!(o, Operation::FormatPartition { .. })
+                        && target(o) == Some(partition.as_str())
+                }),
+            ),
+            _ => continue,
+        };
+        if !drop.is_empty() {
+            out.push((kind, disk.to_string(), without(&drop)));
+        }
+    }
+    // Successive resizes/moves of one partition: one, at the place of the
+    // last, from where it is now to where it ends up.
+    for (j, op) in ops.iter().enumerate() {
+        let Operation::ResizePartition {
+            disk,
             partition,
             offset,
             size,
-            new_start,
             ..
-        } => {
-            let earlier: Vec<&Operation> = queue
-                .iter()
-                .filter(|o| {
-                    same_disk(o)
-                        && matches!(o, Operation::ResizePartition { .. })
-                        && target(o) == Some(partition)
-                })
-                .collect();
-            if earlier.is_empty() {
-                return unchanged;
-            }
-            // Where it ends up: the last start any of them set.
-            let mut start = *new_start;
-            for o in earlier.iter().rev() {
-                if let Operation::ResizePartition { new_start: s, .. } = o {
-                    start = start.or(*s);
-                }
-            }
-            let original = inv
-                .disks
-                .iter()
-                .find(|d| d.id == disk)
-                .and_then(|d| d.partitions.iter().find(|p| &p.id == partition));
-            let Some(original) = original else {
-                return unchanged;
-            };
-            let start = start.filter(|s| Some(*s) != original.offset);
-            let kept = queue
-                .iter()
-                .filter(|o| !earlier.iter().any(|e| std::ptr::eq(*e, *o)))
-                .cloned()
-                .collect();
-            let merged =
-                (start.is_some() || *size != original.size).then(|| Operation::ResizePartition {
-                    disk: disk.clone(),
-                    partition: partition.clone(),
-                    offset: *offset,
-                    size: *size,
-                    new_start: start,
-                });
-            (kept, merged)
+        } = op
+        else {
+            continue;
+        };
+        let same: Vec<usize> = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                matches!(o, Operation::ResizePartition { .. })
+                    && o.disk() == disk
+                    && target(o) == Some(partition.as_str())
+            })
+            .map(|(i, _)| i)
+            .collect();
+        // Only from the last one, once.
+        if same.len() < 2 || same.last() != Some(&j) {
+            continue;
         }
-        Operation::CreatePartition { .. } | Operation::Repair { .. } => return unchanged,
-    };
-    let removed = queue.len() - kept.len();
-    if removed == 0 {
-        return unchanged;
+        let Some(original) = inv
+            .disks
+            .iter()
+            .find(|d| &d.id == disk)
+            .and_then(|d| d.partitions.iter().find(|p| &p.id == partition))
+        else {
+            continue;
+        };
+        // Where it ends up: the last start any of them set (a resize
+        // without one keeps the start the earlier ones gave it).
+        let start = same
+            .iter()
+            .rev()
+            .find_map(|&i| match &ops[i] {
+                Operation::ResizePartition { new_start, .. } => *new_start,
+                _ => None,
+            })
+            .filter(|s| Some(*s) != original.offset);
+        let merged =
+            (start.is_some() || *size != original.size).then(|| Operation::ResizePartition {
+                disk: disk.clone(),
+                partition: partition.clone(),
+                offset: *offset,
+                size: *size,
+                new_start: start,
+            });
+        let mut next = Vec::new();
+        for (i, o) in ops.iter().enumerate() {
+            if i == j {
+                next.extend(merged.clone());
+            } else if !same.contains(&i) {
+                next.push(o.clone());
+            }
+        }
+        out.push((Kind::Checked, disk.clone(), next));
     }
-    let mut ops = kept;
-    ops.extend(add);
-    let before = outcome(&plan(inv, &full, policy), &disk, None);
-    let after = outcome(&plan(inv, &ops, policy), &disk, None);
-    if before.is_none() || before != after {
-        return unchanged;
+    out
+}
+
+/// The queue with every change that no longer has any effect left out,
+/// whatever order they were queued in: each rule is applied only when the
+/// shorter queue plans and gives exactly the same result.
+pub fn simplify(inv: &Inventory, ops: &[Operation], policy: Policy) -> Vec<Operation> {
+    let mut ops = ops.to_vec();
+    // Each accepted rule removes at least one operation, so this ends.
+    'again: loop {
+        let current = plan(inv, &ops, policy);
+        for (kind, disk, next) in candidates(inv, &ops) {
+            let after_plan = plan(inv, &next, policy);
+            let Some(after) = outcome(&after_plan, &disk, None) else {
+                continue;
+            };
+            let same = match outcome(&current, &disk, None) {
+                Some(before) => before == after,
+                // The longer queue no longer plans (e.g. against a newer
+                // scan): only a new table's erasing is certain.
+                None => kind == Kind::Erase,
+            };
+            if same && next.len() < ops.len() {
+                ops = next;
+                continue 'again;
+            }
+        }
+        return ops;
     }
+}
+
+/// Add `op` to `queue` (already checked by the caller with `plan`) and drop
+/// what it makes pointless, wherever it is in the queue.
+pub fn add(inv: &Inventory, queue: &[Operation], op: Operation, policy: Policy) -> Simplified {
+    let mut full = queue.to_vec();
+    full.push(op);
+    let ops = simplify(inv, &full, policy);
+    // Earlier changes only: the new one is not counted (a resize back to
+    // where the partition was removes the earlier one and itself).
+    let removed = (full.len() - ops.len()).min(queue.len());
     Simplified {
         ops,
         removed,

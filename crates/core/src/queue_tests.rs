@@ -2,7 +2,7 @@ use super::*;
 use crate::model::ResizeLimits;
 use crate::ops::tests::{
     create, delete, format, image_with_limits, inv, new_table, resize, trailing_free_offset,
-    RELEASE,
+    usb_stick, RELEASE,
 };
 use crate::ops::{NewFs, TableScheme};
 use crate::units::MIB;
@@ -210,4 +210,206 @@ fn unrelated_changes_are_kept() {
     let q = queue(&inv, &ops);
     assert_eq!(q.ops, ops.to_vec());
     assert_eq!(q.removed, 0);
+}
+
+fn stick_op(size: u64, start: Option<u64>) -> Operation {
+    Operation::ResizePartition {
+        disk: "disk4".into(),
+        partition: "disk4s1".into(),
+        offset: Some(MIB),
+        size,
+        new_start: start,
+    }
+}
+
+fn stick_table(scheme: TableScheme) -> Operation {
+    Operation::NewPartitionTable {
+        disk: "disk4".into(),
+        scheme,
+    }
+}
+
+/// The owner's case: a move-and-shrink of the NTFS partition on a USB
+/// stick, then a new partition table on the same disk. Only the table is
+/// left, so Apply never copies anything.
+#[test]
+fn a_new_table_after_a_queued_move_and_shrink_leaves_only_the_table() {
+    let inv = inv(vec![usb_stick()]);
+    let end = MIB + usb_stick().partitions[0].size;
+    let to = 2000 * MIB;
+    for scheme in [TableScheme::Gpt, TableScheme::Mbr] {
+        let q = queue(&inv, &[stick_op(end - to, Some(to)), stick_table(scheme)]);
+        assert_eq!(q.ops, vec![stick_table(scheme)]);
+        assert_eq!(q.removed, 1);
+        assert_eq!(
+            q.note.as_deref(),
+            Some("1 earlier change removed because it no longer has any effect. Undo brings it back.")
+        );
+    }
+    // Queued as a shrink and then a move, too.
+    let q = queue(
+        &inv,
+        &[
+            stick_op(5000 * MIB, None),
+            stick_op(5000 * MIB - 100 * MIB, Some(101 * MIB)),
+            stick_table(TableScheme::Mbr),
+        ],
+    );
+    assert_eq!(q.ops, vec![stick_table(TableScheme::Mbr)]);
+    // Even when the latest scan no longer has the partition's details (the
+    // move no longer plans): what a new table erases is gone either way.
+    let mut unread = usb_stick();
+    unread.partitions[0].resize_limits = None;
+    unread.partitions[0].details_need_admin = true;
+    let stale = crate::ops::tests::inv(vec![unread]);
+    let q = add(
+        &stale,
+        &[stick_op(end - to, Some(to))],
+        stick_table(TableScheme::Gpt),
+        RELEASE,
+    );
+    assert_eq!(q.ops, vec![stick_table(TableScheme::Gpt)]);
+    assert_eq!(q.removed, 1);
+    // A delete in that state is not certain, so nothing is dropped.
+    let del = Operation::DeletePartition {
+        disk: "disk4".into(),
+        partition: "disk4s1".into(),
+        offset: Some(MIB),
+    };
+    let q = add(&stale, &[stick_op(end - to, Some(to))], del, RELEASE);
+    assert_eq!(q.removed, 0);
+}
+
+#[test]
+fn a_new_table_keeps_what_comes_after_it_and_other_disks() {
+    let mut other = usb_stick();
+    other.partitions[0].resize_limits = Some(ResizeLimits {
+        min: 1_000_000_000,
+        max: other.partitions[0].size,
+    });
+    let inv = inv(vec![image_with_limits(), other]);
+    let at = trailing_free_offset();
+    let first = create(at, 100 * MIB, NewFs::Exfat, "GONE");
+    let stick = stick_op(5000 * MIB, None);
+    let after = Operation::CreatePartition {
+        disk: "disk5".into(),
+        offset: MIB,
+        size: 100 * MIB,
+        fs: NewFs::Exfat,
+        name: "NEW".into(),
+        start: None,
+    };
+    let q = queue(
+        &inv,
+        &[
+            first,
+            stick.clone(),
+            delete("disk5s2"),
+            new_table(TableScheme::Gpt),
+            after.clone(),
+        ],
+    );
+    assert_eq!(q.ops, vec![stick, new_table(TableScheme::Gpt), after]);
+}
+
+#[test]
+fn delete_removes_every_earlier_change_to_the_partition_in_any_order() {
+    let inv = image();
+    let repair = Operation::Repair {
+        disk: "disk5".into(),
+        partition: Some("disk5s3".into()),
+        offset: None,
+    };
+    let orders = [
+        vec![
+            repair.clone(),
+            resize("disk5s3", FAT_SIZE - 50 * MIB),
+            format("disk5s3", NewFs::Exfat, "X"),
+        ],
+        vec![format("disk5s3", NewFs::Fat32, "X"), repair.clone()],
+        vec![resize("disk5s3", FAT_SIZE - 50 * MIB), repair.clone()],
+    ];
+    for earlier in orders {
+        let n = earlier.len();
+        let mut ops = earlier;
+        ops.push(delete("disk5s3"));
+        let q = queue(&inv, &ops);
+        assert_eq!(q.ops, vec![delete("disk5s3")], "{ops:?}");
+        assert_eq!(q.removed, n);
+        assert!(q.note.unwrap().starts_with(&format!("{n} earlier change")));
+    }
+}
+
+#[test]
+fn a_second_format_replaces_the_first_with_other_changes_between() {
+    let inv = image();
+    let shrink = resize("disk5s3", FAT_SIZE - 50 * MIB);
+    let q = queue(
+        &inv,
+        &[
+            shrink.clone(),
+            format("disk5s3", NewFs::Exfat, "ONE"),
+            format("disk5s2", NewFs::Fat32, "OTHER"),
+            format("disk5s3", NewFs::Fat32, "TWO"),
+        ],
+    );
+    assert_eq!(
+        q.ops,
+        vec![
+            shrink,
+            format("disk5s2", NewFs::Fat32, "OTHER"),
+            format("disk5s3", NewFs::Fat32, "TWO"),
+        ]
+    );
+    assert_eq!(q.removed, 1);
+}
+
+#[test]
+fn resizes_with_other_changes_between_become_one() {
+    let inv = image();
+    let to = FAT_START - FAT_START % MIB + 100 * MIB;
+    let q = queue(
+        &inv,
+        &[
+            moved("disk5s3", FAT_SIZE, Some(to)),
+            format("disk5s2", NewFs::Fat32, "OTHER"),
+            resize("disk5s3", FAT_SIZE - 20 * MIB),
+            resize("disk5s3", FAT_SIZE - 30 * MIB),
+        ],
+    );
+    assert_eq!(
+        q.ops,
+        vec![
+            format("disk5s2", NewFs::Fat32, "OTHER"),
+            moved("disk5s3", FAT_SIZE - 30 * MIB, Some(to)),
+        ]
+    );
+    // Each add counts what it removed: the last one, one earlier change.
+    assert_eq!(q.removed, 1);
+    // Moved away and back again, size unchanged: nothing left of it.
+    let q = queue(
+        &inv,
+        &[
+            moved("disk5s3", FAT_SIZE, Some(to)),
+            moved("disk5s3", FAT_SIZE, Some(FAT_START)),
+        ],
+    );
+    assert!(q.ops.is_empty());
+    assert_eq!(q.removed, 1);
+}
+
+#[test]
+fn a_created_partition_before_a_new_table_leaves_with_it() {
+    let inv = image();
+    let at = trailing_free_offset();
+    let q = queue(
+        &inv,
+        &[
+            create(at, 100 * MIB, NewFs::Exfat, "A"),
+            create(at + 200 * MIB, 100 * MIB, NewFs::Fat32, "B"),
+            new_table(TableScheme::Mbr),
+        ],
+    );
+    assert_eq!(q.ops, vec![new_table(TableScheme::Mbr)]);
+    assert_eq!(q.removed, 2);
 }
