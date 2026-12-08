@@ -77,14 +77,16 @@ fn is_unmount(cmd: &ToolCommand) -> bool {
 
 fn lets_mount(cmd: &ToolCommand) -> bool {
     // HFS+ and APFS are resized while mounted; diskutil mounts them
-    // itself. Everything else (eraseVolume, deleteContainer, repairs)
-    // works on the unmounted partition, which stays unmounted.
+    // itself. `diskutil rename` only works on a mounted volume: a Rename
+    // step mounts it (`mount`), renames it and unmounts it again.
+    // Everything else (eraseVolume, deleteContainer, repairs) works on
+    // the unmounted partition, which stays unmounted.
     let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
     cmd.program == Program::Diskutil
         && cmd.writes
         && matches!(
             a[..],
-            ["resizeVolume", ..] | ["apfs", "resizeContainer", ..]
+            ["resizeVolume", ..] | ["apfs", "resizeContainer", ..] | ["mount", ..] | ["rename", ..]
         )
 }
 
@@ -166,14 +168,18 @@ fn preflight(ops: &[Operation], inv: &Inventory, allowed: &BTreeSet<String>) -> 
         if !allowed.contains(&d.id) {
             continue;
         }
+        let cmds = commands::for_operation(op, &d, &ops::current_layout(&d)).unwrap_or_default();
+        let unmounts = cmds.iter().any(is_unmount);
         let target = match op {
             Operation::ResizePartition { partition, .. }
             | Operation::DeletePartition { partition, .. }
             | Operation::FormatPartition { partition, .. } => Some(partition.clone()),
+            // A mounted volume is renamed as it is (diskutil), unless the
+            // rename unmounts it (NTFS).
+            Operation::RenamePartition { partition, .. } if unmounts => Some(partition.clone()),
             Operation::Repair { partition, .. } => partition.clone(),
             _ => None,
         };
-        let cmds = commands::for_operation(op, &d, &ops::current_layout(&d)).unwrap_or_default();
         let whole = cmds.iter().any(|c| {
             c.program == Program::Diskutil
                 && matches!(
@@ -351,6 +357,7 @@ pub fn run(
             Operation::ResizePartition { offset, .. }
             | Operation::DeletePartition { offset, .. }
             | Operation::FormatPartition { offset, .. }
+            | Operation::RenamePartition { offset, .. }
             | Operation::Repair { offset, .. } => *offset,
             Operation::NewPartitionTable { .. } => None,
         };

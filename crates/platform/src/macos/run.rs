@@ -9,8 +9,8 @@ use fusabit_core::{FsKind, Inventory, ResizeLimits};
 
 use super::plist_types::DiskutilInfo;
 use super::{
-    build_inventory, ids_needing_info, parse_hdiutil_info, parse_info, parse_list,
-    parse_resize_limits, Error,
+    apply_mount_table, build_inventory, ids_needing_info, parse_hdiutil_info, parse_info,
+    parse_list, parse_resize_limits, Error,
 };
 
 const DISKUTIL: &str = "/usr/sbin/diskutil";
@@ -114,6 +114,7 @@ fn discover_some(only: Option<&[String]>, limits: bool) -> Result<Inventory, Err
     }
     let infos = query_infos_in_parallel(&ids);
     let mut inventory = build_inventory(&list, &infos, &images);
+    with_mount_table(&mut inventory);
     if limits {
         add_resize_limits(&mut inventory);
     }
@@ -199,8 +200,19 @@ pub fn discover_quick() -> Result<Inventory, Error> {
         (list, images.join().unwrap_or_default())
     });
     let mut inventory = build_inventory(&list?, &HashMap::new(), &images);
+    with_mount_table(&mut inventory);
     inventory.details_pending = true;
     Ok(inventory)
+}
+
+/// The mount state of every partition and volume, from the kernel's mount
+/// table (when it can be read; otherwise what diskutil said stays).
+fn with_mount_table(inventory: &mut Inventory) {
+    if let Some(table) = super::mounts::mount_table() {
+        let table: Vec<(String, String, u64)> =
+            table.into_iter().map(|m| (m.from, m.on, m.free)).collect();
+        apply_mount_table(inventory, &table);
+    }
 }
 
 /// Attached disk images by whole-disk id. Failure only loses the names.

@@ -12,7 +12,7 @@ mod plist_types;
 #[cfg(target_os = "macos")]
 mod run;
 
-pub use assemble::{build_inventory, ids_needing_info};
+pub use assemble::{apply_mount_table, build_inventory, ids_needing_info};
 pub use plist_types::{
     parse_hdiutil_info, parse_info, parse_list, parse_resize_limits, DiskutilInfo, DiskutilList,
     HdiutilInfo,

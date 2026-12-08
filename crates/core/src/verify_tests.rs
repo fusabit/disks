@@ -308,3 +308,33 @@ fn partition_types_fit_their_file_systems() {
     assert!(!type_fits(FsKind::Apfs, Some("Apple_HFS")));
     assert!(!type_fits(FsKind::Ntfs, Some("Linux")));
 }
+
+#[test]
+fn a_renamed_partition_must_have_its_new_name() {
+    let mut p = part(
+        "disk4s1",
+        MIB,
+        SIZE - 2 * MIB,
+        "Microsoft Basic Data",
+        FsKind::Exfat,
+    );
+    p.volume_name = Some("OLD".into());
+    let before = disk(PartitionScheme::Gpt, vec![p]);
+    let want = expected(
+        &before,
+        Operation::RenamePartition {
+            disk: "disk4".into(),
+            partition: "disk4s1".into(),
+            offset: None,
+            name: "New, name".into(),
+        },
+    );
+    let none: RealFs = &|_| None;
+    assert_eq!(
+        verify_step(&want, &before, &before, none).unwrap_err(),
+        "the partition at 1.0 MB has the name “OLD” instead of the name “New, name”"
+    );
+    let mut after = before.clone();
+    after.partitions[0].volume_name = Some("New, name".into());
+    assert_eq!(verify_step(&want, &before, &after, none), Ok(()));
+}

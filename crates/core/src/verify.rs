@@ -7,7 +7,7 @@
 //! partitions the step created or formatted their file system (read from
 //! the partition's own first bytes, [`crate::probe::detect_fs`], not from
 //! what macOS last reported) and a partition type that fits it. Pure:
-//! the caller reads the disk.
+//! the caller reads the disk. A renamed partition must have its new name.
 
 use crate::model::{Disk, Partition};
 use crate::ops::{scheme_of, DiskPreview, RegionContent, SimScheme};
@@ -99,6 +99,25 @@ pub fn verify_step(
                 format_bytes(p.size),
                 format_bytes(r.size)
             ));
+        }
+        if let RegionContent::Existing { partition } = &r.content {
+            if let Some(rn) = expected.renames.iter().find(|x| &x.partition == partition) {
+                let got = p.label().unwrap_or("");
+                if got != rn.name {
+                    let named = |n: &str| {
+                        if n.is_empty() {
+                            "no name".to_string()
+                        } else {
+                            format!("the name “{n}”")
+                        }
+                    };
+                    return Err(format!(
+                        "the partition at {at} has {} instead of {}",
+                        named(got),
+                        named(&rn.name)
+                    ));
+                }
+            }
         }
         let Some(want) = what else { continue };
         let found = match real_fs(p) {

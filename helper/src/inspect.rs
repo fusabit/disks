@@ -57,8 +57,7 @@ pub fn apply_details(d: &mut Disk, details: &[PartitionDetails]) {
         p.free_space = p.free_space.or(x.free_space);
         p.resize_limits = x.resize_limits;
         p.details_need_admin = false;
-        p.display_name =
-            partition_display_name(p.volume_name.as_deref(), p.fs, p.apfs_container.is_some());
+        p.display_name = partition_display_name(p);
     }
 }
 

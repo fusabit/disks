@@ -1,8 +1,8 @@
 use super::*;
 use crate::model::ResizeLimits;
 use crate::ops::tests::{
-    create, delete, format, image_with_limits, inv, new_table, resize, trailing_free_offset,
-    usb_stick, RELEASE,
+    create, delete, format, image_with_limits, inv, new_table, rename, resize,
+    trailing_free_offset, usb_stick, RELEASE,
 };
 use crate::ops::{NewFs, TableScheme};
 use crate::units::MIB;
@@ -412,4 +412,40 @@ fn a_created_partition_before_a_new_table_leaves_with_it() {
     );
     assert_eq!(q.ops, vec![new_table(TableScheme::Mbr)]);
     assert_eq!(q.removed, 2);
+}
+
+#[test]
+fn renames_replace_each_other_and_go_when_the_name_comes_back() {
+    let i = image();
+    // A second rename replaces the first.
+    let q = queue(&i, &[rename("disk5s2", "One"), rename("disk5s2", "Two")]);
+    assert_eq!(q.ops, vec![rename("disk5s2", "Two")]);
+    assert_eq!(q.removed, 1);
+    // Back to the name it has: nothing is left.
+    let q = queue(
+        &i,
+        &[rename("disk5s2", "One"), rename("disk5s2", "Test exFAT")],
+    );
+    assert_eq!(q.ops, vec![]);
+    // Renames of other partitions stay.
+    let q = queue(&i, &[rename("disk5s2", "One"), rename("disk5s3", "TWO")]);
+    assert_eq!(q.ops.len(), 2);
+    // A format names the partition: an earlier rename goes; a delete takes
+    // everything earlier with it.
+    let q = queue(
+        &i,
+        &[
+            rename("disk5s2", "One"),
+            format("disk5s2", NewFs::Exfat, "X"),
+        ],
+    );
+    assert_eq!(q.ops, vec![format("disk5s2", NewFs::Exfat, "X")]);
+    let q = queue(&i, &[rename("disk5s3", "ONE"), delete("disk5s3")]);
+    assert_eq!(q.ops, vec![delete("disk5s3")]);
+    // A rename after a format stays (it names the new file system).
+    let q = queue(
+        &i,
+        &[format("disk5s2", NewFs::Exfat, "X"), rename("disk5s2", "Y")],
+    );
+    assert_eq!(q.ops.len(), 2);
 }

@@ -332,7 +332,7 @@ fn sizes_are_checked() {
     let free = DISK_SIZE - 33 * 512 - off;
     assert_eq!(
         err(&plan(&i, &[create(off, MIB, NewFs::Fat32, "A")], DEV)),
-        "FAT32 partitions must be at least 41.9 MB."
+        "FAT32 needs a partition of at least 41.9 MB; this one would have 1.0 MB."
     );
     let too_big = plan(&i, &[create(off, free, NewFs::Exfat, "A")], DEV);
     assert!(err(&too_big).starts_with("At most "), "{}", err(&too_big));
@@ -520,7 +520,7 @@ fn format_refuses_fat32_on_huge_partitions_and_efi() {
     let i = inv(vec![d]);
     assert_eq!(
         err(&plan(&i, &[format("disk5s3", NewFs::Fat32, "A")], DEV)),
-        "FAT32 partitions can be at most 2.2 TB; this one has 3.3 TB."
+        "FAT32 can be at most 2.2 TB (its sector count is 32 bits); this one has 3.3 TB. Choose exFAT for a partition this large."
     );
     assert_eq!(
         err(&plan(&i, &[format("disk5s2", NewFs::Exfat, "A")], DEV)),
@@ -1502,4 +1502,246 @@ fn edge_ranges_are_exactly_what_the_plan_accepts() {
     assert_edges_match_plan(&i);
     // The stick.
     assert_edges_match_plan(&inv(vec![usb_stick()]));
+}
+
+pub(crate) fn rename(p: &str, name: &str) -> Operation {
+    Operation::RenamePartition {
+        disk: "disk5".into(),
+        partition: p.into(),
+        offset: None,
+        name: name.into(),
+    }
+}
+
+#[test]
+fn every_file_system_can_be_made_with_its_own_tool() {
+    let i = inv(vec![test_image()]);
+    let off = trailing_free_offset();
+    let cmd = |fs, name: &str| {
+        let p = plan(&i, &[create(off, 100 * MIB, fs, name)], DEV);
+        assert_eq!(p.error, None, "{fs:?}");
+        p.steps[0].commands.clone()
+    };
+    assert_eq!(
+        cmd(NewFs::Fat16, "Old"),
+        vec![
+            "diskutil unmountDisk disk5",
+            "fusabit-write-table add disk5 GPT 1499463680 104857600 fat16 OLD",
+            "diskutil eraseVolume 'MS-DOS FAT16' OLD <partition at byte 1499463680>",
+        ]
+    );
+    let ext2 = cmd(NewFs::Ext2, "");
+    assert_eq!(
+        ext2[2],
+        "mke2fs -F -q -t ext2 -E 'lazy_itable_init=0' /dev/<partition at byte 1499463680>"
+    );
+    assert!(ext2[1].ends_with(" linux ''"), "{}", ext2[1]);
+    let ext3 = cmd(NewFs::Ext3, "Logs");
+    assert_eq!(
+        ext3[2],
+        "mke2fs -F -q -t ext3 -E 'lazy_itable_init=1,lazy_journal_init=1' -L Logs /dev/<partition at byte 1499463680>"
+    );
+    // Every file system has a label, a kind and is offered.
+    for fs in NewFs::ALL {
+        assert_eq!(NewFs::of_kind(fs.kind()), Some(fs));
+    }
+}
+
+#[test]
+fn size_limits_explain_what_fits() {
+    // FAT16: 8 MiB to 2 GiB, what diskutil formats.
+    assert_eq!(NewFs::Fat16.size_problem(8 * MIB), None);
+    assert_eq!(NewFs::Fat16.size_problem(2048 * MIB), None);
+    assert_eq!(
+        NewFs::Fat16.size_problem(3000 * MIB).unwrap(),
+        "FAT16 can be at most 2.1 GB (FAT16 can't address more); this one would have 3.1 GB. Choose FAT32 or exFAT for a partition this large."
+    );
+    assert_eq!(
+        NewFs::Fat16.size_problem(4 * MIB).unwrap(),
+        "FAT16 needs a partition of at least 8.4 MB; this one would have 4.2 MB."
+    );
+    let tib = 1024 * 1024 * MIB;
+    assert!(NewFs::Ext2
+        .size_problem(20 * tib)
+        .unwrap()
+        .contains("Choose ext4"));
+    assert!(NewFs::Ext3.size_problem(16 * tib).is_none());
+    assert!(NewFs::Ext4.size_problem(20 * tib).is_none());
+    // Format says it about the partition as it is.
+    let mut small = test_image();
+    small.partitions[2].size = 5 * MIB;
+    let i = inv(vec![small]);
+    assert_eq!(
+        err(&plan(&i, &[format("disk5s3", NewFs::Ext2, "")], DEV)),
+        "ext2 needs a partition of at least 16.8 MB; this one has 5.2 MB."
+    );
+    // A 3 GB free space can't take FAT16 at full size.
+    let mut d = test_image();
+    d.size = 8 * 1024 * MIB;
+    let i = inv(vec![d]);
+    let e = err(&plan(
+        &i,
+        &[create(trailing_free_offset(), 3000 * MIB, NewFs::Fat16, "")],
+        DEV,
+    ))
+    .to_string();
+    assert!(e.starts_with("FAT16 can be at most"), "{e}");
+}
+
+#[test]
+fn rename_names_follow_each_file_system_and_every_os() {
+    use FsKind::*;
+    // Characters that cause trouble on macOS, Windows or Linux.
+    for c in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|"] {
+        for fs in [Apfs, HfsPlus, Exfat, Fat32, Ntfs, Ext4] {
+            let e = rename_check(fs, &format!("A{c}B")).unwrap_err();
+            assert!(e.contains("cause problems"), "{fs:?} {c}: {e}");
+        }
+    }
+    assert!(rename_check(Exfat, "a\tb").is_err());
+    // Commas are fine, except where the file system refuses them (FAT).
+    assert_eq!(rename_check(Exfat, "a,b").unwrap(), "a,b");
+    assert_eq!(rename_check(Ntfs, "Data, old").unwrap(), "Data, old");
+    assert_eq!(rename_check(Ext3, "a,b").unwrap(), "a,b");
+    assert!(rename_check(Fat32, "A,B")
+        .unwrap_err()
+        .contains("no commas"));
+    // Each file system's own rules: FAT in upper case, lengths.
+    assert_eq!(rename_check(Fat16, "photos").unwrap(), "PHOTOS");
+    assert_eq!(rename_check(Fat12, "old").unwrap(), "OLD");
+    assert!(rename_check(Fat32, "TWELVE CHARS").is_err());
+    assert!(rename_check(Exfat, "twelve chars").is_err());
+    assert!(rename_check(Ext2, "seventeen letters").is_err());
+    assert!(rename_check(Ntfs, &"x".repeat(33)).is_err());
+    assert!(rename_check(Apfs, &"x".repeat(256)).is_err());
+    // Names: ext and NTFS can have none, diskutil needs one.
+    assert_eq!(rename_check(Ext4, "  ").unwrap(), "");
+    assert_eq!(rename_check(Ntfs, "").unwrap(), "");
+    assert_eq!(
+        rename_check(Exfat, "").unwrap_err(),
+        "exFAT partitions need a name."
+    );
+    assert!(rename_check(EfiSystem, "X").is_err());
+    assert!(rename_check(Unknown, "X").unwrap_err().contains("unknown"));
+    assert!(rename_check(Exfat, "disk3s1")
+        .unwrap_err()
+        .contains("identifier"));
+}
+
+#[test]
+fn rename_is_queued_and_uses_the_right_tool() {
+    let mut d = test_image();
+    d.partitions[2].mount_point = Some("/Volumes/TEST FAT32".into());
+    let mut ext = part(
+        "disk5s4",
+        trailing_free_offset(),
+        100 * MIB,
+        FsKind::Ext4,
+        "",
+    );
+    ext.volume_name = None;
+    ext.type_name = Some("Linux Filesystem".into());
+    let mut ntfs = part(
+        "disk5s5",
+        trailing_free_offset() + 100 * MIB,
+        100 * MIB,
+        FsKind::Ntfs,
+        "Win",
+    );
+    ntfs.mount_point = Some("/Volumes/Win".into());
+    d.partitions.extend([ext, ntfs]);
+    let i = inv(vec![d]);
+    let one = |op: Operation| {
+        let p = plan(&i, &[op], DEV);
+        assert_eq!(p.error, None);
+        (
+            p.steps[0].summary.clone(),
+            p.steps[0].commands.clone(),
+            p.previews[0].renames.clone(),
+        )
+    };
+    // Not mounted: mounted for diskutil rename, unmounted again.
+    let (summary, cmds, renames) = one(rename("disk5s2", "Backup, old"));
+    assert_eq!(
+        summary,
+        "disk5: rename partition Test exFAT to “Backup, old”"
+    );
+    assert_eq!(
+        cmds,
+        vec![
+            "diskutil mount disk5s2",
+            "diskutil rename disk5s2 'Backup, old'",
+            "diskutil unmount disk5s2",
+        ]
+    );
+    assert_eq!(
+        renames,
+        vec![RenamePreview {
+            partition: "disk5s2".into(),
+            name: "Backup, old".into()
+        }]
+    );
+    // Mounted: renamed as it is; FAT in upper case.
+    let (_, cmds, _) = one(rename("disk5s3", "camera"));
+    assert_eq!(cmds, vec!["diskutil rename disk5s3 CAMERA"]);
+    // ext: tune2fs -L; NTFS: unmounted, then ntfslabel.
+    let (summary, cmds, _) = one(rename("disk5s4", "linux"));
+    assert_eq!(summary, "disk5: rename partition ext4 (no name) to “linux”");
+    assert_eq!(cmds, vec!["tune2fs -L linux /dev/disk5s4"]);
+    let (summary, cmds, _) = one(rename("disk5s5", ""));
+    assert_eq!(summary, "disk5: remove the name of partition Win");
+    assert_eq!(
+        cmds,
+        vec!["diskutil unmount disk5s5", "ntfslabel /dev/disk5s5 ''"]
+    );
+    // The same name again is refused; APFS without volumes can't be renamed.
+    assert_eq!(
+        err(&plan(&i, &[rename("disk5s3", "test fat32")], DEV)),
+        "The partition is already named “TEST FAT32”."
+    );
+    assert!(err(&plan(&i, &[rename("disk5s1", "X")], DEV)).contains("no volume"));
+    // After a format, the new file system's rules apply.
+    let p = plan(
+        &i,
+        &[format("disk5s2", NewFs::Fat32, "A"), rename("disk5s2", "b")],
+        DEV,
+    );
+    assert_eq!(p.error, None);
+    assert_eq!(p.previews[0].renames[0].name, "B");
+    // A deleted partition can't be renamed.
+    assert!(err(&plan(&i, &[delete("disk5s2"), rename("disk5s2", "X")], DEV)).contains("removed"));
+}
+
+#[test]
+fn rename_of_an_apfs_container_renames_its_volume() {
+    let mut d = test_image();
+    d.partitions[0].apfs_container.as_mut().unwrap().volumes = vec![
+        crate::model::ApfsVolume {
+            id: "disk6s2".into(),
+            name: Some("Preboot".into()),
+            mount_point: None,
+            capacity_in_use: None,
+            os_internal: true,
+        },
+        crate::model::ApfsVolume {
+            id: "disk6s1".into(),
+            name: Some("Photos".into()),
+            mount_point: Some("/Volumes/Photos".into()),
+            capacity_in_use: None,
+            os_internal: false,
+        },
+    ];
+    let i = inv(vec![d]);
+    let p = plan(&i, &[rename("disk5s1", "Pictures: 2026")], DEV);
+    assert!(err(&p).contains("cause problems"));
+    let p = plan(&i, &[rename("disk5s1", "Pictures")], DEV);
+    assert_eq!(p.error, None);
+    assert_eq!(
+        p.steps[0].summary,
+        "disk5: rename partition Photos to “Pictures”"
+    );
+    assert_eq!(
+        p.steps[0].commands,
+        vec!["diskutil rename disk6s1 Pictures"]
+    );
 }

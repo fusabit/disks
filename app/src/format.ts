@@ -82,7 +82,7 @@ export function protectionSummary(reasons: ProtectionReason[]): { lines: string[
 }
 
 /** Shown for gaps between partitions; matches core's FsKind::Unallocated. */
-export const UNALLOCATED: FsKind = { key: "free", label: "Unallocated" };
+export const UNALLOCATED: FsKind = { key: "free", label: "Unallocated", mountable: false };
 
 export function bestUsedFor(kind: FsKey): string {
   switch (kind) {

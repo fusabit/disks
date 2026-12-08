@@ -98,9 +98,18 @@ fn enrich_with(inv: &mut Inventory, full: bool) {
                     .or_else(|| probe::is_ntfs(&start).then_some(FsKind::Ntfs))
                     .or_else(|| probe::parse_fat(&start).map(|f| f.kind));
                 let Some(kind) = kind else { continue };
+                if kind == FsKind::Ntfs {
+                    // Its name as the volume holds it, for a Rename step's
+                    // check and verification: macOS keeps reporting the
+                    // name it read before (or none).
+                    let id = d.partitions[i].id.clone();
+                    if let Some(out) = query(Some(commands::ntfs_label(d, &id)), d) {
+                        d.partitions[i].volume_name = probe::parse_ntfs_label(&out);
+                    }
+                }
                 let p = &mut d.partitions[i];
                 p.fs = kind;
-                p.display_name = partition_display_name(p.volume_name.as_deref(), p.fs, false);
+                p.display_name = partition_display_name(p);
                 continue;
             }
             if let Some(info) = parse_ext(&start) {
@@ -115,8 +124,9 @@ fn enrich_with(inv: &mut Inventory, full: bool) {
             } else if probe::is_ntfs(&start) {
                 d.partitions[i].fs = FsKind::Ntfs;
                 let id = d.partitions[i].id.clone();
+                // The name the volume holds (None: it could not be read).
                 let label = query(Some(commands::ntfs_label(d, &id)), d)
-                    .and_then(|o| probe::parse_ntfs_label(&o));
+                    .map(|o| probe::parse_ntfs_label(&o));
                 let size = d.partitions[i].size;
                 let minimum = match d.partitions[i].free_space {
                     // Mounted by macOS (read-only): it reports the free
@@ -127,7 +137,11 @@ fn enrich_with(inv: &mut Inventory, full: bool) {
                         .map(|info| info.minimum),
                 };
                 let p = &mut d.partitions[i];
-                p.volume_name = p.volume_name.take().or(label);
+                // What the volume holds wins: macOS keeps reporting the
+                // name it read before a rename.
+                if let Some(label) = label {
+                    p.volume_name = label;
+                }
                 if let Some(min) = minimum {
                     p.free_space = p.free_space.or(Some(size.saturating_sub(min)));
                     p.resize_limits = Some(probe::limits(min, size));
@@ -151,7 +165,7 @@ fn enrich_with(inv: &mut Inventory, full: bool) {
                 continue;
             }
             let p = &mut d.partitions[i];
-            p.display_name = partition_display_name(p.volume_name.as_deref(), p.fs, false);
+            p.display_name = partition_display_name(p);
         }
         if !full {
             continue;

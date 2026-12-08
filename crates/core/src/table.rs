@@ -14,6 +14,8 @@ pub enum EntryKind {
     /// exFAT and NTFS: "basic data" (GPT), 0x07 (MBR).
     BasicData,
     Fat32,
+    /// FAT16: "basic data" (GPT), 0x0E (FAT16, LBA) on MBR.
+    Fat16,
     Apfs,
     HfsPlus,
     /// ext2/3/4: "Linux filesystem" (GPT), 0x83 (MBR).
@@ -25,6 +27,7 @@ impl EntryKind {
         match self {
             EntryKind::BasicData => "basic",
             EntryKind::Fat32 => "fat32",
+            EntryKind::Fat16 => "fat16",
             EntryKind::Apfs => "apfs",
             EntryKind::HfsPlus => "hfsplus",
             EntryKind::Linux => "linux",
@@ -35,6 +38,7 @@ impl EntryKind {
         Some(match s {
             "basic" => EntryKind::BasicData,
             "fat32" => EntryKind::Fat32,
+            "fat16" => EntryKind::Fat16,
             "apfs" => EntryKind::Apfs,
             "hfsplus" => EntryKind::HfsPlus,
             "linux" => EntryKind::Linux,
@@ -44,7 +48,9 @@ impl EntryKind {
 
     fn gpt_type(self) -> [u8; 16] {
         guid_le(match self {
-            EntryKind::BasicData | EntryKind::Fat32 => "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7",
+            EntryKind::BasicData | EntryKind::Fat32 | EntryKind::Fat16 => {
+                "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
+            }
             EntryKind::Apfs => "7C3457EF-0000-11AA-AA11-00306543ECAC",
             EntryKind::HfsPlus => "48465300-0000-11AA-AA11-00306543ECAC",
             EntryKind::Linux => "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
@@ -56,6 +62,7 @@ impl EntryKind {
         match self {
             EntryKind::BasicData => Some(0x07),
             EntryKind::Fat32 => Some(0x0C),
+            EntryKind::Fat16 => Some(0x0E),
             EntryKind::HfsPlus => Some(0xAF),
             EntryKind::Linux => Some(0x83),
             // APFS needs GPT (macOS refuses it on MBR).

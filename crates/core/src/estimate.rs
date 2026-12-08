@@ -95,6 +95,8 @@ pub fn step(op: &Operation, d: &Disk) -> Estimate {
     match op {
         Operation::NewPartitionTable { .. } => Estimate::secs(1.0, 5.0),
         Operation::DeletePartition { .. } => Estimate::secs(1.0, 5.0),
+        // A mount, the rename and an unmount at most.
+        Operation::RenamePartition { .. } => Estimate::secs(1.0, 10.0),
         Operation::CreatePartition { fs, size, .. } => made(d, *fs, *size),
         Operation::FormatPartition { fs, partition, .. } => {
             made(d, *fs, part(partition).map_or(0, |p| p.size))

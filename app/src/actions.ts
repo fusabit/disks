@@ -5,7 +5,7 @@
 import { api, onProgress, type Progress } from "./api";
 import { h } from "./dom";
 import { diskTitle, formatBytes } from "./format";
-import type { CheckItem, CheckStatus, Disk, FsKey, Inventory, NewFs, Operation, Partition, PendingMove, Plan, ResizeInfo, TableScheme } from "./types";
+import type { CheckItem, CheckStatus, Disk, FsKey, FsKind, Inventory, NewFs, Operation, Partition, PendingMove, Plan, ResizeInfo, TableScheme } from "./types";
 import { openDialog, type Dialog } from "./ui";
 
 const MIB = 1024 * 1024;
@@ -51,7 +51,7 @@ function nameField(initial: string, getFs: () => NewFs): { input: HTMLInputEleme
     void api.checkName(fs, input.value).then((r) => {
       if (mine !== seq) return;
       const typed = input.value.trim();
-      input.placeholder = fs === "ext4" || fs === "ntfs" ? "Optional" : "Optional (default name)";
+      input.placeholder = NO_DEFAULT_NAME.includes(fs) ? "Optional" : "Optional (default name)";
       input.classList.toggle("invalid", !!r.error);
       note.className = `field-help name-note${r.error ? " form-error" : ""}`;
       if (r.error) note.textContent = r.error;
@@ -117,14 +117,23 @@ export function newTableDialog(d: Disk, partitions: number, submit: Submit<Table
 
 // ---------------------------------------------------------------- new partition
 
+/** Every file system New Partition and Format offer, in core's order
+ *  (`NewFs::ALL`). The help says what each is for; the sizes come from
+ *  core (`fsLimitText`). */
 const FS_OPTIONS: { value: NewFs; label: string; help: string }[] = [
   { value: "apfs", label: "APFS", help: "Macs only. Needs a GPT partition table." },
   { value: "exfat", label: "exFAT", help: "Mac, Windows and Linux; files of any size." },
   { value: "fat32", label: "FAT32", help: "Works almost everywhere; files under 4 GB. Name: up to 11 capital letters." },
+  { value: "fat16", label: "FAT16", help: "Old devices, cameras and small cards; files under 2 GB. Name: up to 11 capital letters." },
   { value: "hfsPlus", label: "HFS+", help: "Older Macs (Mac OS Extended, journaled). Name: up to 255 characters." },
-  { value: "ext4", label: "ext4", help: "Linux. macOS can't open it without extra software. Name: up to 16 characters." },
   { value: "ntfs", label: "NTFS", help: "Windows. macOS can read it but not write to it. Name: up to 32 characters." },
+  { value: "ext4", label: "ext4", help: "Linux. macOS can't open it without extra software. Name: up to 16 characters." },
+  { value: "ext3", label: "ext3", help: "Linux, older systems (journaled). macOS can't open it without extra software. Name: up to 16 characters." },
+  { value: "ext2", label: "ext2", help: "Linux, no journal: older systems and small flash media. macOS can't open it without extra software. Name: up to 16 characters." },
 ];
+
+/** File systems made without a name when the field is left empty. */
+const NO_DEFAULT_NAME: NewFs[] = ["ext4", "ext3", "ext2", "ntfs"];
 
 /** Colour class key of a new file system. */
 function fsKey(fs: NewFs): FsKey {
@@ -133,8 +142,39 @@ function fsKey(fs: NewFs): FsKey {
 
 const MB = 1e6;
 
-/** Smallest new partition per file system (as core checks). */
-export const minSizeFor = (f: NewFs): number => ({ apfs: 64, fat32: 40, exfat: 8, hfsPlus: 16, ext4: 16, ntfs: 16 })[f] * MIB;
+/** Partition sizes each file system takes, from core (`new_fs_limits`),
+ *  loaded once at startup. Core checks them again on every change. */
+const fsLimits = new Map<NewFs, { min: number; max: number | null }>();
+
+export async function loadFsLimits(): Promise<void> {
+  try {
+    for (const l of await api.fsLimits()) fsLimits.set(l.fs, { min: l.min, max: l.max });
+  } catch {
+    // Demo data in a plain browser: core checks nothing there anyway.
+  }
+}
+
+/** Smallest new partition per file system (core's `min_size`). */
+export const minSizeFor = (f: NewFs): number => fsLimits.get(f)?.min ?? 16 * MIB;
+/** Largest, or Infinity (core's `max_size`). */
+const maxSizeFor = (f: NewFs): number => fsLimits.get(f)?.max ?? Infinity;
+
+/** "Sizes: 8.4 MB to 2.1 GB." / "Sizes: from 16.8 MB." */
+function fsLimitText(f: NewFs): string {
+  const max = maxSizeFor(f);
+  return Number.isFinite(max) ? `Sizes: ${formatBytes(minSizeFor(f))} to ${formatBytes(max)}.` : `Sizes: from ${formatBytes(minSizeFor(f))}.`;
+}
+
+/** Marks the file-system buttons whose sizes don't fit `size` (they stay
+ *  selectable; core then says why). */
+function markFits(group: HTMLElement, size: number): void {
+  for (const b of group.querySelectorAll<HTMLButtonElement>("button[data-value]")) {
+    const f = b.dataset.value as NewFs;
+    const fits = size >= minSizeFor(f) && size <= maxSizeFor(f);
+    b.classList.toggle("no-fit", !fits);
+    b.title = fits ? "" : `${b.textContent}: ${fsLimitText(f)}`;
+  }
+}
 
 /** 1, 2 or 5 × 10ⁿ MB (decimal, like the sizes shown), about 1/200 of the range. */
 /** One label above a size bar: its text and where its segment ends (in %
@@ -195,7 +235,10 @@ export function newPartitionDialog(opts: {
 }): void {
   const { disk: d, free } = opts;
   let fs: NewFs = "exfat";
-  const maxFor = (f: NewFs) => Math.max(0, Math.min(Math.floor((free.size - MIB) / MIB) * MIB, f === "fat32" ? 2 * 1024 ** 4 : Infinity));
+  /** The whole free space: the bar's range. Sizes a file system can't
+   *  take stay reachable, and core's check says why. */
+  const room = Math.max(0, Math.floor((free.size - MIB) / MIB) * MIB);
+  const maxFor = (_f: NewFs) => room;
   const minFor = minSizeFor;
   let size = maxFor(fs);
   let name = "";
@@ -251,6 +294,7 @@ export function newPartitionDialog(opts: {
     size = bytes >= max ? max : Math.max(0, Math.floor(bytes / MB) * MB);
     if (!fromTyping) showSize();
     drawBar();
+    markFits(fsGroup, size);
     validate();
   }
 
@@ -313,19 +357,30 @@ export function newPartitionDialog(opts: {
   };
 
   const setFs = (v: NewFs) => {
-    const wasMax = size >= maxFor(fs);
+    const wasMax = size >= maxFor(fs) || size >= maxSizeFor(fs);
     fs = v;
-    fsHelp.textContent = FS_OPTIONS.find((o) => o.value === v)!.help;
+    const help = `${FS_OPTIONS.find((o) => o.value === v)!.help} ${fsLimitText(v)}`;
+    // A size that was "as large as possible" follows the new file
+    // system's own largest size, and says so.
+    const fsMax = maxSizeFor(v);
+    if (wasMax && fsMax < room) {
+      fsHelp.textContent = `${help} The size was set to its largest, ${formatBytes(fsMax)}.`;
+      nameFld.refresh();
+      setSize(Math.floor(fsMax / MIB) * MIB);
+      return;
+    }
+    fsHelp.textContent = help;
     nameFld.refresh();
     setSize(wasMax ? maxFor(fs) : size);
   };
+  const fsGroup = segmented("File system", FS_OPTIONS, fs, setFs);
 
   dialog = openDialog({
     title: "New Partition",
     wide: true,
     body: [
       h("p", { class: "muted small" }, `In ${formatBytes(free.size)} of free space on ${diskTitle(d)}.`),
-      field("File system", segmented("File system", FS_OPTIONS, fs, setFs), fsHelp),
+      field("File system", fsGroup, fsHelp),
       nameFld.el,
       field("Size", h("div", { class: "size-row" }, sizeInput, unitSelect), "Type a size, or drag the edge in the bar below."),
       labels,
@@ -412,7 +467,17 @@ export function formatDialog(opts: {
   submit: Submit<Operation>;
 }): void {
   const { disk: d, part } = opts;
-  const current: Partial<Record<FsKey, NewFs>> = { apfs: "apfs", exfat: "exfat", fat32: "fat32", hfsplus: "hfsPlus", ext4: "ext4", ntfs: "ntfs" };
+  const current: Partial<Record<FsKey, NewFs>> = {
+    apfs: "apfs",
+    exfat: "exfat",
+    fat32: "fat32",
+    fat16: "fat16",
+    hfsplus: "hfsPlus",
+    ext4: "ext4",
+    ext3: "ext3",
+    ext2: "ext2",
+    ntfs: "ntfs",
+  };
   let fs: NewFs = current[part.fs.key] ?? "exfat";
   if (fs === "apfs" && d.scheme.kind === "mbr") fs = "exfat";
   let name = part.volumeName ?? "";
@@ -427,10 +492,12 @@ export function formatDialog(opts: {
 
   const setFs = (v: NewFs) => {
     fs = v;
-    fsHelp.textContent = FS_OPTIONS.find((o) => o.value === v)!.help;
+    fsHelp.textContent = `${FS_OPTIONS.find((o) => o.value === v)!.help} ${fsLimitText(v)}`;
     nameFld.refresh();
     check.run();
   };
+  const fsGroup = segmented("File system", FS_OPTIONS, fs, setFs);
+  markFits(fsGroup, opts.size);
   nameInput.addEventListener("input", () => {
     name = nameInput.value;
     check.run();
@@ -441,7 +508,7 @@ export function formatDialog(opts: {
     wide: true,
     body: [
       h("p", { class: "muted small" }, `${part.displayName} · ${part.fs.label} · ${formatBytes(opts.size)} on ${diskTitle(d)}.`),
-      field("New file system", segmented("File system", FS_OPTIONS, fs, setFs), fsHelp),
+      field("New file system", fsGroup, fsHelp),
       nameFld.el,
       h("div", { class: "notice warn-box", role: "note" }, h("strong", {}, "All data on this partition will be erased."), h("p", {}, "The partition keeps its place and size; everything stored on it is lost when you press Apply.")),
       summary,
@@ -471,6 +538,91 @@ export function formatDialog(opts: {
   setFs(fs);
   nameInput.focus();
   nameInput.select();
+}
+
+// ---------------------------------------------------------------- rename
+
+/** Rename…: a new name for the partition's file system, nothing else
+ *  changes. The name is checked live by core (`rename_check`): the file
+ *  system's own rules plus characters that cause problems on macOS,
+ *  Windows or Linux. Only queued. */
+export function renameDialog(opts: {
+  disk: Disk;
+  part: Partition;
+  fs: FsKind;
+  current: string;
+  tryOp: (op: Operation) => Promise<Plan>;
+  submit: Submit<Operation>;
+}): void {
+  const { disk: d, part, fs } = opts;
+  const canBeEmpty = ["ext2", "ext3", "ext4", "ntfs"].includes(fs.key);
+  const input = h("input", { type: "text", class: "input", value: opts.current, spellcheck: "false", autocomplete: "off", "aria-label": "New name" }) as HTMLInputElement;
+  input.placeholder = canBeEmpty ? "No name" : "";
+  const note = h("div", { class: "field-help name-note", "aria-live": "polite" });
+  const summary = h("p", { class: "summary-line", "aria-live": "polite" });
+  const op = (): Operation => ({ kind: "renamePartition", disk: d.id, partition: part.id, offset: part.offset, name: input.value });
+  let dialog: Dialog | undefined;
+  const check = liveCheck(summary, "Add to Queue", () => dialog, () => opts.tryOp(op()));
+  let seq = 0;
+  const refresh = () => {
+    const mine = ++seq;
+    void api.checkRename(fs.key, input.value).then((r) => {
+      if (mine !== seq) return;
+      const typed = input.value.trim();
+      input.classList.toggle("invalid", !!r.error);
+      note.className = `field-help name-note${r.error ? " form-error" : ""}`;
+      if (r.error) note.textContent = r.error;
+      else if (typed === "") note.textContent = "Left empty: the partition gets no name.";
+      else if (r.effective !== typed) note.textContent = `It will be saved as “${r.effective}”.`;
+      else note.textContent = "";
+    });
+    check.run();
+  };
+  input.addEventListener("input", refresh);
+  const rules: Partial<Record<FsKey, string>> = {
+    apfs: "APFS: up to 255 characters.",
+    hfsplus: "HFS+: up to 255 characters.",
+    exfat: "exFAT: up to 11 characters.",
+    fat32: "FAT32: up to 11 letters A–Z, digits and a few signs; stored in capitals.",
+    fat16: "FAT16: up to 11 letters A–Z, digits and a few signs; stored in capitals.",
+    fat12: "FAT12: up to 11 letters A–Z, digits and a few signs; stored in capitals.",
+    ntfs: "NTFS: up to 32 characters; may be empty.",
+    ext2: "ext2: up to 16 bytes; may be empty.",
+    ext3: "ext3: up to 16 bytes; may be empty.",
+    ext4: "ext4: up to 16 bytes; may be empty.",
+  };
+  dialog = openDialog({
+    title: "Rename Partition",
+    body: [
+      h("p", { class: "muted small" }, `${part.displayName} · ${fs.label} · ${formatBytes(part.size)} on ${diskTitle(d)}.`),
+      field("New name", input, note),
+      h("p", { class: "field-help" }, `${rules[fs.key] ?? ""} Not allowed anywhere: \\ / : * ? " < > | and control characters.`),
+      h("p", { class: "muted small" }, "Only the name changes; the data stays. The change is only queued. Nothing is written until you press Apply and confirm."),
+      summary,
+    ],
+    buttons: [
+      { label: "Cancel" },
+      {
+        label: "Add to Queue",
+        kind: "primary",
+        disabled: true,
+        action: async () => {
+          if (!(await check.now())) return false;
+          const err = await opts.submit(op());
+          if (err) {
+            summary.className = "summary-line form-error";
+            summary.textContent = err;
+            return false;
+          }
+          return undefined;
+        },
+      },
+    ],
+  });
+  submitOnEnter(input, () => dialog, "Add to Queue", () => {}, check);
+  refresh();
+  input.focus();
+  input.select();
 }
 
 // ---------------------------------------------------------------- resize

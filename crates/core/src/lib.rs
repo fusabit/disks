@@ -17,6 +17,6 @@ pub mod table;
 pub mod units;
 pub mod verify;
 
-pub use fs_kind::{partition_display_name, FsKind};
+pub use fs_kind::{partition_display_name, FsKind, NO_NAME};
 pub use model::*;
 pub use safety::{assess, Protection, ProtectionReason};

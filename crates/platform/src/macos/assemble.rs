@@ -112,15 +112,14 @@ fn new_partition(
     apfs_container: Option<ApfsContainer>,
 ) -> Partition {
     let fs = FsKind::classify(type_name.as_deref(), filesystem.as_deref());
-    let display_name = partition_display_name(volume_name.as_deref(), fs, apfs_container.is_some());
-    Partition {
+    let mut p = Partition {
         id,
         offset,
         size,
         type_name,
         filesystem,
         fs,
-        display_name,
+        display_name: String::new(),
         volume_name,
         mount_point,
         free_space,
@@ -128,7 +127,9 @@ fn new_partition(
         resize_limits: None,
         details_need_admin: false,
         has_files: None,
-    }
+    };
+    p.display_name = partition_display_name(&p);
+    p
 }
 
 /// Combine `diskutil list` with per-device `diskutil info` results.
@@ -192,11 +193,19 @@ pub fn build_inventory(
             .collect();
 
         // `diskutil list` leaves the content empty for a GPT without
-        // partitions; `diskutil info` still names it.
+        // partitions, or even names another scheme for it
+        // ("Apple_partition_scheme" for a GPT just written on a disk image,
+        // seen after FAT16 was on it); `diskutil info` names the table that
+        // is there. With partitions, the list's content is used.
+        let list_content = non_empty(&entry.content);
+        let info_content = info.and_then(|i| non_empty(&i.content));
         let mut scheme = scheme_from_content(
-            non_empty(&entry.content)
-                .or_else(|| info.and_then(|i| non_empty(&i.content)))
-                .as_deref(),
+            if partitions.is_empty() {
+                info_content.or(list_content)
+            } else {
+                list_content.or(info_content)
+            }
+            .as_deref(),
         );
         // A file system directly on the whole disk (no partition table).
         let whole_disk_volume = non_empty(&entry.volume_name).is_some()
@@ -270,5 +279,50 @@ pub fn build_inventory(
         disks,
         unattached_containers,
         details_pending: false,
+    }
+}
+
+/// Whether the device node `from` ("/dev/disk4s1", or a snapshot of it,
+/// "/dev/disk4s1s1") is the device `id` ("disk4s1").
+fn mounted_from(from: &str, id: &str) -> bool {
+    let Some(rest) = from.strip_prefix("/dev/").and_then(|d| d.strip_prefix(id)) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .strip_prefix('s')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Takes the mount state of every partition and APFS volume from the
+/// kernel's mount table: `(device node, mount point, free bytes)`.
+/// `diskutil` does not always report it (an exFAT volume it had not
+/// probed again), and the kernel's table is right for every file system.
+/// A mount point the table does not have is gone; free space is filled in
+/// where it was unknown. Pure; the caller reads the table.
+pub fn apply_mount_table(inv: &mut Inventory, table: &[(String, String, u64)]) {
+    let find = |id: &str| table.iter().find(|(from, _, _)| mounted_from(from, id));
+    for d in &mut inv.disks {
+        for p in &mut d.partitions {
+            match &mut p.apfs_container {
+                Some(c) => {
+                    for v in &mut c.volumes {
+                        v.mount_point = find(&v.id).map(|(_, on, _)| on.clone());
+                    }
+                }
+                None => match find(&p.id) {
+                    Some((_, on, free)) => {
+                        p.mount_point = Some(on.clone());
+                        p.free_space = p.free_space.or(Some((*free).min(p.size)));
+                    }
+                    None => p.mount_point = None,
+                },
+            }
+        }
+    }
+    for c in &mut inv.unattached_containers {
+        for v in &mut c.volumes {
+            v.mount_point = find(&v.id).map(|(_, on, _)| on.clone());
+        }
     }
 }

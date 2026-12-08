@@ -98,6 +98,23 @@ impl FsKind {
         }
     }
 
+    /// Whether macOS can mount this file system (NTFS read-only). ext,
+    /// btrfs, xfs and swap it can't, nor what it does not recognise.
+    pub fn mountable(self) -> bool {
+        matches!(
+            self,
+            FsKind::Apfs
+                | FsKind::HfsPlus
+                | FsKind::Ntfs
+                | FsKind::Exfat
+                | FsKind::Fat32
+                | FsKind::Fat16
+                | FsKind::Fat12
+                | FsKind::EfiSystem
+                | FsKind::Recovery
+        )
+    }
+
     /// The kind with this [`FsKind::key`].
     pub fn from_key(key: &str) -> Option<FsKind> {
         FsKind::ALL.iter().copied().find(|k| k.key() == key)
@@ -206,34 +223,28 @@ fn from_type(ty: &str) -> Option<FsKind> {
     Some(kind)
 }
 
-/// Serialised as `{ "key": "fat32", "label": "FAT32" }` so the UI gets the
-/// label from here and never builds its own.
+/// Serialised as `{ "key": "fat32", "label": "FAT32", "mountable": true }`
+/// so the UI gets the label (and what macOS can mount) from here and never
+/// builds its own.
 impl Serialize for FsKind {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut s = serializer.serialize_struct("FsKind", 2)?;
+        let mut s = serializer.serialize_struct("FsKind", 3)?;
         s.serialize_field("key", self.key())?;
         s.serialize_field("label", self.label())?;
+        s.serialize_field("mountable", &self.mountable())?;
         s.end()
     }
 }
 
-/// The name shown first for a partition: its volume name, or a neutral
-/// description when it has none (e.g. "APFS container").
-pub fn partition_display_name(
-    volume_name: Option<&str>,
-    kind: FsKind,
-    is_apfs_container: bool,
-) -> String {
-    if let Some(name) = volume_name.map(str::trim).filter(|n| !n.is_empty()) {
-        return name.to_string();
-    }
-    match (kind, is_apfs_container) {
-        (FsKind::Recovery, true) => "Recovery container".into(),
-        (_, true) => "APFS container".into(),
-        (FsKind::EfiSystem | FsKind::Recovery, false) => kind.label().into(),
-        (FsKind::Unknown, false) => "Unknown partition".into(),
-        (kind, false) => format!("{} partition", kind.label()),
-    }
+/// Shown for a partition without a name, whatever its file system.
+pub const NO_NAME: &str = "No name";
+
+/// The name shown first for a partition: its own name
+/// ([`crate::Partition::label`]: the volume label, or an APFS container's
+/// volume name), or "No name" for every file system.
+pub fn partition_display_name(p: &crate::Partition) -> String {
+    p.label()
+        .map_or_else(|| NO_NAME.to_string(), str::to_string)
 }
 
 #[cfg(test)]
@@ -328,28 +339,68 @@ mod tests {
     #[test]
     fn serialises_key_and_label() {
         let json = serde_json::to_string(&Fat32).unwrap();
-        assert_eq!(json, r#"{"key":"fat32","label":"FAT32"}"#);
+        assert_eq!(json, r#"{"key":"fat32","label":"FAT32","mountable":true}"#);
+        assert!(!Ext4.mountable() && !Unknown.mountable() && !LinuxSwap.mountable());
+        assert!(Exfat.mountable() && Ntfs.mountable() && Fat16.mountable());
     }
 
     #[test]
     fn display_names() {
+        use crate::{ApfsContainer, ApfsVolume, Partition};
+        let part = |fs, name: Option<&str>| Partition {
+            id: "disk9s1".into(),
+            offset: None,
+            size: 1,
+            type_name: None,
+            filesystem: None,
+            fs,
+            display_name: String::new(),
+            volume_name: name.map(Into::into),
+            mount_point: None,
+            free_space: None,
+            apfs_container: None,
+            resize_limits: None,
+            details_need_admin: false,
+            has_files: None,
+        };
         assert_eq!(
-            partition_display_name(Some("BACKUP"), Exfat, false),
+            partition_display_name(&part(Exfat, Some("BACKUP"))),
             "BACKUP"
         );
+        // Every file system without a name: "No name", never "NTFS partition".
+        for kind in [Exfat, Ntfs, Ext4, Fat32, Unknown, EfiSystem, HfsPlus] {
+            assert_eq!(partition_display_name(&part(kind, None)), NO_NAME);
+            assert_eq!(partition_display_name(&part(kind, Some("  "))), NO_NAME);
+        }
         assert_eq!(
-            partition_display_name(Some("  "), Exfat, false),
-            "exFAT partition"
+            partition_display_name(&part(Fat32, Some("NO NAME"))),
+            NO_NAME
         );
-        assert_eq!(partition_display_name(None, Apfs, true), "APFS container");
         assert_eq!(
-            partition_display_name(None, Recovery, true),
-            "Recovery container"
+            partition_display_name(&part(Ntfs, Some("NO NAME"))),
+            "NO NAME"
         );
-        assert_eq!(partition_display_name(None, EfiSystem, false), "EFI System");
-        assert_eq!(
-            partition_display_name(None, Unknown, false),
-            "Unknown partition"
-        );
+        // APFS: the first volume that is not macOS's own.
+        let vol = |id: &str, name: &str, internal| ApfsVolume {
+            id: id.into(),
+            name: Some(name.into()),
+            mount_point: None,
+            capacity_in_use: None,
+            os_internal: internal,
+        };
+        let mut apfs = part(Apfs, None);
+        apfs.apfs_container = Some(ApfsContainer {
+            id: "disk10".into(),
+            size: 1,
+            physical_stores: vec!["disk9s1".into()],
+            volumes: vec![
+                vol("disk10s2", "Preboot", true),
+                vol("disk10s1", "Photos", false),
+            ],
+        });
+        assert_eq!(partition_display_name(&apfs), "Photos");
+        assert_eq!(apfs.renamable_volume().unwrap().id, "disk10s1");
+        apfs.apfs_container.as_mut().unwrap().volumes.clear();
+        assert_eq!(partition_display_name(&apfs), NO_NAME);
     }
 }

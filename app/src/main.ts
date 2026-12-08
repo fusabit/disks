@@ -11,7 +11,7 @@ import { h } from "./dom";
 import { bestUsedFor, diskTitle, formatBytes, locationLabel, protectionSummary, schemeLabel, UNALLOCATED } from "./format";
 import { icon } from "./icons";
 import { runIntro } from "./logo";
-import { applyChanges, canMoveAtAll, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, mountNow, newPartitionDialog, newTableDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
+import { applyChanges, canMoveAtAll, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, loadFsLimits, mountNow, newPartitionDialog, newTableDialog, renameDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
 import { initTheme, themeSwitch } from "./theme";
 import { attachTooltip } from "./tooltip";
 import type { ApfsContainer, ApfsVolume, Disk, DiskPreview, FsKey, FsKind, Inventory, NewFs, Operation, Partition, PendingMove, Plan, ResizeInfo } from "./types";
@@ -67,6 +67,8 @@ const view = loadViewPrefs();
 // Theme first, so the first paint is right. Then start discovery and the
 // intro in parallel: the intro never waits for the disks.
 document.getElementById("theme-slot")!.replaceWith(themeSwitch(initTheme()));
+// Each file system's partition sizes, for New Partition and Format.
+void loadFsLimits();
 document.getElementById("view-slot")!.replaceWith(viewMenu(view, () => render()));
 refreshBtn.prepend(icon("refresh"));
 refreshBtn.addEventListener("click", () => void load());
@@ -329,8 +331,14 @@ interface Row {
   repair?: boolean;
   /** Queued format (fs and name show the new ones). */
   formatted?: boolean;
+  /** Queued rename (name shows the new one). */
+  renamed?: boolean;
   resized?: boolean;
 }
+
+/** Shown for a partition without a name, whatever its file system (as
+ *  core's `NO_NAME`). */
+const NO_NAME = "No name";
 
 /** Without a plan (demo, quick scan): the disk as it is, in order. */
 function localLayout(d: Disk): DiskPreview {
@@ -349,6 +357,7 @@ function localLayout(d: Disk): DiskPreview {
     deleted: [],
     repairs: [],
     formats: [],
+    renames: [],
     resized: [],
     resize: [],
     newPartitionBlocked: null,
@@ -375,20 +384,22 @@ function rowsOf(d: Disk): Row[] {
       const part = d.partitions.find((p) => p.id === c.partition);
       if (!part) continue;
       const fmt = pv.formats.find((f) => f.partition === part.id);
+      const rn = pv.renames.find((x) => x.partition === part.id);
       rows.push({
         key: part.id,
         kind: "existing",
         offset: r.offset,
         size: r.size,
         fs: fmt?.fs ?? part.fs,
-        name: fmt?.name ?? part.displayName,
+        name: rn ? rn.name || NO_NAME : fmt ? fmt.name || NO_NAME : part.displayName,
         part,
         repair: pv.repairs.includes(part.id),
         formatted: !!fmt,
+        renamed: !!rn,
         resized: pv.resized.includes(part.id),
       });
     } else if (c.kind === "new") {
-      rows.push({ key: `new:${c.step}`, kind: "new", offset: r.offset, size: r.size, fs: c.fs, name: c.name, step: c.step });
+      rows.push({ key: `new:${c.step}`, kind: "new", offset: r.offset, size: r.size, fs: c.fs, name: c.name || NO_NAME, step: c.step });
     } else if (visibleFree(d, r.size)) {
       const pending =
         pv.newTable !== null ||
@@ -505,6 +516,7 @@ function syncControls(): void {
       "partition.new": canChange && row?.kind === "free" && !previewOf(d!).newPartitionBlocked,
       "partition.delete": canChange && live,
       "partition.format": canChange && live,
+      "partition.rename": canChange && live && canRename(row),
       "partition.resize": canChange && live && canOfferResize(info),
       "partition.check": canCheck && row?.kind === "existing" && !isDeleted(d!, row.key),
       "partition.mount": canChange && !!row && canMount(row),
@@ -513,9 +525,20 @@ function syncControls(): void {
 }
 
 /** Mount and Unmount apply to partitions as they are now (not to queued
- *  new ones or free space). */
+ *  new ones or free space): Unmount whenever it is mounted, Mount for
+ *  every file system macOS can mount (core's `mountable`). */
 function canMount(row: Row): boolean {
-  return row.kind === "existing" && !!row.part && !["free", "swap"].includes(row.part.fs.key);
+  if (row.kind !== "existing" || !row.part) return false;
+  return mountPointsOf(row.part).length > 0 || row.part.fs.mountable;
+}
+
+/** File systems Rename knows (core's `rename_check`; FAT12 by FAT16's
+ *  rules). A partition only root can read is read first. */
+const RENAMABLE: FsKey[] = ["apfs", "hfsplus", "exfat", "fat32", "fat16", "fat12", "ntfs", "ext2", "ext3", "ext4"];
+
+function canRename(row: Row | null): boolean {
+  if (!row || row.kind !== "existing" || !row.part) return false;
+  return RENAMABLE.includes(row.fs.key) || (row.part.detailsNeedAdmin && row.part.fs.key === "unknown");
 }
 
 /** "Mount" or "Unmount", whichever applies; runs at once (no queue). */
@@ -642,6 +665,8 @@ function rowMenu(d: Disk, row: Row): MenuEntry[] {
         { header: row.name },
         ...lockedEntries(lock ?? checkLock),
         { label: "Format…", disabled: !!lock, onSelect: () => formatPartition(d, row) },
+        { label: "Rename…", disabled: !!lock || !canRename(row), onSelect: () => renamePartition(d, row) },
+        ...(!canRename(row) && !lock ? [{ note: `${row.fs.label} partitions can't be renamed.` }] : []),
         { label: "Resize…", disabled: !!lock || !info || !!noResize, onSelect: () => resizePartition(d, row) },
         ...(noResize && !lock ? [{ note: noResize }] : []),
         ...(info?.needsAdmin && !lock ? [{ note: "Asks for administrator rights to read the partition first." }] : []),
@@ -715,6 +740,47 @@ function formatPartition(d: Disk, row: Row): void {
   });
 }
 
+/** Rename… : a new name for the partition's file system, queued like
+ *  any other change. A partition only root can read (its file system is
+ *  not known yet) is read through the helper first. */
+function renamePartition(d: Disk, row: Row): void {
+  if (lockReason(d) || !row.part || !canRename(row)) return;
+  const part = row.part;
+  if (part.detailsNeedAdmin && part.fs.key === "unknown") {
+    void (async () => {
+      const fresh = await readDisk(d);
+      const p = fresh?.partitions.find((x) => x.offset === part.offset && x.size === part.size);
+      const r = fresh && p ? rowsOf(fresh).find((x) => x.kind === "existing" && x.key === p.id) : null;
+      if (!fresh || !r) return;
+      if (!canRename(r) || r.part?.fs.key === "unknown") {
+        alertDialog("Can't rename this partition", `${r.fs.label} partitions can't be renamed.`);
+        return;
+      }
+      renamePartition(fresh, r);
+    })();
+    return;
+  }
+  renameDialog({
+    disk: d,
+    part,
+    fs: row.fs,
+    current: currentName(d, part),
+    tryOp: tryOperation,
+    submit: (op) => enqueue(op, () => part.id),
+  });
+}
+
+/** The name a partition has after the queue: a queued rename's, a queued
+ *  format's, or its own ("" for none). */
+function currentName(d: Disk, part: Partition): string {
+  const pv = previewOf(d);
+  const rn = pv.renames.find((x) => x.partition === part.id);
+  const fmt = pv.formats.find((x) => x.partition === part.id);
+  if (rn) return rn.name;
+  if (fmt) return fmt.name;
+  return part.displayName === NO_NAME ? "" : part.displayName;
+}
+
 /** A resize (and move, with `start`) of a partition from where the queue
  *  leaves it. Core merges successive resizes of one partition into one
  *  from its place now to the final one (none if it ends where it was). */
@@ -755,7 +821,16 @@ function resizePartition(d: Disk, row: Row): void {
 }
 
 /** File systems "Recreate empty" can make again (core's NewFs). */
-const RECREATE: Partial<Record<FsKey, NewFs>> = { exfat: "exfat", fat32: "fat32", hfsplus: "hfsPlus", ext4: "ext4", ntfs: "ntfs" };
+const RECREATE: Partial<Record<FsKey, NewFs>> = {
+  exfat: "exfat",
+  fat32: "fat32",
+  fat16: "fat16",
+  hfsplus: "hfsPlus",
+  ext4: "ext4",
+  ext3: "ext3",
+  ext2: "ext2",
+  ntfs: "ntfs",
+};
 
 /** "Recreate empty" for a partition known to hold no files: delete it and
  *  create it again, same file system and name, at the new place and size. */
@@ -887,6 +962,9 @@ function onMenuItem(id: string): void {
       break;
     case "partition.format":
       if (row?.kind === "existing") formatPartition(d, row);
+      break;
+    case "partition.rename":
+      if (row?.kind === "existing" && canRename(row)) renamePartition(d, row);
       break;
     case "partition.resize":
       if (row?.kind === "existing") resizePartition(d, row);
@@ -1469,7 +1547,9 @@ function divider(
 function segment(d: Disk, row: Row, key: string | null): HTMLElement {
   const selected = row.key === key;
   const status = row.kind === "new" ? "new, pending" : row.pending ? "freed by a pending change" : "";
-  const label = [row.fs.label, row.kind === "free" ? "" : row.name, formatBytes(row.size), status].filter(Boolean).join(", ");
+  const mounts = row.kind === "existing" || row.kind === "deleted" ? mountPointsOf(row.part) : [];
+  const mounted = mounts.length ? `mounted at ${mounts.join(", ")}` : "";
+  const label = [row.fs.label, row.kind === "free" ? "" : row.name, formatBytes(row.size), mounted, status].filter(Boolean).join(", ");
   const classes = ["seg", `fs-${row.fs.key}`];
   if (selected) classes.push("selected");
   if (row.kind === "new") classes.push("new");
@@ -1496,10 +1576,12 @@ function segment(d: Disk, row: Row, key: string | null): HTMLElement {
       row.kind === "new" ? h("span", { class: "badge" }, "New") : null,
       row.repair ? h("span", { class: "badge" }, "Repair") : null,
       row.formatted ? h("span", { class: "badge" }, "Format") : null,
+      row.renamed ? h("span", { class: "badge" }, "Rename") : null,
       row.resized ? h("span", { class: "badge" }, "Resize") : null,
       mountedBadge(row, "badge mounted"),
     ),
     h("span", { class: "seg-size" }, ...sizeLine(row.size, row.kind === "free" ? "" : row.name)),
+    mountedIcon(row),
   );
 }
 
@@ -1559,6 +1641,7 @@ function renderDetails(d: Disk, key: string | null): HTMLElement {
   if (row.kind === "deleted") rows.push(["Status", pendingTag("Pending: deleted when you press Apply")]);
   else if (row.formatted) rows.push(["Status", pendingTag(`Pending: erased and formatted as ${row.fs.label} “${row.name}” when you press Apply`)]);
   else if (row.repair) rows.push(["Status", pendingTag("Pending: repaired when you press Apply")]);
+  if (row.renamed && !row.formatted) rows.push(["Rename", pendingTag(row.name === NO_NAME ? "Pending: its name is removed when you press Apply" : `Pending: renamed “${row.name}” when you press Apply`)]);
   if (row.resized) rows.push(["Resize", pendingTag(`Pending: ${row.size > p.size ? "grown" : "shrunk"} to ${formatBytes(row.size)} when you press Apply`)]);
   const info = row.kind === "existing" ? resizeInfoOf(d, p.id) : null;
   rows.push(
@@ -1578,7 +1661,7 @@ function renderDetails(d: Disk, key: string | null): HTMLElement {
     ["Partition type (raw)", p.typeName ? h("code", { class: "raw" }, p.typeName) : "—"],
     ["Best used for", bestUsedFor(p.fs.key)],
   );
-  return detailsCard(p.displayName, fsChip(p.fs), rows);
+  return detailsCard(row.kind === "existing" ? row.name : p.displayName, fsChip(p.fs), rows);
 }
 
 function pendingTag(text: string): HTMLElement {
@@ -1647,11 +1730,23 @@ function mountPointsOf(p: Partition | undefined): string[] {
   return points.filter((m): m is string => !!m);
 }
 
-/** "Mounted" marker for a partition that is mounted now (not for queued rows). */
+/** "Mounted" marker for a partition that is mounted now (not for queued
+ *  rows), for every file system. */
 function mountedBadge(row: Row, cls: string): HTMLElement | null {
   if (row.kind === "new" || row.kind === "free") return null;
   const points = mountPointsOf(row.part);
-  return points.length ? h("span", { class: cls, title: `Mounted at ${points.join(", ")}` }, "Mounted") : null;
+  return points.length ? attachTooltip(h("span", { class: cls }, "Mounted"), `Mounted at ${points.join(", ")}`) : null;
+}
+
+/** The compact form of "Mounted" in a map segment too narrow for the
+ *  badge (shown by CSS once `fitSegment` hides the badges): a small icon
+ *  with the same tooltip. */
+function mountedIcon(row: Row): HTMLElement | null {
+  if (row.kind === "new" || row.kind === "free") return null;
+  const points = mountPointsOf(row.part);
+  if (!points.length) return null;
+  const text = `Mounted at ${points.join(", ")}`;
+  return attachTooltip(h("span", { class: "seg-mounted", role: "img", "aria-label": text }, icon("mounted")), text);
 }
 
 function statusTags(row: Row): (HTMLElement | null)[] {
@@ -1661,6 +1756,7 @@ function statusTags(row: Row): (HTMLElement | null)[] {
     row.kind === "deleted" ? h("span", { class: "tag pending" }, "Delete") : null,
     row.repair ? h("span", { class: "tag pending" }, "Repair") : null,
     row.formatted ? h("span", { class: "tag pending" }, "Format") : null,
+    row.renamed ? h("span", { class: "tag pending" }, "Rename") : null,
     row.resized ? h("span", { class: "tag pending" }, "Resize") : null,
   ];
 }
@@ -1705,7 +1801,7 @@ function renderTable(d: Disk, key: string | null): HTMLElement {
               p ? h("code", {}, p.id) : h("span", { class: "muted" }, r.kind === "new" ? "new" : "—"),
               c ? h("span", { class: "container-link" }, " → container ", h("code", {}, c.id)) : null,
             ),
-            h("td", {}, r.kind === "new" ? r.name : (p?.volumeName ?? "—"), ...statusTags(r)),
+            h("td", {}, r.name, ...statusTags(r)),
             h("td", {}, r.fs.label),
             h("td", {}, p?.typeName ? h("code", { class: "raw" }, p.typeName) : "—"),
             h("td", {}, mount),

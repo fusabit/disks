@@ -221,6 +221,10 @@ code { font-family: var(--font-mono); font-size: 12px; }
   font-weight: 500;
 }
 .segmented button:hover { color: var(--text); }
+.segmented { flex-wrap: wrap; }
+/* A file system whose sizes don't fit (still selectable; core says why). */
+.segmented button.no-fit { opacity: 0.55; text-decoration: line-through; text-decoration-thickness: 1px; }
+.segmented button.no-fit[aria-checked="true"] { opacity: 1; }
 .segmented button[aria-checked="true"] {
   background: var(--surface);
   color: var(--text);
@@ -367,6 +371,23 @@ h3 { font-size: 16px; font-weight: 700; margin: 0; }
 .seg.fit-3 .seg-size { display: none; }
 .seg.fit-3, .seg.fit-4 { padding-left: 6px; padding-right: 6px; }
 .seg.fit-4 > * { display: none; }
+/* "Mounted" in a segment too narrow for the badge: a small icon in the
+   corner (centred when nothing else fits), with the same tooltip. */
+.seg { position: relative; }
+.seg-mounted {
+  display: none;
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 12px;
+  height: 12px;
+  color: var(--on-fs);
+  line-height: 0;
+}
+.seg-mounted svg { width: 12px; height: 12px; }
+.seg.fs-free .seg-mounted, .seg.fs-efi .seg-mounted, .seg.fs-recovery .seg-mounted, .seg.fs-unknown .seg-mounted { color: var(--text); }
+.seg.fit-1 .seg-mounted, .seg.fit-2 .seg-mounted, .seg.fit-3 .seg-mounted { display: block; }
+.seg.fit-4 > .seg-mounted { display: block; top: 50%; right: auto; left: 50%; transform: translate(-50%, -50%); }
 .seg.fs-free:hover { filter: none; border-color: var(--muted); }
 .seg.empty { cursor: default; flex-grow: 1; }
 

@@ -169,6 +169,46 @@ fn check_name(fs: ops::NewFs, name: String) -> NameCheck {
     }
 }
 
+/// Checks a new name for an existing partition whose file system has the
+/// key `fs` (`FsKind::key`) with core's rename rules. Pure.
+#[tauri::command]
+fn check_rename(fs: String, name: String) -> NameCheck {
+    let kind = fusabit_core::FsKind::from_key(&fs).unwrap_or(fusabit_core::FsKind::Unknown);
+    match ops::rename_check(kind, &name) {
+        Ok(effective) => NameCheck {
+            error: None,
+            effective,
+        },
+        Err(e) => NameCheck {
+            error: Some(e),
+            effective: String::new(),
+        },
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FsLimits {
+    fs: ops::NewFs,
+    min: u64,
+    /// `None`: no limit of its own.
+    max: Option<u64>,
+}
+
+/// Every file system New Partition and Format offer, in order, with the
+/// partition sizes it takes (core's limits). Pure.
+#[tauri::command]
+fn new_fs_limits() -> Vec<FsLimits> {
+    ops::NewFs::ALL
+        .iter()
+        .map(|&fs| FsLimits {
+            fs,
+            min: fs.min_size(),
+            max: (fs.max_size() != u64::MAX).then_some(fs.max_size()),
+        })
+        .collect()
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CheckResult {
@@ -934,6 +974,8 @@ pub fn run() {
             queue_add,
             queue_remove_created,
             check_name,
+            check_rename,
+            new_fs_limits,
             check_for_errors,
             inspect_disk,
             apply_operations,

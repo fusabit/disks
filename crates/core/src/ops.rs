@@ -31,71 +31,143 @@ impl TableScheme {
     }
 }
 
-/// File systems a new partition can get (for now).
+/// File systems a new partition can get (New Partition, Format).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NewFs {
     Apfs,
     Exfat,
     Fat32,
+    /// Made by `diskutil eraseVolume "MS-DOS FAT16"`.
+    Fat16,
     HfsPlus,
-    /// Made with the bundled e2fsprogs (`mke2fs`).
+    /// Made with the bundled e2fsprogs (`mke2fs -t ext4|ext3|ext2`).
     Ext4,
+    Ext3,
+    Ext2,
     /// Made with the bundled ntfs-3g tools (`mkntfs`).
     Ntfs,
 }
 
+/// 1 TiB.
+const TIB: u64 = 1024 * 1024 * MIB;
+
 impl NewFs {
+    /// Every file system we can make, in the order the dialogs offer them.
+    pub const ALL: [NewFs; 9] = [
+        NewFs::Apfs,
+        NewFs::Exfat,
+        NewFs::Fat32,
+        NewFs::Fat16,
+        NewFs::HfsPlus,
+        NewFs::Ntfs,
+        NewFs::Ext4,
+        NewFs::Ext3,
+        NewFs::Ext2,
+    ];
+
     pub fn kind(self) -> FsKind {
         match self {
             NewFs::Apfs => FsKind::Apfs,
             NewFs::Exfat => FsKind::Exfat,
             NewFs::Fat32 => FsKind::Fat32,
+            NewFs::Fat16 => FsKind::Fat16,
             NewFs::HfsPlus => FsKind::HfsPlus,
             NewFs::Ext4 => FsKind::Ext4,
+            NewFs::Ext3 => FsKind::Ext3,
+            NewFs::Ext2 => FsKind::Ext2,
             NewFs::Ntfs => FsKind::Ntfs,
         }
     }
 
-    /// True for the file systems our bundled tools make (not diskutil).
-    pub fn bundled(self) -> bool {
-        matches!(self, NewFs::Ext4 | NewFs::Ntfs)
+    /// The file system we make for this kind, if we can make it (FAT12 is
+    /// named by its rules: those of FAT16).
+    pub fn of_kind(kind: FsKind) -> Option<NewFs> {
+        Some(match kind {
+            FsKind::Apfs => NewFs::Apfs,
+            FsKind::Exfat => NewFs::Exfat,
+            FsKind::Fat32 => NewFs::Fat32,
+            FsKind::Fat16 => NewFs::Fat16,
+            FsKind::HfsPlus => NewFs::HfsPlus,
+            FsKind::Ext4 => NewFs::Ext4,
+            FsKind::Ext3 => NewFs::Ext3,
+            FsKind::Ext2 => NewFs::Ext2,
+            FsKind::Ntfs => NewFs::Ntfs,
+            _ => return None,
+        })
     }
 
-    /// Smallest partition we offer for this file system.
+    /// True for the file systems our bundled tools make (not diskutil).
+    pub fn bundled(self) -> bool {
+        matches!(self, NewFs::Ext4 | NewFs::Ext3 | NewFs::Ext2 | NewFs::Ntfs)
+    }
+
+    /// Smallest partition we offer for this file system (FAT16: the
+    /// smallest `diskutil` formats, tested on disk images).
     pub fn min_size(self) -> u64 {
         match self {
             NewFs::Apfs => 64 * MIB,
             NewFs::Exfat => 8 * MIB,
             NewFs::Fat32 => 40 * MIB,
+            NewFs::Fat16 => 8 * MIB,
             NewFs::HfsPlus => 16 * MIB,
-            NewFs::Ext4 => 16 * MIB,
+            NewFs::Ext4 | NewFs::Ext3 | NewFs::Ext2 => 16 * MIB,
             NewFs::Ntfs => 16 * MIB,
         }
     }
 
-    /// Largest partition for this file system (FAT32 is limited to 2 TiB
-    /// with 512-byte sectors).
+    /// Largest partition for this file system: FAT16 2 GiB (the largest
+    /// `diskutil` formats: 65,524 clusters of 32 KiB), FAT32 2 TiB (its
+    /// 32-bit sector count, 512-byte sectors), ext2/ext3 16 TiB (32-bit
+    /// block numbers, 4 KiB blocks; ext4 is made with 64-bit ones).
     pub fn max_size(self) -> u64 {
         match self {
-            NewFs::Fat32 => 2 * 1024 * 1024 * MIB,
+            NewFs::Fat16 => 2048 * MIB,
+            NewFs::Fat32 => 2 * TIB,
+            NewFs::Ext3 | NewFs::Ext2 => 16 * TIB,
             _ => u64::MAX,
         }
     }
 
+    /// Why a partition of `size` bytes can't get this file system, in
+    /// plain words with what to choose instead; `None` when it fits.
+    pub fn size_problem(self, size: u64) -> Option<String> {
+        let label = self.kind().label();
+        if size < self.min_size() {
+            return Some(format!(
+                "{label} needs a partition of at least {}; this one would have {}.",
+                format_bytes(self.min_size()),
+                format_bytes(size)
+            ));
+        }
+        if size > self.max_size() {
+            let (why, instead) = match self {
+                NewFs::Fat16 => ("FAT16 can't address more", "FAT32 or exFAT"),
+                NewFs::Fat32 => ("its sector count is 32 bits", "exFAT"),
+                _ => ("its block numbers are 32 bits", "ext4"),
+            };
+            return Some(format!(
+                "{label} can be at most {} ({why}); this one would have {}. Choose {instead} for a partition this large.",
+                format_bytes(self.max_size()),
+                format_bytes(size)
+            ));
+        }
+        None
+    }
+
     /// The name `diskutil` gets when the user leaves the name empty: the
-    /// macOS default for the file system. ext4 and NTFS (our own tools)
+    /// macOS default for the file system. ext and NTFS (our own tools)
     /// take no name at all, so their label stays empty.
     pub fn default_name(self) -> &'static str {
         match self {
-            NewFs::Fat32 => "UNTITLED",
-            NewFs::Ext4 | NewFs::Ntfs => "",
+            NewFs::Fat32 | NewFs::Fat16 => "UNTITLED",
+            NewFs::Ext4 | NewFs::Ext3 | NewFs::Ext2 | NewFs::Ntfs => "",
             _ => "Untitled",
         }
     }
 
     /// Checks a volume name and returns it as it will be written: an empty
-    /// name becomes [`NewFs::default_name`], FAT32 names are stored in upper
+    /// name becomes [`NewFs::default_name`], FAT names are stored in upper
     /// case. The rules are what `diskutil` accepts for each file system
     /// (tested on disk images, macOS 26): names it refuses are refused
     /// here, with the reason.
@@ -110,8 +182,14 @@ impl NewFs {
         if name.chars().any(char::is_control) {
             return Err("The name can't contain control characters.".into());
         }
+        if looks_like_device(name) {
+            return Err(format!(
+                "“{name}” looks like a disk identifier; choose another name."
+            ));
+        }
         let units = name.encode_utf16().count();
         let first_bad = |bad: &str| name.chars().find(|c| bad.contains(*c));
+        let label = self.kind().label();
         match self {
             // Everything but the length is allowed, ":" and "/" included.
             NewFs::Apfs if units > 255 => Err("APFS names can have at most 255 characters.".into()),
@@ -136,21 +214,21 @@ impl NewFs {
                     Ok(name.to_string())
                 }
             }
-            NewFs::Fat32 => {
+            NewFs::Fat32 | NewFs::Fat16 => {
                 let upper = name.to_uppercase();
                 let ok = |c: char| c.is_ascii_alphanumeric() || " _-!#$%&'()@^`{}~".contains(c);
                 if !upper.chars().all(ok) {
-                    Err("FAT32 names can only use the letters A–Z (no accents), digits, spaces and _ - ! # $ % & ' ( ) @ ^ ` { } ~.".into())
+                    Err(format!("{label} names can only use the letters A–Z (no accents), digits, spaces and _ - ! # $ % & ' ( ) @ ^ ` {{ }} ~ (no commas or periods)."))
                 } else if upper.chars().count() > 11 {
-                    Err("FAT32 names can have at most 11 characters.".into())
+                    Err(format!("{label} names can have at most 11 characters."))
                 } else {
                     Ok(upper)
                 }
             }
             // ext labels are 16 bytes of UTF-8.
-            NewFs::Ext4 if name.len() > 16 => {
-                Err("ext4 names can have at most 16 bytes (16 plain letters or digits).".into())
-            }
+            NewFs::Ext4 | NewFs::Ext3 | NewFs::Ext2 if name.len() > 16 => Err(format!(
+                "{label} names can have at most 16 bytes (16 plain letters or digits)."
+            )),
             NewFs::Ntfs if units > 32 => Err("NTFS names can have at most 32 characters.".into()),
             NewFs::Ntfs if name.chars().any(|c| "\\*?\"<>|".contains(c)) => {
                 Err("NTFS names can't contain \\ * ? \" < > or |.".into())
@@ -158,6 +236,60 @@ impl NewFs {
             _ => Ok(name.to_string()),
         }
     }
+}
+
+/// "disk4", "disk4s2": a name like this would be taken for a device by
+/// the commands' checks.
+fn looks_like_device(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("disk") else {
+        return false;
+    };
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = rest.split('s');
+    parts.next().is_some_and(digits) && parts.all(digits)
+}
+
+/// Characters a rename refuses on every file system: they cause problems
+/// on macOS (":" "/"), Windows (\ : * ? " < > |) or Linux ("/").
+pub const RENAME_FORBIDDEN: &str = "\\/:*?\"<>|";
+
+/// Checks a new name for an existing partition with file system `fs` and
+/// returns it as it will be written (FAT in upper case). Each file
+/// system's own rules ([`NewFs::normalise_name`]) plus
+/// [`RENAME_FORBIDDEN`] and control characters; commas are allowed where
+/// the file system allows them (not on FAT). An empty name removes the
+/// name where the file system can have none (ext, NTFS); `diskutil`
+/// always needs one.
+pub fn rename_check(fs: FsKind, name: &str) -> Result<String, String> {
+    let Some(new) = NewFs::of_kind(if fs == FsKind::Fat12 {
+        FsKind::Fat16
+    } else {
+        fs
+    }) else {
+        return Err(match fs {
+            FsKind::Unknown | FsKind::Unallocated => {
+                "Partitions with an unknown file system can't be renamed.".to_string()
+            }
+            _ => format!("{} partitions can't be renamed.", fs.label()),
+        });
+    };
+    let trimmed = name.trim();
+    if trimmed.chars().any(char::is_control) {
+        return Err("The name can't contain control characters.".into());
+    }
+    if let Some(c) = trimmed.chars().find(|c| RENAME_FORBIDDEN.contains(*c)) {
+        return Err(format!(
+            "The name can't contain “{c}”: \\ / : * ? \" < > and | cause problems on macOS, Windows or Linux."
+        ));
+    }
+    if trimmed.is_empty() {
+        return if new.bundled() {
+            Ok(String::new())
+        } else {
+            Err(format!("{} partitions need a name.", fs.label()))
+        };
+    }
+    new.normalise_name(trimmed)
 }
 
 /// One queued change. Serialised for the UI as `{ "kind": "...", ... }`.
@@ -207,6 +339,16 @@ pub enum Operation {
         fs: NewFs,
         name: String,
     },
+    /// Give a partition (its file system) a new name; nothing else
+    /// changes. An APFS partition: its first volume that is not macOS's
+    /// own ([`crate::Partition::renamable_volume`]).
+    RenamePartition {
+        disk: String,
+        partition: String,
+        #[serde(default)]
+        offset: Option<u64>,
+        name: String,
+    },
     /// Grow or shrink a partition, and move it when `new_start` is set
     /// (Move/Resize, like GParted): its data is copied block by block to
     /// the new start, into free space before or after it.
@@ -230,6 +372,7 @@ impl Operation {
             | Operation::DeletePartition { disk, .. }
             | Operation::Repair { disk, .. }
             | Operation::FormatPartition { disk, .. }
+            | Operation::RenamePartition { disk, .. }
             | Operation::ResizePartition { disk, .. } => disk,
         }
     }
@@ -241,6 +384,9 @@ impl Operation {
                 partition, offset, ..
             }
             | Operation::FormatPartition {
+                partition, offset, ..
+            }
+            | Operation::RenamePartition {
                 partition, offset, ..
             }
             | Operation::ResizePartition {
@@ -381,6 +527,8 @@ pub struct DiskPreview {
     pub repairs: Vec<String>,
     /// Existing partitions the queue reformats.
     pub formats: Vec<FormatPreview>,
+    /// Existing partitions the queue renames, with their new names.
+    pub renames: Vec<RenamePreview>,
     /// Existing partitions the queue resizes.
     pub resized: Vec<String>,
     /// How far each existing partition can be resized after the queue, or
@@ -399,6 +547,14 @@ pub struct DiskPreview {
 pub struct FormatPreview {
     pub partition: String,
     pub fs: FsKind,
+    pub name: String,
+}
+
+/// A queued rename: only the name changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenamePreview {
+    pub partition: String,
     pub name: String,
 }
 
@@ -433,6 +589,11 @@ pub struct ResizeInfo {
     /// resize, then plans again.
     pub needs_admin: bool,
 }
+
+/// Why a partition can't be renamed yet on a physical disk: its file
+/// system (ext, NTFS, FAT) is not known until the helper read it.
+pub const RENAME_NEEDS_ADMIN: &str =
+    "Fusabit Disks needs administrator rights to read this partition's file system first.";
 
 /// Why a partition's resize limits are not known yet on a physical disk.
 pub const RESIZE_NEEDS_ADMIN: &str =
@@ -556,6 +717,7 @@ pub fn current_layout(d: &Disk) -> DiskPreview {
         deleted: Vec::new(),
         repairs: Vec::new(),
         formats: Vec::new(),
+        renames: Vec::new(),
         resized: Vec::new(),
         resize: Vec::new(),
         new_partition_blocked: None,
@@ -1062,17 +1224,16 @@ fn simulate(
                 }
                 Some(s) => end - s,
             };
-            let max = max_new_partition_size(room).min(fs.max_size());
-            if *size < fs.min_size() {
-                return Err(format!(
-                    "{} partitions must be at least {}.",
-                    fs.kind().label(),
-                    format_bytes(fs.min_size())
-                ));
+            let max = max_new_partition_size(room);
+            if let Some(problem) = fs.size_problem(*size) {
+                return Err(problem);
             }
             if *size > max {
                 if region.size < fs.min_size() + MIB {
-                    return Err("This free space is too small.".into());
+                    return Err(format!(
+                        "This free space is too small for {}.",
+                        fs.kind().label()
+                    ));
                 }
                 return Err(format!("At most {} fits here.", format_bytes(max)));
             }
@@ -1123,6 +1284,7 @@ fn simulate(
             sim.deleted.push(partition.clone());
             sim.repairs.retain(|r| r != partition);
             sim.formats.retain(|f| f.partition != *partition);
+            sim.renames.retain(|r| r.partition != *partition);
             sim.resized.retain(|r| r != partition);
             sim.tidy();
             Ok(format!(
@@ -1161,23 +1323,11 @@ fn simulate(
                 return Err("APFS needs a GPT partition table.".into());
             }
             let size = sim.regions[idx].size;
-            if size < fs.min_size() {
-                return Err(format!(
-                    "{} partitions must be at least {}; this one has {}.",
-                    fs.kind().label(),
-                    format_bytes(fs.min_size()),
-                    format_bytes(size)
-                ));
-            }
-            if size > fs.max_size() {
-                return Err(format!(
-                    "{} partitions can be at most {}; this one has {}.",
-                    fs.kind().label(),
-                    format_bytes(fs.max_size()),
-                    format_bytes(size)
-                ));
+            if let Some(problem) = fs.size_problem(size) {
+                return Err(problem.replace("would have", "has"));
             }
             sim.formats.retain(|f| f.partition != *partition);
+            sim.renames.retain(|r| r.partition != *partition);
             sim.formats.push(FormatPreview {
                 partition: partition.clone(),
                 fs: fs.kind(),
@@ -1358,6 +1508,65 @@ fn simulate(
                 "{}: move partition {name} {by} to the {direction}{sized} (its data is copied block by block)",
                 d.id
             ))
+        }
+
+        Operation::RenamePartition {
+            partition, name, ..
+        } => {
+            let idx = sim.existing(partition).ok_or_else(|| {
+                if sim.deleted.contains(partition) {
+                    "This partition is removed by an earlier change.".to_string()
+                } else {
+                    format!("{partition} is not on this disk.")
+                }
+            })?;
+            let _ = idx;
+            let p = d
+                .partitions
+                .iter()
+                .find(|p| p.id == *partition)
+                .ok_or_else(|| format!("{partition} is not on this disk."))?;
+            let format = sim.formats.iter().find(|f| f.partition == *partition);
+            let fs = format.map_or(p.fs, |f| f.fs);
+            if format.is_none() && p.details_need_admin && fs == FsKind::Unknown {
+                return Err(RENAME_NEEDS_ADMIN.into());
+            }
+            if fs == FsKind::Apfs && format.is_none() && p.renamable_volume().is_none() {
+                return Err("This APFS container has no volume to rename.".into());
+            }
+            let new = rename_check(fs, name)?;
+            let current = sim
+                .renames
+                .iter()
+                .find(|r| r.partition == *partition)
+                .map(|r| r.name.clone())
+                .or_else(|| format.map(|f| f.name.clone()))
+                .unwrap_or_else(|| p.label().unwrap_or("").to_string());
+            if new == current {
+                return Err(if new.is_empty() {
+                    "The partition has no name already.".into()
+                } else {
+                    format!("The partition is already named “{new}”.")
+                });
+            }
+            sim.renames.retain(|r| r.partition != *partition);
+            // Back to the name it has now: nothing left to rename.
+            if format.is_some() || new != p.label().unwrap_or("") {
+                sim.renames.push(RenamePreview {
+                    partition: partition.clone(),
+                    name: new.clone(),
+                });
+            }
+            let old = if current.is_empty() {
+                format!("{} (no name)", fs.label())
+            } else {
+                current
+            };
+            Ok(if new.is_empty() {
+                format!("{}: remove the name of partition {old}", d.id)
+            } else {
+                format!("{}: rename partition {old} to “{new}”", d.id)
+            })
         }
 
         Operation::Repair { partition, .. } => match partition {

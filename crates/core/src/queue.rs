@@ -3,7 +3,10 @@
 //!
 //! - a new partition table removes every earlier change to that disk;
 //! - deleting a partition removes earlier changes to it;
-//! - a second format of a partition replaces the first;
+//! - a second format of a partition replaces the first, and drops
+//!   earlier renames of it (the format names it);
+//! - a second rename of a partition replaces the first (none at all if it
+//!   ends up with the name it has);
 //! - successive resizes/moves of a partition become one, from where it is
 //!   now to where it ends up (none at all if it ends up where it was);
 //! - a partition created and then deleted before Apply leaves the queue.
@@ -56,10 +59,14 @@ fn outcome(p: &Plan, disk: &str, skip_step: Option<usize>) -> Option<Outcome> {
             RegionContent::New { step, .. } if Some(*step) == skip_step => continue,
             RegionContent::New { fs, name, .. } => format!("new {} {name}", fs.key()),
             RegionContent::Existing { partition } => {
-                match pv.formats.iter().rev().find(|f| &f.partition == partition) {
+                let mut what = match pv.formats.iter().rev().find(|f| &f.partition == partition) {
                     Some(f) => format!("{partition} as {} {}", f.fs.key(), f.name),
                     None => partition.clone(),
+                };
+                if let Some(r) = pv.renames.iter().find(|r| &r.partition == partition) {
+                    what.push_str(&format!(" named {}", r.name));
                 }
+                what
             }
         };
         parts.push((r.offset, r.size, what));
@@ -87,6 +94,7 @@ fn target(op: &Operation) -> Option<&str> {
     match op {
         Operation::DeletePartition { partition, .. }
         | Operation::FormatPartition { partition, .. }
+        | Operation::RenamePartition { partition, .. }
         | Operation::ResizePartition { partition, .. } => Some(partition),
         Operation::Repair {
             partition: Some(p), ..
@@ -144,14 +152,30 @@ fn candidates(inv: &Inventory, ops: &[Operation]) -> Vec<(Kind, String, Vec<Oper
                 Kind::Checked,
                 earlier(&|o| target(o) == Some(partition.as_str())),
             ),
-            // An earlier format of the same partition.
+            // An earlier format or rename of the same partition.
             Operation::FormatPartition { partition, .. } => (
                 Kind::Checked,
                 earlier(&|o| {
-                    matches!(o, Operation::FormatPartition { .. })
-                        && target(o) == Some(partition.as_str())
+                    matches!(
+                        o,
+                        Operation::FormatPartition { .. } | Operation::RenamePartition { .. }
+                    ) && target(o) == Some(partition.as_str())
                 }),
             ),
+            // An earlier rename of the same partition.
+            Operation::RenamePartition { partition, .. } => {
+                let renames = earlier(&|o| {
+                    matches!(o, Operation::RenamePartition { .. })
+                        && target(o) == Some(partition.as_str())
+                });
+                if !renames.is_empty() {
+                    // Back to the name it has: none of them.
+                    let mut all = renames.clone();
+                    all.push(j);
+                    out.push((Kind::Checked, disk.to_string(), without(&all)));
+                }
+                (Kind::Checked, renames)
+            }
             _ => continue,
         };
         if !drop.is_empty() {

@@ -109,7 +109,8 @@ fn subcommand_writes(program: Program, args: &[String]) -> Option<bool> {
     Some(match first {
         "verifyVolume" | "verifyDisk" => false,
         "eraseDisk" | "partitionDisk" | "addPartition" | "eraseVolume" | "repairVolume"
-        | "repairDisk" | "resizeVolume" | "unmountDisk" | "mountDisk" | "unmount" | "mount" => true,
+        | "repairDisk" | "resizeVolume" | "unmountDisk" | "mountDisk" | "unmount" | "mount"
+        | "rename" => true,
         "apfs" => match args.get(1).map(String::as_str) {
             Some("deleteContainer" | "resizeContainer") => true,
             _ => return None,

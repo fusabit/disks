@@ -93,8 +93,8 @@ pub struct Partition {
     /// Neutral file-system family, from [`FsKind::classify`]. The UI shows
     /// its label instead of the raw strings above.
     pub fs: FsKind,
-    /// Name shown first in the UI: the volume name, or a neutral
-    /// description such as "APFS container". See
+    /// Name shown first in the UI: the partition's own name
+    /// ([`Partition::label`]), or "No name" for every file system. See
     /// [`crate::partition_display_name`].
     pub display_name: String,
     pub volume_name: Option<String>,
@@ -153,6 +153,31 @@ pub struct ApfsVolume {
 }
 
 impl Partition {
+    /// The partition's own name, whatever its file system: its volume
+    /// label, or for an APFS container the name of its first volume that
+    /// is not one of macOS's own (Preboot, Recovery, VM…), the one
+    /// Rename changes. `None` when it has none ("NO NAME" is how FAT
+    /// says it has none).
+    pub fn label(&self) -> Option<&str> {
+        let own = match &self.apfs_container {
+            Some(_) => self.renamable_volume().and_then(|v| v.name.as_deref()),
+            None => self.volume_name.as_deref(),
+        };
+        own.map(str::trim)
+            .filter(|n| !n.is_empty())
+            .filter(|n| !(*n == "NO NAME" && crate::commands::is_fat(self.fs)))
+    }
+
+    /// For an APFS container: the volume whose name is the partition's
+    /// (its first volume that is not one of macOS's own).
+    pub fn renamable_volume(&self) -> Option<&ApfsVolume> {
+        let c = self.apfs_container.as_ref()?;
+        c.volumes
+            .iter()
+            .find(|v| !v.os_internal)
+            .or_else(|| c.volumes.first())
+    }
+
     /// Bytes in use, when the free space is known. Never underflows.
     pub fn used_space(&self) -> Option<u64> {
         self.free_space.map(|free| self.size.saturating_sub(free))

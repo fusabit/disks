@@ -317,11 +317,14 @@ fn partitions_get_neutral_kinds_and_display_names() {
     assert_eq!(
         got,
         [
-            ("disk0s1", FsKind::Apfs, "APFS container"),
-            ("disk0s2", FsKind::Apfs, "APFS container"),
+            // APFS: the name of its first volume that is not macOS's own
+            // (only macOS's own in the iSC container: the first one).
+            ("disk0s1", FsKind::Apfs, "iSCPreboot"),
+            ("disk0s2", FsKind::Apfs, "Macintosh HD"),
             ("disk4s1", FsKind::EfiSystem, "EFI"),
             ("disk4s2", FsKind::Exfat, "BACKUP"),
-            ("disk4s3", FsKind::Unknown, "Unknown partition"),
+            // No name, whatever the file system.
+            ("disk4s3", FsKind::Unknown, "No name"),
             ("disk5s1", FsKind::Fat32, "STICK"),
         ]
     );
@@ -362,4 +365,67 @@ fn layout_without_details_protects_every_disk() {
         );
         assert_eq!(d.location, Location::Unknown);
     }
+}
+
+#[test]
+fn the_kernel_mount_table_decides_what_is_mounted() {
+    let mut inv = fixture_inventory();
+    let find = |inv: &fusabit_core::Inventory, id: &str| {
+        inv.disks
+            .iter()
+            .flat_map(|d| d.partitions.iter())
+            .find(|p| p.id == id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(
+        find(&inv, "disk4s2").mount_point.as_deref(),
+        Some("/Volumes/BACKUP")
+    );
+    let table = vec![
+        // An exFAT volume diskutil did not report mounted, and the root
+        // volume, mounted from a snapshot of disk3s1.
+        (
+            "/dev/disk4s3".to_string(),
+            "/Volumes/Linux?".to_string(),
+            1000,
+        ),
+        ("/dev/disk3s1s1".to_string(), "/".to_string(), 0),
+        ("/dev/disk40s1".to_string(), "/Volumes/Other".to_string(), 0),
+    ];
+    apply_mount_table(&mut inv, &table);
+    // Not in the table: not mounted, whatever diskutil said.
+    assert_eq!(find(&inv, "disk4s2").mount_point, None);
+    let s3 = find(&inv, "disk4s3");
+    assert_eq!(s3.mount_point.as_deref(), Some("/Volumes/Linux?"));
+    assert_eq!(s3.free_space, Some(1000));
+    let root = inv
+        .disks
+        .iter()
+        .flat_map(|d| d.partitions.iter())
+        .filter_map(|p| p.apfs_container.as_ref())
+        .flat_map(|c| c.volumes.iter())
+        .find(|v| v.id == "disk3s1")
+        .unwrap();
+    assert_eq!(root.mount_point.as_deref(), Some("/"));
+}
+
+#[test]
+fn an_empty_table_is_what_diskutil_info_says() {
+    // A GPT just written on a disk image, listed by `diskutil list` as
+    // "Apple_partition_scheme".
+    let mut list = parse_list(LIST).unwrap();
+    let entry = list
+        .all_disks_and_partitions
+        .iter_mut()
+        .find(|d| d.device_identifier == "disk5")
+        .unwrap();
+    entry.partitions.clear();
+    entry.content = Some("Apple_partition_scheme".into());
+    let mut infos = all_infos();
+    infos.get_mut("disk5").unwrap().content = Some("GUID_partition_scheme".into());
+    let inv = build_inventory(&list, &infos, &HashMap::new());
+    let d = inv.disks.iter().find(|d| d.id == "disk5").unwrap();
+    assert_eq!(d.scheme, PartitionScheme::Gpt);
+    assert!(d.partitions.is_empty());
 }

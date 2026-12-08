@@ -45,6 +45,8 @@ export interface FsKind {
   key: FsKey;
   /** Neutral label from core, e.g. "FAT32", "EFI System". */
   label: string;
+  /** Whether macOS can mount it (from core). */
+  mountable: boolean;
 }
 
 export interface Partition {
@@ -56,7 +58,8 @@ export interface Partition {
   typeName: string | null;
   filesystem: string | null;
   fs: FsKind;
-  /** Volume name, or a neutral description such as "APFS container". */
+  /** The partition's own name (volume label; APFS: its volume's), or
+   *  "No name" for every file system (from core). */
   displayName: string;
   volumeName: string | null;
   mountPoint: string | null;
@@ -65,6 +68,9 @@ export interface Partition {
   apfsContainer: ApfsContainer | null;
   /** OS resize limits (APFS, HFS+ on changeable disks). */
   resizeLimits: { min: number; max: number } | null;
+  /** Only root can read it (a physical disk): file system, name and
+   *  limits are read through the helper on demand. */
+  detailsNeedAdmin: boolean;
   /** Whether its file system holds files of its own (system folders such
    *  as .fseventsd don't count); null = unknown. */
   hasFiles: boolean | null;
@@ -98,7 +104,14 @@ export interface Inventory {
 // ---- operation queue (mirrors fusabit-core::ops) ----
 
 export type TableScheme = "gpt" | "mbr";
-export type NewFs = "apfs" | "exfat" | "fat32" | "hfsPlus" | "ext4" | "ntfs";
+export type NewFs = "apfs" | "exfat" | "fat32" | "fat16" | "hfsPlus" | "ntfs" | "ext4" | "ext3" | "ext2";
+
+/** Partition sizes a file system takes (core's limits); max null: none. */
+export interface FsLimits {
+  fs: NewFs;
+  min: number;
+  max: number | null;
+}
 
 /** `offset` = where the target partition starts (Apply finds it by that). */
 export type Operation =
@@ -116,6 +129,7 @@ export type Operation =
   | { kind: "deletePartition"; disk: string; partition: string; offset?: number | null }
   | { kind: "repair"; disk: string; partition: string | null; offset?: number | null }
   | { kind: "formatPartition"; disk: string; partition: string; offset?: number | null; fs: NewFs; name: string }
+  | { kind: "renamePartition"; disk: string; partition: string; offset?: number | null; name: string }
   | {
       kind: "resizePartition";
       disk: string;
@@ -147,6 +161,8 @@ export interface DiskPreview {
   deleted: string[];
   repairs: string[];
   formats: { partition: string; fs: FsKind; name: string }[];
+  /** Queued renames: the new name ("" = no name). */
+  renames: { partition: string; name: string }[];
   resized: string[];
   resize: ResizeInfo[];
   /** Why no partition can be added, e.g. a full MBR. */

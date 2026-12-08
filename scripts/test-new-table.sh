@@ -9,8 +9,8 @@
 #      The table must be empty (no EFI System partition), the partition
 #      must start at 1 MiB with exactly the planned size, hold the file
 #      system (its signature on disk), have a fitting partition type, and
-#      be mounted and known to macOS (except ext4, which macOS can't
-#      mount);
+#      be mounted and known to macOS (except ext2/3/4, which macOS can't
+#      mount); FAT16 as large as it can be (2 GiB);
 #   2. the bug from a USB stick: `diskutil eraseDisk` leaves an EFI System
 #      partition at 20 KB; one queue deletes it and creates one partition
 #      filling the disk at 1 MiB. Same checks.
@@ -66,17 +66,20 @@ signature_ok() {
     ntfs) [[ "${hex:6:16}" == "$(printf 'NTFS    ' | xxd -p)" ]] ;;
     exfat) [[ "${hex:6:16}" == "$(printf 'EXFAT   ' | xxd -p)" ]] ;;
     fat32) [[ "${hex:164:16}" == "$(printf 'FAT32   ' | xxd -p)" ]] ;;
+    fat16) [[ "${hex:108:16}" == "$(printf 'FAT16   ' | xxd -p)" ]] ;;
     hfsPlus) [[ "${hex:2048:4}" == "482b" || "${hex:2048:4}" == "4858" ]] ;;
     apfs) [[ "${hex:64:8}" == "$(printf 'NXSB' | xxd -p)" ]] ;;
-    ext4) [[ "${hex:2160:4}" == "53ef" ]] ;;
+    ext4) [[ "${hex:2160:4}" == "53ef" ]] && (( 0x${hex:2240:2} & 0x40 )) ;;
+    ext3) [[ "${hex:2160:4}" == "53ef" ]] && (( 0x${hex:2232:2} & 0x4 )) && ! (( 0x${hex:2240:2} & 0x40 )) ;;
+    ext2) [[ "${hex:2160:4}" == "53ef" ]] && ! (( 0x${hex:2232:2} & 0x4 )) && ! (( 0x${hex:2240:2} & 0x40 )) ;;
   esac
 }
 
 # macOS's name for the file system (FilesystemType), "" for ext4.
 macos_fs() {
   case "$1" in
-    ntfs) echo ntfs ;; exfat) echo exfat ;; fat32) echo msdos ;;
-    hfsPlus) echo hfs ;; apfs) echo apfs ;; ext4) echo "" ;;
+    ntfs) echo ntfs ;; exfat) echo exfat ;; fat32 | fat16) echo msdos ;;
+    hfsPlus) echo hfs ;; apfs) echo apfs ;; ext*) echo "" ;;
   esac
 }
 
@@ -91,7 +94,7 @@ check_result() {
     die "$what: starts at $(field "$p" PartitionMapPartitionOffset), not 1 MiB"
   [[ "$(field "$p" Size)" == "$size" ]] || die "$what: size $(field "$p" Size), planned $size"
   signature_ok "$p" "$fs" || die "$what: no $fs signature on $p"
-  if [[ "$fs" == ext4 ]]; then
+  if [[ "$fs" == ext* ]]; then
     content="$(field "$p" Content)"
     [[ "$content" == Linux* ]] || die "$what: partition type $content"
   elif [[ "$fs" == apfs ]]; then
@@ -114,9 +117,12 @@ for scheme in gpt mbr; do
   content=GUID_partition_scheme
   [[ $scheme == mbr ]] && content=FDisk_partition_scheme
   size="$(fill_size "$scheme")"
-  for fs in apfs hfsPlus exfat fat32 ext4 ntfs; do
+  for fs in apfs hfsPlus exfat fat32 fat16 ext4 ext3 ext2 ntfs; do
     [[ $scheme == mbr && $fs == apfs ]] && continue
     name="new-$scheme-$fs"
+    size="$(fill_size "$scheme")"
+    # FAT16 takes at most 2 GiB (core's limit): as large as it can be.
+    [[ $fs == fat16 ]] && (( size > 2048 * MIB )) && size=$((2048 * MIB))
     run_helper "$name" "{\"version\":1,\"disks\":[\"$DISK\"],\"imagesOnly\":true,\"operations\":[
       {\"kind\":\"newPartitionTable\",\"disk\":\"$DISK\",\"scheme\":\"$scheme\"},
       {\"kind\":\"createPartition\",\"disk\":\"$DISK\",\"offset\":$MIB,\"size\":$size,\"fs\":\"$fs\",\"name\":\"\"}]}"
@@ -145,7 +151,9 @@ check_result exfat "$size" FDisk_partition_scheme "$name"
 # The USB stick: diskutil's EFI System partition deleted, one partition
 # filling the disk in its place.
 size="$(fill_size gpt)"
-for fs in apfs hfsPlus exfat fat32 ext4 ntfs; do
+for fs in apfs hfsPlus exfat fat32 fat16 ext4 ext3 ext2 ntfs; do
+  size="$(fill_size gpt)"
+  [[ $fs == fat16 ]] && (( size > 2048 * MIB )) && size=$((2048 * MIB))
   diskutil unmountDisk "$DISK" >/dev/null
   diskutil eraseDisk free none GPT "$DISK" >/dev/null
   efi="$(diskutil list "$DISK" | grep -oE "${DISK}s[0-9]+$" | head -1)"

@@ -61,6 +61,7 @@ fn mbr_uses_the_right_type_per_file_system() {
     let before = mbr(&[]);
     let t = |k| mbr_entry(&mbr_add(&before, 1 << 22, 2048, 4096, k).unwrap(), 0).0;
     assert_eq!(t(EntryKind::Fat32), 0x0C);
+    assert_eq!(t(EntryKind::Fat16), 0x0E);
     assert_eq!(t(EntryKind::BasicData), 0x07);
     assert_eq!(t(EntryKind::HfsPlus), 0xAF);
     assert!(mbr_add(&before, 1 << 22, 2048, 4096, EntryKind::Apfs)
@@ -262,8 +263,10 @@ fn entry_kinds_round_trip_as_arguments() {
     for k in [
         EntryKind::BasicData,
         EntryKind::Fat32,
+        EntryKind::Fat16,
         EntryKind::Apfs,
         EntryKind::HfsPlus,
+        EntryKind::Linux,
     ] {
         assert_eq!(EntryKind::from_arg(k.arg()), Some(k));
     }

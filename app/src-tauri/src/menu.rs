@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager, Runtime, Wry};
 pub const ABOUT: &str = "about";
 
 /// Items whose enabled state follows the selection.
-pub const ACTION_ITEMS: [(&str, &str, Option<&str>); 10] = [
+pub const ACTION_ITEMS: [(&str, &str, Option<&str>); 11] = [
     ("undo", "Undo", Some("CmdOrCtrl+Z")),
     ("disk.new-table", "New Partition Table…", None),
     ("disk.check", "Check Disk for Errors", None),
@@ -18,6 +18,7 @@ pub const ACTION_ITEMS: [(&str, &str, Option<&str>); 10] = [
     ("partition.new", "New Partition…", Some("CmdOrCtrl+N")),
     ("partition.delete", "Delete Partition", None),
     ("partition.format", "Format…", None),
+    ("partition.rename", "Rename…", None),
     ("partition.resize", "Resize…", None),
     ("partition.check", "Check Partition for Errors", None),
     // "Mount" or "Unmount", whichever applies to the selection.
@@ -76,6 +77,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .item(&get("partition.new"))
         .item(&get("partition.delete"))
         .item(&get("partition.format"))
+        .item(&get("partition.rename"))
         .item(&get("partition.resize"))
         .separator()
         .item(&get("partition.mount"))

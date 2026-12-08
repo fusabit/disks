@@ -51,9 +51,16 @@ fs_on() {
   if [[ "${hex:6:16}" == "$(printf 'NTFS    ' | xxd -p)" ]]; then echo ntfs
   elif [[ "${hex:6:16}" == "$(printf 'EXFAT   ' | xxd -p)" ]]; then echo exfat
   elif [[ "${hex:164:16}" == "$(printf 'FAT32   ' | xxd -p)" ]]; then echo fat32
+  elif [[ "${hex:108:16}" == "$(printf 'FAT16   ' | xxd -p)" ]]; then echo fat16
   elif [[ "${hex:2048:4}" == "482b" || "${hex:2048:4}" == "4858" ]]; then echo hfsplus
   elif [[ "${hex:64:8}" == "$(printf 'NXSB' | xxd -p)" ]]; then echo apfs
-  elif [[ "${hex:2160:4}" == "53ef" ]]; then echo ext4
+  elif [[ "${hex:2160:4}" == "53ef" ]]; then
+    # ext4: extents (incompatible feature 0x40); ext3: a journal
+    # (compatible feature 0x4); ext2: neither.
+    if (( 0x${hex:2240:2} & 0x40 )); then echo ext4
+    elif (( 0x${hex:2232:2} & 0x4 )); then echo ext3
+    else echo ext2
+    fi
   else echo none
   fi
 }
@@ -107,7 +114,7 @@ at() { echo $((MIB + $1 * (PART + 64 * MIB))); } # n-th place, 64 MiB apart
 
 # ---------------------------------------------------------------- GPT
 apply_and_compare gpt-new "{\"kind\":\"newPartitionTable\",\"disk\":\"$DISK\",\"scheme\":\"gpt\"}"
-FS=(apfs hfsPlus exfat fat32 ext4 ntfs)
+FS=(apfs hfsPlus exfat fat32 ext4 ntfs fat16 ext3 ext2)
 ops=""
 for i in "${!FS[@]}"; do ops+="${ops:+,}$(create "$(at "$i")" "${FS[$i]}")"; done
 apply_and_compare gpt-create-all "$ops"
@@ -150,5 +157,13 @@ ops=""
 for i in 0 1 3 4; do ops+="${ops:+,}$(delete "$(at "$i")")"; done
 apply_and_compare mbr-delete-all "$ops"
 [[ -z "$(slices)" ]] || die "mbr-delete-all: partitions left: $(slices)"
+MFS=(fat16 ext3 ext2 ntfs)
+ops=""
+for i in "${!MFS[@]}"; do ops+="${ops:+,}$(create "$(at "$i")" "${MFS[$i]}")"; done
+apply_and_compare mbr-create-fat16-ext3-ext2 "$ops"
+ops=""
+for i in "${!MFS[@]}"; do ops+="${ops:+,}$(delete "$(at "$i")")"; done
+apply_and_compare mbr-delete-fat16-ext3-ext2 "$ops"
+[[ -z "$(slices)" ]] || die "mbr-delete-fat16-ext3-ext2: partitions left: $(slices)"
 
 echo "All create/delete tests passed: the real tables match the previews."

@@ -1,5 +1,7 @@
 //! What is mounted right now, from the kernel's mount table (`getfsstat`,
-//! read-only, no process started). The helper asks before each
+//! read-only, no process started). Every scan takes the mount state from
+//! here (`assemble::apply_mount_table`): `diskutil` does not always report
+//! it (seen with exFAT), and it is the same for every file system. The helper asks before each
 //! `diskutil unmountDisk`: when nothing of the disk is mounted, the
 //! unmount is skipped (its partitions are held unmounted by the
 //! [`super::mount_guard::MountGuard`] meanwhile).
@@ -35,9 +37,7 @@ extern "C" {
     fn getfsstat(buf: *mut StatFs, bufsize: c_int, mode: c_int) -> c_int;
 }
 
-/// Device nodes of every mounted file system ("/dev/disk4s1", …), or
-/// `None` when the table can't be read.
-pub fn mounted_devices() -> Option<Vec<String>> {
+fn read_table() -> Option<Vec<StatFs>> {
     // SAFETY: a null buffer only asks for the count.
     let n = unsafe { getfsstat(std::ptr::null_mut(), 0, MNT_NOWAIT) };
     if n < 0 {
@@ -54,13 +54,41 @@ pub fn mounted_devices() -> Option<Vec<String>> {
     }
     // SAFETY: the kernel filled `got` entries.
     unsafe { buf.set_len(got as usize) };
+    Some(buf)
+}
+
+/// Device nodes of every mounted file system ("/dev/disk4s1", …), or
+/// `None` when the table can't be read.
+pub fn mounted_devices() -> Option<Vec<String>> {
+    Some(mount_table()?.into_iter().map(|m| m.from).collect())
+}
+
+/// One entry of the kernel's mount table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mounted {
+    /// "/dev/disk4s1".
+    pub from: String,
+    /// "/Volumes/BACKUP".
+    pub on: String,
+    /// Bytes free for the user (`f_bavail` × `f_bsize`).
+    pub free: u64,
+}
+
+/// Every mounted file system, or `None` when the table can't be read.
+pub fn mount_table() -> Option<Vec<Mounted>> {
+    let entries = read_table()?;
     Some(
-        buf.iter()
-            .map(|s| {
-                // SAFETY: the kernel ends the name with a NUL.
-                unsafe { CStr::from_ptr(s.f_mntfromname.as_ptr()) }
+        entries
+            .iter()
+            .map(|s| Mounted {
+                // SAFETY: the kernel ends the names with a NUL.
+                from: unsafe { CStr::from_ptr(s.f_mntfromname.as_ptr()) }
                     .to_string_lossy()
-                    .into_owned()
+                    .into_owned(),
+                on: unsafe { CStr::from_ptr(s.f_mntonname.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned(),
+                free: s.f_bavail.saturating_mul(u64::from(s.f_bsize)),
             })
             .collect(),
     )

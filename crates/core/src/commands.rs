@@ -342,8 +342,29 @@ impl ToolCommand {
                 size(len)
             ),
             (Program::Bundled(FsTool::Mke2fs), _) => {
-                format!("made an ext4 file system on {}", dev(last))
+                let kind = a
+                    .iter()
+                    .position(|x| *x == "-t")
+                    .and_then(|i| a.get(i + 1))
+                    .copied()
+                    .unwrap_or("ext4");
+                format!("made an {kind} file system on {}", dev(last))
             }
+            (Program::Bundled(FsTool::Tune2fs), ["-L", name, d]) => {
+                if name.is_empty() {
+                    format!("removed the name of the ext file system on {}", dev(d))
+                } else {
+                    format!("renamed the ext file system on {} to “{name}”", dev(d))
+                }
+            }
+            (Program::Bundled(FsTool::Ntfslabel), [d, name]) => {
+                if name.is_empty() {
+                    format!("removed the name of the NTFS file system on {}", dev(d))
+                } else {
+                    format!("renamed the NTFS file system on {} to “{name}”", dev(d))
+                }
+            }
+            (Program::Diskutil, ["rename", p, name]) => format!("renamed {p} to “{name}”"),
             (Program::Bundled(FsTool::Mkntfs), _) => {
                 format!("made an NTFS file system on {}", dev(last))
             }
@@ -432,9 +453,10 @@ fn personality(fs: NewFs) -> &'static str {
         NewFs::Apfs => "APFS",
         NewFs::Exfat => "ExFAT",
         NewFs::Fat32 => "FAT32",
+        NewFs::Fat16 => "MS-DOS FAT16",
         NewFs::HfsPlus => "JHFS+",
         // Never passed to diskutil (see `make_fs`); a neutral placeholder.
-        NewFs::Ext4 | NewFs::Ntfs => "free",
+        NewFs::Ext4 | NewFs::Ext3 | NewFs::Ext2 | NewFs::Ntfs => "free",
     }
 }
 
@@ -446,8 +468,9 @@ fn entry_kind(fs: NewFs) -> EntryKind {
         NewFs::Apfs => EntryKind::HfsPlus,
         NewFs::Exfat => EntryKind::BasicData,
         NewFs::Fat32 => EntryKind::Fat32,
+        NewFs::Fat16 => EntryKind::Fat16,
         NewFs::HfsPlus => EntryKind::HfsPlus,
-        NewFs::Ext4 => EntryKind::Linux,
+        NewFs::Ext4 | NewFs::Ext3 | NewFs::Ext2 => EntryKind::Linux,
         NewFs::Ntfs => EntryKind::BasicData,
     }
 }
@@ -461,7 +484,7 @@ fn ntfs_clean(id: &str, target: &str) -> ToolCommand {
     ToolCommand::bundled(id, FsTool::Ntfsfix, true, &["-d", &block_device(target)])
 }
 
-/// Makes an ext4 or NTFS file system on partition `target` (an
+/// Makes an ext2/3/4 or NTFS file system on partition `target` (an
 /// identifier, or a placeholder for one) that starts at byte `start`.
 /// NTFS ends with [`ntfs_clean`].
 fn make_fs(
@@ -497,18 +520,22 @@ fn make_fs(
         }
         _ => {
             let dev = block_device(target);
+            let kind = match fs {
+                NewFs::Ext2 => "ext2",
+                NewFs::Ext3 => "ext3",
+                _ => "ext4",
+            };
             // Quick format: the inode tables and the journal are not
             // zeroed now (Linux initialises the inode tables in the
             // background on first mount; uninitialised groups are
-            // flagged, so nothing reads them as data).
-            let mut args = vec![
-                "-F",
-                "-q",
-                "-t",
-                "ext4",
-                "-E",
-                "lazy_itable_init=1,lazy_journal_init=1",
-            ];
+            // flagged, so nothing reads them as data). ext2 has neither
+            // a journal nor flagged groups: its inode tables are written.
+            let lazy = if fs == NewFs::Ext2 {
+                "lazy_itable_init=0"
+            } else {
+                "lazy_itable_init=1,lazy_journal_init=1"
+            };
+            let mut args = vec!["-F", "-q", "-t", kind, "-E", lazy];
             args.extend(&label);
             args.push(&dev);
             vec![ToolCommand::bundled(id, FsTool::Mke2fs, true, &args)]
@@ -567,6 +594,14 @@ fn fs_of(d: &Disk, partition: &str) -> crate::FsKind {
         .iter()
         .find(|p| p.id == partition)
         .map_or(crate::FsKind::Unknown, |p| p.fs)
+}
+
+/// FAT12, FAT16 and FAT32 (not exFAT).
+pub fn is_fat(fs: crate::FsKind) -> bool {
+    matches!(
+        fs,
+        crate::FsKind::Fat12 | crate::FsKind::Fat16 | crate::FsKind::Fat32
+    )
 }
 
 /// FAT file systems the bundled fatresize resizes (not FAT12, not exFAT).
@@ -911,6 +946,10 @@ pub fn for_operation(
             None => ToolCommand::new(id, true, &["resizeVolume", partition, &bytes(*size)]),
         }]),
 
+        Operation::RenamePartition {
+            partition, name, ..
+        } => rename_commands(d, partition, name),
+
         Operation::Repair {
             partition: Some(p), ..
         } if is_ext(fs_of(d, p)) => Ok(vec![ToolCommand {
@@ -940,6 +979,67 @@ pub fn for_operation(
             Ok(vec![cmd])
         }
     }
+}
+
+/// Rename: the file system's own tool, on the partition as it is now.
+/// - ext2/3/4: `tune2fs -L` (also `e2label`'s job), on the block device;
+///   macOS never mounts ext;
+/// - NTFS: `ntfslabel <device> <name>`, unmounted (macOS mounts NTFS
+///   read-only, and ntfs-3g's tools refuse a mounted volume); the helper
+///   mounts it again at the end if it was mounted;
+/// - APFS, HFS+, exFAT, FAT: `diskutil rename`, which only works on a
+///   mounted volume (tested on disk images: "Volume must be mounted"). A
+///   volume that is not mounted is mounted for the rename and unmounted
+///   again (the helper lets those mounts through), so it is left as it
+///   was. APFS: the container's first volume that is not macOS's own.
+fn rename_commands(d: &Disk, partition: &str, name: &str) -> Result<Vec<ToolCommand>, String> {
+    let id = d.id.as_str();
+    let p = d
+        .partitions
+        .iter()
+        .find(|p| p.id == partition)
+        .ok_or_else(|| format!("{partition} is not on this disk."))?;
+    let name = crate::ops::rename_check(p.fs, name)?;
+    if is_ext(p.fs) {
+        return Ok(vec![ToolCommand::bundled(
+            id,
+            FsTool::Tune2fs,
+            true,
+            &["-L", &name, &block_device(partition)],
+        )]);
+    }
+    if p.fs == crate::FsKind::Ntfs {
+        let mut cmds = Vec::new();
+        if p.mount_point.is_some() {
+            cmds.push(ToolCommand::new(id, true, &["unmount", partition]));
+        }
+        cmds.push(ToolCommand::bundled(
+            id,
+            FsTool::Ntfslabel,
+            true,
+            &[&block_device(partition), &name],
+        ));
+        return Ok(cmds);
+    }
+    let (target, mounted) = match &p.apfs_container {
+        Some(_) => {
+            let v = p
+                .renamable_volume()
+                .ok_or("This APFS container has no volume to rename.")?;
+            (v.id.as_str(), v.mount_point.is_some())
+        }
+        None => (partition, p.mount_point.is_some()),
+    };
+    let rename = ToolCommand::new(id, true, &["rename", target, &name]);
+    Ok(if mounted {
+        vec![rename]
+    } else {
+        vec![
+            ToolCommand::new(id, true, &["mount", target]),
+            rename,
+            ToolCommand::new(id, true, &["unmount", target]),
+        ]
+    })
 }
 
 /// Move/Resize: shrink in place first (if smaller), check the file system
@@ -1191,6 +1291,13 @@ pub fn mount_toggle(d: &Disk, partition: &str, mount: bool) -> Result<ToolComman
         .ok_or_else(|| format!("{partition} is not on {}.", d.id))?;
     if p.fs == crate::FsKind::Unallocated {
         return Err("Free space can't be mounted.".into());
+    }
+    let mounted = p.mount_point.is_some()
+        || p.apfs_container
+            .as_ref()
+            .is_some_and(|c| c.volumes.iter().any(|v| v.mount_point.is_some()));
+    if mount && !mounted && !p.fs.mountable() {
+        return Err(format!("macOS can't mount {} partitions.", p.fs.label()));
     }
     Ok(match (&p.apfs_container, mount) {
         (Some(c), true) => ToolCommand::new(&d.id, true, &["mountDisk", &c.id]),
