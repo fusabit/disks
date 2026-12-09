@@ -588,6 +588,11 @@ pub struct ResizeInfo {
     /// disk): the app reads them through the helper when the user asks to
     /// resize, then plans again.
     pub needs_admin: bool,
+    /// What its file system supports (`supported::supported`), and the
+    /// size item to offer, if any (`supported::size_action`). The menus,
+    /// the map's handles and the details panel follow these.
+    pub supports: crate::supported::Supported,
+    pub size_action: Option<crate::supported::SizeAction>,
 }
 
 /// Why a partition can't be renamed yet on a physical disk: its file
@@ -973,6 +978,15 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
 }
 
 fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
+    let mut info = resize_range_info(d, sim, id);
+    if let Some(p) = d.partitions.iter().find(|p| p.id == id) {
+        info.supports = crate::supported::supported(p.fs, p.details_need_admin);
+        info.size_action = crate::supported::size_action(info.supports, &info);
+    }
+    info
+}
+
+fn resize_range_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
     match move_range(d, sim, id) {
         Ok((r, move_reason)) => {
             let (edge_min_start, edge_max_start) = start_edge_range(&r, move_reason.as_deref());
@@ -989,6 +1003,8 @@ fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
                 edge_max_start,
                 move_reason,
                 needs_admin: false,
+                supports: Default::default(),
+                size_action: None,
             }
         }
         Err(reason) if reason == RESIZE_NEEDS_ADMIN => unread_info(d, sim, id),
@@ -1009,6 +1025,8 @@ fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
                 move_reason: Some(reason.clone()),
                 needs_admin: reason == RESIZE_NEEDS_ADMIN,
                 reason: Some(reason),
+                supports: Default::default(),
+                size_action: None,
             }
         }
     }
@@ -1059,6 +1077,8 @@ fn unread_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
         edge_max_start: start,
         move_reason,
         needs_admin: true,
+        supports: Default::default(),
+        size_action: None,
     }
 }
 

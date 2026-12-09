@@ -13,6 +13,7 @@ pub mod ops;
 pub mod probe;
 pub mod queue;
 pub mod safety;
+pub mod supported;
 pub mod table;
 pub mod units;
 pub mod verify;

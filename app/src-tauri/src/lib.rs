@@ -877,9 +877,11 @@ fn set_menu_state(
     app: AppHandle,
     enabled: HashMap<String, bool>,
     labels: Option<HashMap<String, String>>,
+    visible: Option<HashMap<String, bool>>,
 ) {
     menu::set_enabled(&app, &enabled);
     menu::set_labels(&app, &labels.unwrap_or_default());
+    menu::set_visible(&app, &visible.unwrap_or_default());
 }
 
 fn open_about(app: &AppHandle) {

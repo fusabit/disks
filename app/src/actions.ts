@@ -916,7 +916,7 @@ export function resizeDialog(opts: {
     });
   }
   dialog = openDialog({
-    title: "Move/Resize Partition",
+    title: info.sizeAction === "move" ? "Move Partition" : "Move/Resize Partition",
     wide: true,
     body: [
       h("p", { class: "muted small" }, `${part.displayName} · ${part.fs.label} · now ${formatBytes(info.current)} on ${diskTitle(d)}.`),

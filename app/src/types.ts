@@ -193,6 +193,23 @@ export interface ResizeInfo {
   /** A physical disk only root can read: Resize first reads the partition
    *  through the helper (administrator prompt), then resizes as usual. */
   needsAdmin: boolean;
+  /** What its file system supports (core's `supported`): menus, map and
+   *  details panel show only these. */
+  supports: Supported;
+  /** The size item to offer, if any (core's `size_action`): "Resize…",
+   *  or "Move…" for exFAT (moves at its size) with free space next to it. */
+  sizeAction: "resize" | "move" | null;
+}
+
+/** What a partition's file system supports (core's `supported`). Unmount
+ *  is offered whenever a partition is mounted. */
+export interface Supported {
+  format: boolean;
+  rename: boolean;
+  resize: boolean;
+  move: boolean;
+  mount: boolean;
+  check: boolean;
 }
 
 /** Seconds, at the fastest and slowest likely speed. */

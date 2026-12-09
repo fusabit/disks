@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 
-use tauri::menu::{Menu, MenuItem, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use std::sync::Mutex;
+
+use tauri::menu::{Menu, MenuItem, MenuItemBuilder, PredefinedMenuItem, Submenu, SubmenuBuilder};
 use tauri::{AppHandle, Manager, Runtime, Wry};
 
 pub const ABOUT: &str = "about";
@@ -27,6 +29,26 @@ pub const ACTION_ITEMS: [(&str, &str, Option<&str>); 11] = [
 
 /// Kept so items can be enabled and disabled later.
 pub struct MenuItems(pub HashMap<String, MenuItem<Wry>>);
+
+/// The Partition menu, in order (`None`: a separator). Items the selected
+/// partition's file system doesn't support are left out (`set_visible`).
+const PARTITION_ITEMS: [Option<&str>; 8] = [
+    Some("partition.new"),
+    Some("partition.delete"),
+    Some("partition.format"),
+    Some("partition.rename"),
+    Some("partition.resize"),
+    None,
+    Some("partition.mount"),
+    Some("partition.check"),
+];
+
+/// The Partition submenu and the items it shows now.
+pub struct PartitionMenu {
+    menu: Submenu<Wry>,
+    separator: PredefinedMenuItem<Wry>,
+    shown: Mutex<Vec<&'static str>>,
+}
 
 fn item<R: Runtime>(
     app: &AppHandle<R>,
@@ -73,16 +95,15 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .separator()
         .item(&get("refresh"))
         .build()?;
-    let partition = SubmenuBuilder::new(app, "Partition")
-        .item(&get("partition.new"))
-        .item(&get("partition.delete"))
-        .item(&get("partition.format"))
-        .item(&get("partition.rename"))
-        .item(&get("partition.resize"))
-        .separator()
-        .item(&get("partition.mount"))
-        .item(&get("partition.check"))
-        .build()?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let mut b = SubmenuBuilder::new(app, "Partition");
+    for entry in PARTITION_ITEMS {
+        b = match entry {
+            Some(id) => b.item(&get(id)),
+            None => b.item(&separator),
+        };
+    }
+    let partition = b.build()?;
     let window = SubmenuBuilder::new(app, "Window")
         .item(&PredefinedMenuItem::minimize(app, None)?)
         .item(&PredefinedMenuItem::maximize(app, None)?)
@@ -90,6 +111,11 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .item(&PredefinedMenuItem::close_window(app, None)?)
         .build()?;
 
+    app.manage(PartitionMenu {
+        menu: partition.clone(),
+        separator,
+        shown: Mutex::new(PARTITION_ITEMS.iter().flatten().copied().collect()),
+    });
     app.manage(MenuItems(items));
     Menu::with_items(app, &[&app_menu, &edit, &disk, &partition, &window])
 }
@@ -113,4 +139,46 @@ pub fn set_labels(app: &AppHandle, labels: &HashMap<String, String>) {
             }
         }
     }
+}
+
+/// Shows only the Partition items marked visible (missing ones stay
+/// shown): an operation the selected partition's file system doesn't
+/// support is not in the menu at all. The submenu is rebuilt only when the
+/// set changes.
+pub fn set_visible(app: &AppHandle, visible: &HashMap<String, bool>) {
+    let (Some(pm), Some(items)) = (app.try_state::<PartitionMenu>(), app.try_state::<MenuItems>())
+    else {
+        return;
+    };
+    let want: Vec<&'static str> = PARTITION_ITEMS
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|id| visible.get(*id).copied().unwrap_or(true))
+        .collect();
+    let mut shown = pm.shown.lock().unwrap();
+    if *shown == want {
+        return;
+    }
+    while let Ok(Some(_)) = pm.menu.remove_at(0) {}
+    // A separator only between two groups that both show something.
+    let mut pending_separator = false;
+    let mut any = false;
+    for entry in PARTITION_ITEMS {
+        match entry {
+            None => pending_separator = any,
+            Some(id) if want.contains(&id) => {
+                if pending_separator {
+                    let _ = pm.menu.append(&pm.separator);
+                    pending_separator = false;
+                }
+                if let Some(i) = items.0.get(id) {
+                    let _ = pm.menu.append(i);
+                    any = true;
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    *shown = want;
 }

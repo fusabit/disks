@@ -32,7 +32,11 @@ export const api = {
   resumeMove: (disk: string) => invoke<ApplyReport>("resume_move", { disk }),
   discardMove: (disk: string) => invoke<void>("discard_move", { disk }),
   info: () => invoke<AppInfo>("app_info"),
-  setMenu: (enabled: Record<string, boolean>, labels?: Record<string, string>) => invoke<void>("set_menu_state", { enabled, labels }),
+  /** Menu bar items: enabled, their text, and whether they are shown at
+   *  all (items the selected partition's file system doesn't support are
+   *  hidden). */
+  setMenu: (enabled: Record<string, boolean>, labels?: Record<string, string>, visible?: Record<string, boolean>) =>
+    invoke<void>("set_menu_state", { enabled, labels, visible }),
   /** Mount or unmount a partition now (not queued; no data changes).
    *  `inUse` lists apps that kept an unmount from happening. */
   setMounted: (disk: string, partition: string, mount: boolean) =>

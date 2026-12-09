@@ -14,7 +14,7 @@ import { runIntro } from "./logo";
 import { applyChanges, canMoveAtAll, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, loadFsLimits, mountNow, newPartitionDialog, newTableDialog, renameDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
 import { initTheme, themeSwitch } from "./theme";
 import { attachTooltip } from "./tooltip";
-import type { ApfsContainer, ApfsVolume, Disk, DiskPreview, FsKey, FsKind, Inventory, NewFs, Operation, Partition, PendingMove, Plan, ResizeInfo } from "./types";
+import type { ApfsContainer, ApfsVolume, Disk, DiskPreview, FsKey, FsKind, Inventory, NewFs, Operation, Partition, PendingMove, Plan, ResizeInfo, Supported } from "./types";
 import { dialogOpen, openContextMenu, alertDialog, type MenuEntry } from "./ui";
 import { loadViewPrefs, viewMenu } from "./view";
 
@@ -507,6 +507,8 @@ function syncControls(): void {
   const canCheck = !!d && !checkLockReason(d);
   const live = row?.kind === "existing";
   const info = live && d ? resizeInfoOf(d, row.key) : null;
+  const sup = live && d ? supportsOf(d, row) : null;
+  const mounted = !!row && live && mountPointsOf(row.part).length > 0;
   void api
     .setMenu({
       undo: !busy && queue.length > 0,
@@ -515,35 +517,51 @@ function syncControls(): void {
       "disk.check": canCheck,
       "partition.new": canChange && row?.kind === "free" && !previewOf(d!).newPartitionBlocked,
       "partition.delete": canChange && live,
-      "partition.format": canChange && live,
-      "partition.rename": canChange && live && canRename(row),
-      "partition.resize": canChange && live && canOfferResize(info),
+      "partition.format": canChange && live && !!sup?.format,
+      "partition.rename": canChange && live && canRename(d, row),
+      "partition.resize": canChange && live && (canOfferResize(info) || (!!info && !!d && !!row.part && !!recreateOf(d, row.part, info))),
       "partition.check": canCheck && row?.kind === "existing" && !isDeleted(d!, row.key),
-      "partition.mount": canChange && !!row && canMount(row),
-    }, { "partition.mount": row && mountPointsOf(row.part).length ? "Unmount" : "Mount" })
+      "partition.mount": canChange && !!row && !!d && canMount(d, row),
+    }, {
+      "partition.mount": mounted ? "Unmount" : "Mount",
+      "partition.resize": info?.sizeAction === "move" ? "Move…" : "Resize…",
+    }, {
+      // Shown only where the file system supports it (core's `supported`);
+      // with no partition selected, every item shows (disabled).
+      "partition.format": !live || !!sup?.format,
+      "partition.rename": !live || !!sup?.rename,
+      "partition.resize": !live || !!info?.sizeAction,
+      "partition.check": !live || !!sup?.check,
+      "partition.mount": !live || mounted || !!sup?.mount,
+    })
     .catch(() => {});
+}
+
+/** What the partition's file system supports (core's `supported`, the
+ *  one rule for menus, map and details panel). Null for anything but a
+ *  partition as it is now. */
+function supportsOf(d: Disk, row: Row | null): Supported | null {
+  if (!row || row.kind !== "existing" || !row.part) return null;
+  return resizeInfoOf(d, row.key)?.supports ?? null;
 }
 
 /** Mount and Unmount apply to partitions as they are now (not to queued
  *  new ones or free space): Unmount whenever it is mounted, Mount for
- *  every file system macOS can mount (core's `mountable`). */
-function canMount(row: Row): boolean {
+ *  every file system macOS can mount. */
+function canMount(d: Disk, row: Row): boolean {
   if (row.kind !== "existing" || !row.part) return false;
-  return mountPointsOf(row.part).length > 0 || row.part.fs.mountable;
+  return mountPointsOf(row.part).length > 0 || !!supportsOf(d, row)?.mount;
 }
 
-/** File systems Rename knows (core's `rename_check`; FAT12 by FAT16's
- *  rules). A partition only root can read is read first. */
-const RENAMABLE: FsKey[] = ["apfs", "hfsplus", "exfat", "fat32", "fat16", "fat12", "ntfs", "ext2", "ext3", "ext4"];
-
-function canRename(row: Row | null): boolean {
-  if (!row || row.kind !== "existing" || !row.part) return false;
-  return RENAMABLE.includes(row.fs.key) || (row.part.detailsNeedAdmin && row.part.fs.key === "unknown");
+/** Rename is offered where core knows the file system's name rules. A
+ *  partition only root can read is read first. */
+function canRename(d: Disk, row: Row | null): boolean {
+  return !!supportsOf(d, row)?.rename;
 }
 
 /** "Mount" or "Unmount", whichever applies; runs at once (no queue). */
 function mountEntry(d: Disk, row: Row, lock: string | null): MenuEntry[] {
-  if (!canMount(row)) return [];
+  if (!canMount(d, row)) return [];
   const mounted = mountPointsOf(row.part).length > 0;
   return [{ label: mounted ? "Unmount" : "Mount", disabled: !!lock, onSelect: () => toggleMount(d, row) }];
 }
@@ -656,24 +674,31 @@ function rowMenu(d: Disk, row: Row): MenuEntry[] {
     }
     case "existing": {
       const info = resizeInfoOf(d, row.key);
+      const sup = supportsOf(d, row);
       const part = d.partitions.find((p) => p.id === row.key);
+      // Only what the file system supports is shown (core's `supported`);
+      // what it supports but can't do now is shown disabled, with why.
+      const sizeAction = info?.sizeAction ?? null;
       const noResize =
-        info?.needsAdmin || (info && part && recreateOf(d, part, info))
+        !info || info.needsAdmin || (part && recreateOf(d, part, info))
           ? null
-          : (info?.reason ?? (info && !canOfferResize(info) ? "There is no room to grow and nothing to shrink." : null));
+          : (info.reason ?? (!canOfferResize(info) ? "There is no room to grow and nothing to shrink." : null));
       entries.push(
         { header: row.name },
         ...lockedEntries(lock ?? checkLock),
-        { label: "Format…", disabled: !!lock, onSelect: () => formatPartition(d, row) },
-        { label: "Rename…", disabled: !!lock || !canRename(row), onSelect: () => renamePartition(d, row) },
-        ...(!canRename(row) && !lock ? [{ note: `${row.fs.label} partitions can't be renamed.` }] : []),
-        { label: "Resize…", disabled: !!lock || !info || !!noResize, onSelect: () => resizePartition(d, row) },
-        ...(noResize && !lock ? [{ note: noResize }] : []),
-        ...(info?.needsAdmin && !lock ? [{ note: "Asks for administrator rights to read the partition first." }] : []),
+        ...(sup?.format ? [{ label: "Format…", disabled: !!lock, onSelect: () => formatPartition(d, row) }] : []),
+        ...(sup?.rename ? [{ label: "Rename…", disabled: !!lock, onSelect: () => renamePartition(d, row) }] : []),
+        ...(sizeAction
+          ? [
+              { label: sizeAction === "move" ? "Move…" : "Resize…", disabled: !!lock || !!noResize, onSelect: () => resizePartition(d, row) },
+              ...(noResize && !lock ? [{ note: noResize }] : []),
+              ...(info?.needsAdmin && !lock ? [{ note: "Asks for administrator rights to read the partition first." }] : []),
+            ]
+          : []),
         { label: "Delete Partition", danger: true, disabled: !!lock, onSelect: () => deletePartition(d, row.key) },
         "separator",
         ...mountEntry(d, row, lock),
-        { label: "Check Partition for Errors", disabled: !!checkLock, onSelect: () => check(d, row.key) },
+        ...(sup?.check ? [{ label: "Check Partition for Errors", disabled: !!checkLock, onSelect: () => check(d, row.key) }] : []),
       );
       break;
     }
@@ -744,7 +769,7 @@ function formatPartition(d: Disk, row: Row): void {
  *  any other change. A partition only root can read (its file system is
  *  not known yet) is read through the helper first. */
 function renamePartition(d: Disk, row: Row): void {
-  if (lockReason(d) || !row.part || !canRename(row)) return;
+  if (lockReason(d) || !row.part || !canRename(d, row)) return;
   const part = row.part;
   if (part.detailsNeedAdmin && part.fs.key === "unknown") {
     void (async () => {
@@ -752,7 +777,7 @@ function renamePartition(d: Disk, row: Row): void {
       const p = fresh?.partitions.find((x) => x.offset === part.offset && x.size === part.size);
       const r = fresh && p ? rowsOf(fresh).find((x) => x.kind === "existing" && x.key === p.id) : null;
       if (!fresh || !r) return;
-      if (!canRename(r) || r.part?.fs.key === "unknown") {
+      if (!canRename(fresh, r) || r.part?.fs.key === "unknown") {
         alertDialog("Can't rename this partition", `${r.fs.label} partitions can't be renamed.`);
         return;
       }
@@ -809,7 +834,7 @@ function resizePartition(d: Disk, row: Row): void {
     void readThenResize(d, part);
     return;
   }
-  if (!info || (!canOfferResize(info) && !recreateOf(d, part, info))) return;
+  if (!info || !info.sizeAction || (!canOfferResize(info) && !recreateOf(d, part, info))) return;
   resizeDialog({
     disk: d,
     part,
@@ -961,19 +986,19 @@ function onMenuItem(id: string): void {
       if (row?.kind === "existing") deletePartition(d, row.key);
       break;
     case "partition.format":
-      if (row?.kind === "existing") formatPartition(d, row);
+      if (row?.kind === "existing" && supportsOf(d, row)?.format) formatPartition(d, row);
       break;
     case "partition.rename":
-      if (row?.kind === "existing" && canRename(row)) renamePartition(d, row);
+      if (row?.kind === "existing" && canRename(d, row)) renamePartition(d, row);
       break;
     case "partition.resize":
       if (row?.kind === "existing") resizePartition(d, row);
       break;
     case "partition.check":
-      if (row?.kind === "existing") check(d, row.key);
+      if (row?.kind === "existing" && supportsOf(d, row)?.check) check(d, row.key);
       break;
     case "partition.mount":
-      if (row && canMount(row)) toggleMount(d, row);
+      if (row && canMount(d, row)) toggleMount(d, row);
       break;
   }
 }
@@ -1169,7 +1194,9 @@ function renderMap(d: Disk, key: string | null): HTMLElement {
       const row = rows[i];
       if (row.kind !== "existing" || !row.part) continue;
       const info = resizeInfoOf(d, row.key);
-      if (!info || (info.reason && !info.needsAdmin)) continue;
+      // No handles where the file system can't resize or move (core's
+      // `size_action`), nor where it can't now.
+      if (!info || !info.sizeAction || (info.reason && !info.needsAdmin)) continue;
       const prev = rows[i - 1]?.kind === "free" ? { row: rows[i - 1], el: wraps[i - 1] } : null;
       const next = rows[i + 1]?.kind === "free" ? { row: rows[i + 1], el: wraps[i + 1] } : null;
       // A fixed size (exFAT) has no edges: the dialog moves it.
@@ -1647,9 +1674,9 @@ function renderDetails(d: Disk, key: string | null): HTMLElement {
   rows.push(
     ["File system", row.formatted ? `${p.fs.label} → ${row.fs.label}` : p.fs.label],
     ["Size", `${formatBytes(p.size)} (${p.size.toLocaleString("en-US")} bytes)`],
-    ...(info && !info.reason && !lockReason(d)
+    ...(info?.supports.resize && !info.reason && !lockReason(d)
       ? [["Resize range", `${formatBytes(info.min)} to ${formatBytes(info.max)}`] as [string, string]]
-      : info?.needsAdmin && !lockReason(d)
+      : info?.needsAdmin && info.supports.resize && !lockReason(d)
         ? [["Resize range", "Read when you drag an edge or choose Resize (needs administrator rights)"] as [string, string]]
         : []),
     ["Used / free", used != null ? usageBar(used, p.size, usageNote) : p.mountPoint ? "Unknown" : "Unknown (not mounted)"],
