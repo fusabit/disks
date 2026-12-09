@@ -593,6 +593,10 @@ pub struct ResizeInfo {
     /// the map's handles and the details panel follow these.
     pub supports: crate::supported::Supported,
     pub size_action: Option<crate::supported::SizeAction>,
+    /// Its menu item and dialog title ("Resize/Move…", "Resize Partition";
+    /// `SizeAction::label`, `title`), so the app never names it itself.
+    pub size_label: Option<&'static str>,
+    pub size_title: Option<&'static str>,
 }
 
 /// Why a partition can't be renamed yet on a physical disk: its file
@@ -982,6 +986,8 @@ fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
     if let Some(p) = d.partitions.iter().find(|p| p.id == id) {
         info.supports = crate::supported::supported(p.fs, p.details_need_admin);
         info.size_action = crate::supported::size_action(info.supports, &info);
+        info.size_label = info.size_action.map(|a| a.label());
+        info.size_title = info.size_action.map(|a| a.title());
     }
     info
 }
@@ -1005,6 +1011,8 @@ fn resize_range_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
                 needs_admin: false,
                 supports: Default::default(),
                 size_action: None,
+                size_label: None,
+                size_title: None,
             }
         }
         Err(reason) if reason == RESIZE_NEEDS_ADMIN => unread_info(d, sim, id),
@@ -1027,6 +1035,8 @@ fn resize_range_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
                 reason: Some(reason),
                 supports: Default::default(),
                 size_action: None,
+                size_label: None,
+                size_title: None,
             }
         }
     }
@@ -1079,6 +1089,8 @@ fn unread_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
         needs_admin: true,
         supports: Default::default(),
         size_action: None,
+        size_label: None,
+        size_title: None,
     }
 }
 
@@ -1099,6 +1111,47 @@ pub fn created_extent(
     let end = start.checked_add(size)?.min(region.offset + region.size);
     let len = end.saturating_sub(start) / block * block;
     (len > 0).then_some((start, len))
+}
+
+/// Where a new partition can go in a free region: New Partition's bar,
+/// fields and drag (like the Move/Resize dialog's), and the check of a
+/// queued `CreatePartition`, use only this. Any whole-MiB start from
+/// `min_start` on is accepted, with a size up to `max_end - start`, so
+/// the partition can sit at the start, the end or anywhere between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewPlacement {
+    /// The first whole MiB of the free region.
+    pub min_start: u64,
+    /// The last whole MiB a new partition may end at (a MiB is kept free
+    /// before the region's end, as for a partition at the region's start).
+    pub max_end: u64,
+}
+
+impl NewPlacement {
+    /// The largest size at `start` (0 where nothing fits or the start is
+    /// not a whole MiB inside the range).
+    pub fn max_size_at(&self, start: u64) -> u64 {
+        if start % MIB != 0 || start < self.min_start {
+            return 0;
+        }
+        self.max_end.saturating_sub(start)
+    }
+
+    /// The start that puts a partition of `size` as far right as it goes
+    /// (a whole MiB), or `None` if it doesn't fit at all.
+    pub fn last_start(&self, size: u64) -> Option<u64> {
+        let s = self.max_end.checked_sub(size)? / MIB * MIB;
+        (s >= self.min_start).then_some(s)
+    }
+}
+
+/// [`NewPlacement`] for the free region at `offset` with `size` bytes, or
+/// `None` when not even one MiB fits.
+pub fn new_placement(offset: u64, size: u64) -> Option<NewPlacement> {
+    let min_start = round_up_mib(offset);
+    let max_end = (offset + size).saturating_sub(MIB) / MIB * MIB;
+    (max_end > min_start).then_some(NewPlacement { min_start, max_end })
 }
 
 pub fn max_new_partition_size(free_region_size: u64) -> u64 {
@@ -1234,17 +1287,17 @@ fn simulate(
             }
             let region = sim.regions[idx].clone();
             let end = region.offset + region.size;
-            let room = match *start {
-                None => region.size,
-                Some(s) if s % MIB != 0 => {
+            let placement = new_placement(region.offset, region.size);
+            let max = match (*start, placement) {
+                (None, _) => max_new_partition_size(region.size),
+                (Some(s), _) if s % MIB != 0 => {
                     return Err("A new partition must start on a whole MiB.".into())
                 }
-                Some(s) if s < region.offset || s >= end => {
+                (Some(s), _) if s < region.offset || s >= end => {
                     return Err("That start is not in this free space.".into())
                 }
-                Some(s) => end - s,
+                (Some(s), p) => p.map_or(0, |p| p.max_size_at(s)),
             };
-            let max = max_new_partition_size(room);
             if let Some(problem) = fs.size_problem(*size) {
                 return Err(problem);
             }

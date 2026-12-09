@@ -1745,3 +1745,136 @@ fn rename_of_an_apfs_container_renames_its_volume() {
         vec!["diskutil rename disk6s1 Pictures"]
     );
 }
+
+// ---------------------------------------------------------------- new partition placement
+
+fn create_at(offset: u64, start: u64, size: u64) -> Operation {
+    Operation::CreatePartition {
+        disk: "disk5".into(),
+        offset,
+        size,
+        fs: NewFs::Exfat,
+        name: "X".into(),
+        start: Some(start),
+    }
+}
+
+/// (start, size) of the new partition, and the free regions around it.
+fn placed(p: &Plan) -> ((u64, u64), Vec<(u64, u64)>) {
+    let d = &p.previews[0];
+    let new = d
+        .regions
+        .iter()
+        .find(|r| matches!(r.content, RegionContent::New { .. }))
+        .map(|r| (r.offset, r.size))
+        .unwrap();
+    (new, free_regions(d))
+}
+
+#[test]
+fn new_placement_is_whole_mib_inside_the_free_space() {
+    // A region that starts and ends off a MiB.
+    let p = new_placement(10 * MIB + 512, 100 * MIB).unwrap();
+    assert_eq!(p.min_start, 11 * MIB);
+    assert_eq!(p.max_end, 109 * MIB);
+    assert_eq!(p.max_size_at(11 * MIB), 98 * MIB);
+    assert_eq!(p.max_size_at(60 * MIB), 49 * MIB);
+    assert_eq!(p.max_size_at(10 * MIB), 0, "before the first MiB");
+    assert_eq!(p.max_size_at(60 * MIB + 4096), 0, "not a whole MiB");
+    assert_eq!(p.max_size_at(109 * MIB), 0);
+    assert_eq!(p.last_start(20 * MIB), Some(89 * MIB));
+    assert_eq!(
+        p.last_start(20 * MIB + 1),
+        Some(88 * MIB),
+        "rounded down to a MiB"
+    );
+    assert_eq!(p.last_start(98 * MIB), Some(11 * MIB));
+    assert_eq!(p.last_start(98 * MIB + 1), None);
+    // An aligned region: a MiB stays free at its end, as before.
+    let a = new_placement(100 * MIB, 50 * MIB).unwrap();
+    assert_eq!((a.min_start, a.max_end), (100 * MIB, 149 * MIB));
+    assert_eq!(a.max_size_at(a.min_start), max_new_partition_size(50 * MIB));
+    // Too small for anything.
+    assert_eq!(new_placement(100 * MIB + 1, MIB), None);
+}
+
+#[test]
+fn a_new_partition_goes_at_the_start_the_end_or_between() {
+    let i = inv(vec![test_image()]);
+    let now = plan(&i, &[], RELEASE);
+    let (off, size) = *free_regions(&now.previews[0]).last().unwrap();
+    let pl = new_placement(off, size).unwrap();
+    let n = 100 * MIB;
+
+    // At the start: free space after it only.
+    let p = plan(&i, &[create_at(off, pl.min_start, n)], RELEASE);
+    assert_eq!(p.error, None);
+    let ((s, len), _) = placed(&p);
+    assert_eq!((s, len), (pl.min_start, n));
+
+    // At the end: as far right as it goes, free space before it.
+    let last = pl.last_start(n).unwrap();
+    let p = plan(&i, &[create_at(off, last, n)], RELEASE);
+    assert_eq!(p.error, None);
+    let ((s, len), free) = placed(&p);
+    assert_eq!((s, len), (last, n));
+    assert!(
+        free.iter().any(|&(o, sz)| o == off && o + sz == last),
+        "{free:?}"
+    );
+    assert_eq!(s + len, pl.max_end);
+
+    // In the middle: free space on both sides.
+    let mid = (pl.min_start + last) / 2 / MIB * MIB;
+    let p = plan(&i, &[create_at(off, mid, n)], RELEASE);
+    assert_eq!(p.error, None);
+    let ((s, _), free) = placed(&p);
+    assert_eq!(s, mid);
+    assert!(free.iter().any(|&(o, _)| o == off));
+    assert!(free.iter().any(|&(o, _)| o == mid + n));
+
+    // The largest size at every one of those starts is accepted, a MiB
+    // more is not.
+    for start in [pl.min_start, mid, last] {
+        let max = pl.max_size_at(start);
+        assert_eq!(
+            plan(&i, &[create_at(off, start, max)], RELEASE).error,
+            None,
+            "{start}"
+        );
+        let e = plan(&i, &[create_at(off, start, max + MIB)], RELEASE)
+            .error
+            .unwrap();
+        assert!(e.message.starts_with("At most"), "{}", e.message);
+    }
+}
+
+#[test]
+fn a_new_partition_must_start_on_a_whole_mib_inside_the_free_space() {
+    let i = inv(vec![test_image()]);
+    let now = plan(&i, &[], RELEASE);
+    let (off, size) = *free_regions(&now.previews[0]).last().unwrap();
+    let pl = new_placement(off, size).unwrap();
+    let msg = |start: u64| {
+        plan(&i, &[create_at(off, start, 50 * MIB)], RELEASE)
+            .error
+            .map(|e| e.message)
+    };
+    assert_eq!(msg(pl.min_start + 3 * MIB), None);
+    assert_eq!(
+        msg(pl.min_start + 3 * MIB + 512).as_deref(),
+        Some("A new partition must start on a whole MiB.")
+    );
+    assert_eq!(
+        msg(pl.min_start - MIB).as_deref(),
+        Some("That start is not in this free space.")
+    );
+    assert_eq!(
+        msg((off + size).div_ceil(MIB) * MIB).as_deref(),
+        Some("That start is not in this free space.")
+    );
+    // Past the last start for its size: it would not fit.
+    assert!(msg(pl.last_start(50 * MIB).unwrap() + MIB)
+        .unwrap()
+        .starts_with("At most"));
+}

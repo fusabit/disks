@@ -209,6 +209,14 @@ fn new_fs_limits() -> Vec<FsLimits> {
         .collect()
 }
 
+/// Where a new partition can go in the free region at `offset` with
+/// `size` bytes (core's `new_placement`): New Partition's bar and fields
+/// use only this. Pure.
+#[tauri::command]
+fn new_placement(offset: u64, size: u64) -> Option<ops::NewPlacement> {
+    ops::new_placement(offset, size)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CheckResult {
@@ -978,6 +986,7 @@ pub fn run() {
             check_name,
             check_rename,
             new_fs_limits,
+            new_placement,
             check_for_errors,
             inspect_disk,
             apply_operations,

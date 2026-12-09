@@ -21,7 +21,7 @@ pub const ACTION_ITEMS: [(&str, &str, Option<&str>); 11] = [
     ("partition.delete", "Delete Partition", None),
     ("partition.format", "Format…", None),
     ("partition.rename", "Rename…", None),
-    ("partition.resize", "Resize…", None),
+    ("partition.resize", "Resize/Move…", None),
     ("partition.check", "Check Partition for Errors", None),
     // "Mount" or "Unmount", whichever applies to the selection.
     ("partition.mount", "Mount", None),

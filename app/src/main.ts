@@ -524,7 +524,7 @@ function syncControls(): void {
       "partition.mount": canChange && !!row && !!d && canMount(d, row),
     }, {
       "partition.mount": mounted ? "Unmount" : "Mount",
-      "partition.resize": info?.sizeAction === "move" ? "Move…" : "Resize…",
+      "partition.resize": info?.sizeLabel ?? "Resize/Move…",
     }, {
       // Shown only where the file system supports it (core's `supported`);
       // with no partition selected, every item shows (disabled).
@@ -690,7 +690,7 @@ function rowMenu(d: Disk, row: Row): MenuEntry[] {
         ...(sup?.rename ? [{ label: "Rename…", disabled: !!lock, onSelect: () => renamePartition(d, row) }] : []),
         ...(sizeAction
           ? [
-              { label: sizeAction === "move" ? "Move…" : "Resize…", disabled: !!lock || !!noResize, onSelect: () => resizePartition(d, row) },
+              { label: info?.sizeLabel ?? "Resize/Move…", disabled: !!lock || !!noResize, onSelect: () => resizePartition(d, row) },
               ...(noResize && !lock ? [{ note: noResize }] : []),
               ...(info?.needsAdmin && !lock ? [{ note: "Asks for administrator rights to read the partition first." }] : []),
             ]
@@ -745,7 +745,7 @@ function newTable(d: Disk): void {
 function newPartition(d: Disk, row: Row): void {
   if (lockReason(d) || row.kind !== "free") return;
   const step = queue.length;
-  newPartitionDialog({
+  void newPartitionDialog({
     disk: d,
     free: { offset: row.offset, size: row.size },
     tryOp: tryOperation,

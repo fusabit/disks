@@ -30,14 +30,36 @@ pub struct Supported {
     pub check: bool,
 }
 
-/// The size menu item a partition gets, if any: "Resize…" (the
-/// Move/Resize dialog), or "Move…" for a file system that can only move
-/// at its own size (exFAT).
+/// The size menu item a partition gets, if any, named like GParted's:
+/// "Resize/Move…" for a file system that can do both, "Resize…" for one
+/// that can only be resized (APFS), "Move…" for one that can only move at
+/// its own size (exFAT). All open the Move/Resize dialog, titled to match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SizeAction {
+    ResizeMove,
     Resize,
     Move,
+}
+
+impl SizeAction {
+    /// The menu item (context menu and Partition menu).
+    pub fn label(self) -> &'static str {
+        match self {
+            SizeAction::ResizeMove => "Resize/Move…",
+            SizeAction::Resize => "Resize…",
+            SizeAction::Move => "Move…",
+        }
+    }
+
+    /// The dialog's title: the menu item without its ellipsis.
+    pub fn title(self) -> &'static str {
+        match self {
+            SizeAction::ResizeMove => "Resize/Move Partition",
+            SizeAction::Resize => "Resize Partition",
+            SizeAction::Move => "Move Partition",
+        }
+    }
 }
 
 /// What a partition with file system `fs` supports. `unread`: a partition
@@ -81,10 +103,16 @@ pub fn supported(fs: FsKind, unread: bool) -> Supported {
 /// to show none: its file system can neither resize nor move, or it can
 /// only move (exFAT) and there is no free space next to it or it can't
 /// move from where it is. A file system that can resize always gets
-/// "Resize…", disabled by the app when there is no room.
+/// "Resize/Move…" (or "Resize…" if it can't move), disabled by the app
+/// when there is no room. Whether it can move is the file system's
+/// support, not where it is now: the name stays the same on every disk.
 pub fn size_action(s: Supported, info: &ResizeInfo) -> Option<SizeAction> {
     if s.resize {
-        return Some(SizeAction::Resize);
+        return Some(if s.move_ {
+            SizeAction::ResizeMove
+        } else {
+            SizeAction::Resize
+        });
     }
     let room = info.min_start < info.start || info.max_end > info.start + info.current;
     (s.move_ && info.move_reason.is_none() && room).then_some(SizeAction::Move)

@@ -4,7 +4,7 @@
 
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AppInfo, ApplyReport, CheckResult, FsKey, FsLimits, Inventory, NameCheck, NewFs, Operation, PendingMove, Plan, Simplified } from "./types";
+import type { AppInfo, ApplyReport, CheckResult, FsKey, FsLimits, Inventory, NameCheck, NewFs, NewPlacement, Operation, PendingMove, Plan, Simplified } from "./types";
 
 export const inApp = isTauri();
 
@@ -21,6 +21,8 @@ export const api = {
   checkRename: (fs: FsKey, name: string) => invoke<NameCheck>("check_rename", { fs, name }),
   /** Every file system New Partition and Format offer, with its sizes. */
   fsLimits: () => invoke<FsLimits[]>("new_fs_limits"),
+  /** Where a new partition can go in a free region (core's `new_placement`). */
+  newPlacement: (offset: number, size: number) => invoke<NewPlacement | null>("new_placement", { offset, size }),
   inspect: (disk: string) => invoke<Inventory>("inspect_disk", { disk }),
   check: (disk: string, partition: string | null) => invoke<CheckResult>("check_for_errors", { disk, partition }),
   apply: (ops: Operation[]) => invoke<ApplyReport>("apply_operations", { ops }),

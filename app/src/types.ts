@@ -198,7 +198,11 @@ export interface ResizeInfo {
   supports: Supported;
   /** The size item to offer, if any (core's `size_action`): "Resize…",
    *  or "Move…" for exFAT (moves at its size) with free space next to it. */
-  sizeAction: "resize" | "move" | null;
+  sizeAction: "resizeMove" | "resize" | "move" | null;
+  /** Its menu item and dialog title from core ("Resize/Move…",
+   *  "Resize/Move Partition"; "Resize…" for APFS, "Move…" for exFAT). */
+  sizeLabel: string | null;
+  sizeTitle: string | null;
 }
 
 /** What a partition's file system supports (core's `supported`). Unmount
@@ -302,4 +306,11 @@ export interface Simplified {
   /** Earlier changes removed because they no longer have any effect. */
   removed: number;
   note: string | null;
+}
+
+/** Where a new partition can go in a free region (core's `NewPlacement`):
+ *  a whole-MiB start from `minStart`, ending by `maxEnd`. */
+export interface NewPlacement {
+  minStart: number;
+  maxEnd: number;
 }

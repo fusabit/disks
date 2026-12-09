@@ -5,7 +5,7 @@
 import { api, onProgress, type Progress } from "./api";
 import { h } from "./dom";
 import { diskTitle, formatBytes } from "./format";
-import type { CheckItem, CheckStatus, Disk, FsKey, FsKind, Inventory, NewFs, Operation, Partition, PendingMove, Plan, ResizeInfo, TableScheme } from "./types";
+import type { CheckItem, CheckStatus, Disk, FsKey, FsKind, Inventory, NewFs, NewPlacement, Operation, Partition, PendingMove, Plan, ResizeInfo, TableScheme } from "./types";
 import { openDialog, type Dialog } from "./ui";
 
 const MIB = 1024 * 1024;
@@ -227,151 +227,98 @@ export function snapStep(max: number): number {
   return n * p * MB;
 }
 
-export function newPartitionDialog(opts: {
+/** Where a new partition can go: core's `new_placement` (the same rule
+ *  in a plain browser with demo data, where core is not there). */
+async function placementIn(free: { offset: number; size: number }): Promise<NewPlacement> {
+  const minStart = Math.ceil(free.offset / MIB) * MIB;
+  const fallback = { minStart, maxEnd: Math.max(minStart, Math.floor((free.offset + free.size - MIB) / MIB) * MIB) };
+  try {
+    return (await api.newPlacement(free.offset, free.size)) ?? { minStart, maxEnd: minStart };
+  } catch {
+    return fallback;
+  }
+}
+
+/** New Partition, placed anywhere in the free space: free space before,
+ *  size and free space after, like Move/Resize (the same component), with
+ *  core's placement range. */
+export async function newPartitionDialog(opts: {
   disk: Disk;
   free: { offset: number; size: number };
   tryOp: (op: Operation) => Promise<Plan>;
   submit: Submit<Operation>;
-}): void {
+}): Promise<void> {
   const { disk: d, free } = opts;
+  const pl = await placementIn(free);
   let fs: NewFs = "exfat";
-  /** The whole free space: the bar's range. Sizes a file system can't
-   *  take stay reachable, and core's check says why. */
-  const room = Math.max(0, Math.floor((free.size - MIB) / MIB) * MIB);
-  const maxFor = (_f: NewFs) => room;
-  const minFor = minSizeFor;
-  let size = maxFor(fs);
+  const lo = pl.minStart;
+  const hi = Math.max(pl.minStart, pl.maxEnd);
+  /** The largest size at a start: up to the end of the free space. Sizes
+   *  a file system can't take stay reachable, and core's check says why. */
+  const maxAt = (s: number) => Math.max(0, hi - s);
   let name = "";
 
   const fsHelp = h("span", {});
   const nameFld = nameField(name, () => fs);
   const nameInput = nameFld.input;
-  const sizeInput = h("input", { type: "text", class: "input size-input", inputmode: "decimal", "aria-label": "Size" }) as HTMLInputElement;
-  const unitSelect = h("select", { class: "input unit", "aria-label": "Unit" }, h("option", { value: "MB" }, "MB"), h("option", { value: "GB" }, "GB")) as HTMLSelectElement;
-  const fill = h("div", { class: "size-fill" });
-  const handle = h("div", { class: "size-handle", role: "slider", tabindex: "0", "aria-label": "Partition size" });
-  const rest = h("div", { class: "size-rest" });
-  const sizeLabel = h("span", { class: "size-label" });
-  const restLabel = h("span", { class: "size-label free" });
-  const labels = labelRow(sizeLabel, restLabel);
-  const bar = h("div", { class: "size-bar" }, fill, rest, handle);
   const summary = h("p", { class: "summary-line", "aria-live": "polite" });
-  /** The size field holds typed text that `size` may not match exactly yet. */
-  let edited = false;
-
-  function showSize(): void {
-    const unit = size >= 1e9 ? "GB" : "MB";
-    unitSelect.value = unit;
-    const v = size / (unit === "GB" ? 1e9 : 1e6);
-    sizeInput.value = unit === "GB" ? String(Math.round(v * 100) / 100) : String(Math.round(v));
-    edited = false;
-  }
-
-  function drawBar(): void {
-    const max = maxFor(fs);
-    const pct = max > 0 ? Math.min(100, (size / max) * 100) : 0;
-    fill.className = `size-fill fs-${fsKey(fs)} new`;
-    fill.style.left = "0";
-    fill.style.width = `${pct}%`;
-    rest.style.left = `${pct}%`;
-    rest.style.width = `${100 - pct}%`;
-    rest.hidden = pct >= 100;
-    handle.style.left = `${pct}%`;
-    handle.setAttribute("aria-valuemin", String(minFor(fs)));
-    handle.setAttribute("aria-valuemax", String(max));
-    handle.setAttribute("aria-valuenow", String(size));
-    handle.setAttribute("aria-valuetext", formatBytes(size));
-    const left = Math.max(0, free.size - size);
-    placeLabels(labels, [
-      { el: sizeLabel, end: pct, text: formatBytes(size) },
-      { el: restLabel, end: 100, text: left > 0 ? `${formatBytes(left)} stays free` : "" },
-    ]);
-  }
-
-  function setSize(bytes: number, fromTyping = false): void {
-    const max = maxFor(fs);
-    // Whole MB, so typed and dragged sizes read as round numbers.
-    size = bytes >= max ? max : Math.max(0, Math.floor(bytes / MB) * MB);
-    if (!fromTyping) showSize();
-    drawBar();
-    markFits(fsGroup, size);
-    validate();
-  }
-
-  function snapped(bytes: number): number {
-    const max = maxFor(fs);
-    const step = snapStep(max);
-    if (max - bytes < step / 2) return max;
-    return Math.max(minFor(fs), Math.round(bytes / step) * step);
-  }
-
-  function sizeFromPointer(e: PointerEvent): void {
-    const r = bar.getBoundingClientRect();
-    const t = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-    setSize(snapped(t * maxFor(fs)));
-  }
-
-  bar.addEventListener("pointerdown", (e) => {
-    bar.setPointerCapture(e.pointerId);
-    handle.focus();
-    sizeFromPointer(e);
+  let dialog: Dialog | undefined;
+  const op = (): Operation => ({
+    kind: "createPartition",
+    disk: d.id,
+    offset: free.offset,
+    size: ed.size,
+    fs,
+    name,
+    // At the first MiB core places it there by itself.
+    ...(ed.start !== lo ? { start: ed.start } : {}),
   });
-  bar.addEventListener("pointermove", (e) => {
-    if (bar.hasPointerCapture(e.pointerId)) sizeFromPointer(e);
+  const check = liveCheck(summary, "Add to Queue", () => dialog, () => opts.tryOp(op()));
+  const ed = placementEditor({
+    lo,
+    hi,
+    start: lo,
+    size: maxAt(lo),
+    sizeLabel: "Size",
+    fillClass: () => `size-fill fs-${fsKey(fs)} new`,
+    min: () => Math.min(minSizeFor(fs), maxAt(lo)),
+    maxAt,
+    fixedSize: () => false,
+    canMove: () => true,
+    edgeRange: (end) => [lo, Math.max(lo, Math.floor((end - Math.min(minSizeFor(fs), end - lo)) / MIB) * MIB)],
+    home: null,
+    fixedReason: () => "",
+    onChange: () => {
+      markFits(fsGroup, ed.size);
+      check.run();
+    },
   });
-  handle.addEventListener("keydown", (e) => {
-    const step = snapStep(maxFor(fs)) * (e.shiftKey ? 10 : 1);
-    const moves: Record<string, number> = { ArrowRight: step, ArrowUp: step, ArrowLeft: -step, ArrowDown: -step };
-    if (e.key in moves) setSize(snapped(size + moves[e.key]));
-    else if (e.key === "Home") setSize(minFor(fs));
-    else if (e.key === "End") setSize(maxFor(fs));
-    else return;
-    e.preventDefault();
-  });
-  const typed = () => {
-    const v = parseFloat(sizeInput.value.replace(",", "."));
-    if (Number.isFinite(v)) setSize(v * (unitSelect.value === "GB" ? 1e9 : 1e6), true);
-  };
-  sizeInput.addEventListener("input", () => {
-    edited = true;
-    typed();
-  });
-  sizeInput.addEventListener("blur", showSize);
-  unitSelect.addEventListener("change", typed);
   nameInput.addEventListener("input", () => {
     name = nameInput.value;
-    validate();
+    check.run();
   });
-
-  function op(): Operation {
-    return { kind: "createPartition", disk: d.id, offset: free.offset, size, fs, name };
-  }
-  let dialog: Dialog | undefined;
-  const check = liveCheck(summary, "Add to Queue", () => dialog, () => opts.tryOp(op()));
-  const validate = () => check.run();
-  /** Takes the typed size as it stands (also when the field still has focus). */
   const commit = () => {
-    const v = parseFloat(sizeInput.value.replace(",", "."));
-    if (edited && Number.isFinite(v)) setSize(v * (unitSelect.value === "GB" ? 1e9 : 1e6));
+    ed.commit();
     name = nameInput.value;
   };
 
   const setFs = (v: NewFs) => {
-    const wasMax = size >= maxFor(fs) || size >= maxSizeFor(fs);
+    const max = maxAt(ed.start);
+    const wasMax = ed.size >= max || ed.size >= maxSizeFor(fs);
     fs = v;
     const help = `${FS_OPTIONS.find((o) => o.value === v)!.help} ${fsLimitText(v)}`;
     // A size that was "as large as possible" follows the new file
     // system's own largest size, and says so.
     const fsMax = maxSizeFor(v);
-    if (wasMax && fsMax < room) {
+    let size = wasMax ? max : ed.size;
+    if (wasMax && fsMax < max) {
       fsHelp.textContent = `${help} The size was set to its largest, ${formatBytes(fsMax)}.`;
-      nameFld.refresh();
-      setSize(Math.floor(fsMax / MIB) * MIB);
-      return;
-    }
-    fsHelp.textContent = help;
+      size = Math.floor(fsMax / MIB) * MIB;
+    } else fsHelp.textContent = help;
     nameFld.refresh();
-    setSize(wasMax ? maxFor(fs) : size);
+    ed.set(ed.start, size);
+    markFits(fsGroup, size);
+    check.run();
   };
   const fsGroup = segmented("File system", FS_OPTIONS, fs, setFs);
 
@@ -382,9 +329,10 @@ export function newPartitionDialog(opts: {
       h("p", { class: "muted small" }, `In ${formatBytes(free.size)} of free space on ${diskTitle(d)}.`),
       field("File system", fsGroup, fsHelp),
       nameFld.el,
-      field("Size", h("div", { class: "size-row" }, sizeInput, unitSelect), "Type a size, or drag the edge in the bar below."),
-      labels,
-      bar,
+      ed.fields,
+      ed.labels,
+      ed.bar,
+      h("p", { class: "muted small" }, "Drag either edge, or drag the partition to place it at the start, the end or anywhere in the free space; or type the sizes."),
       summary,
       h("p", { class: "muted small" }, "The partition is only queued. Nothing is written until you press Apply and confirm."),
     ],
@@ -409,7 +357,8 @@ export function newPartitionDialog(opts: {
     ],
   });
   submitOnEnter(nameInput, () => dialog, "Add to Queue", commit, check);
-  submitOnEnter(sizeInput, () => dialog, "Add to Queue", commit, check);
+  for (const el of ed.inputs) submitOnEnter(el, () => dialog, "Add to Queue", commit, check);
+  ed.sync();
   setFs(fs);
   nameInput.focus();
   nameInput.select();
@@ -625,6 +574,282 @@ export function renameDialog(opts: {
   input.select();
 }
 
+// ---------------------------------------------------------------- placement
+
+/** Free space before, size and free space after, with a bar where either
+ *  edge or the whole partition can be dragged: one component for the
+ *  Move/Resize dialog and New Partition. The limits come from core
+ *  (`ResizeInfo`, `NewPlacement`); starts snap to whole MiB. */
+interface PlacementEditor {
+  fields: HTMLElement;
+  labels: HTMLElement;
+  bar: HTMLElement;
+  inputs: HTMLInputElement[];
+  beforeInput: HTMLInputElement;
+  sizeInput: HTMLInputElement;
+  readonly start: number;
+  readonly size: number;
+  /** Sets both (already within the limits) and redraws. */
+  set(start: number, size: number): void;
+  /** Takes typed values as they stand (also while a field has focus). */
+  commit(): void;
+  /** Handles and fields follow `canMove` and `fixedSize`. */
+  sync(): void;
+  redraw(): void;
+}
+
+function placementEditor(o: {
+  /** The span the partition may cover: its first start and last end. */
+  lo: number;
+  hi: number;
+  start: number;
+  size: number;
+  sizeLabel: string;
+  fillClass: () => string;
+  min: () => number;
+  /** The largest size at a start. */
+  maxAt: (start: number) => number;
+  /** Moved at its size, never resized (exFAT). */
+  fixedSize: () => boolean;
+  canMove: () => boolean;
+  /** Where the start may go with the end kept at `end`. */
+  edgeRange: (end: number) => [number, number];
+  /** A partition's own start (maybe not a whole MiB): a start within a
+   *  MiB of it stays there. Null for a new partition. */
+  home: number | null;
+  /** Why the start can't change, when it can't. */
+  fixedReason: () => string;
+  onChange: () => void;
+}): PlacementEditor {
+  const { lo, hi } = o;
+  const span = Math.max(1, hi - lo);
+  const step = snapStep(span);
+  let start = o.start;
+  let size = o.size;
+  const input = (label: string) => h("input", { type: "text", class: "input size-input", inputmode: "decimal", "aria-label": label }) as HTMLInputElement;
+  const beforeInput = input("Free space before");
+  const sizeInput = input(o.sizeLabel);
+  const afterInput = input("Free space after");
+  const unitSelect = h("select", { class: "input unit", "aria-label": "Unit" }, h("option", { value: "MB" }, "MB"), h("option", { value: "GB" }, "GB")) as HTMLSelectElement;
+  const before = h("div", { class: "size-rest size-before" });
+  const fill = h("div", { class: o.fillClass() });
+  const rest = h("div", { class: "size-rest" });
+  const left = h("div", { class: "size-handle", role: "slider", tabindex: "0", "aria-label": "Start of the partition" });
+  const right = h("div", { class: "size-handle", role: "slider", tabindex: "0", "aria-label": "End of the partition" });
+  const beforeLabel = h("span", { class: "size-label free" });
+  const sizeLbl = h("span", { class: "size-label" });
+  const afterLabel = h("span", { class: "size-label free" });
+  const labels = labelRow(beforeLabel, sizeLbl, afterLabel);
+  const bar = h("div", { class: "size-bar" }, before, fill, rest, left, right);
+  let edited = false;
+  /** A start near the partition's own stays there. */
+  const atHome = (s: number) => (o.home != null && Math.abs(s - o.home) < MIB ? o.home : s);
+
+  const unit = () => (unitSelect.value === "GB" ? 1e9 : 1e6);
+  const shown = (n: number) => {
+    const v = n / unit();
+    return unit() === 1e9 ? String(Math.round(v * 100) / 100) : String(Math.round(v));
+  };
+  function fillFields(): void {
+    beforeInput.value = shown(start - lo);
+    sizeInput.value = shown(size);
+    afterInput.value = shown(Math.max(0, hi - start - size));
+  }
+  function showFields(): void {
+    unitSelect.value = span >= 1e10 ? "GB" : "MB";
+    fillFields();
+    edited = false;
+  }
+  function drawBar(): void {
+    const pct = (n: number) => Math.min(100, Math.max(0, (n / span) * 100));
+    const b = pct(start - lo);
+    const f = Math.min(100 - b, pct(size));
+    const a = Math.max(0, 100 - b - f);
+    fill.className = o.fillClass();
+    before.style.left = "0";
+    before.style.width = `${b}%`;
+    fill.style.left = `${b}%`;
+    fill.style.width = `${f}%`;
+    rest.style.left = `${b + f}%`;
+    rest.style.width = `${a}%`;
+    before.hidden = b <= 0;
+    rest.hidden = a <= 0;
+    left.style.left = `${b}%`;
+    right.style.left = `${b + f}%`;
+    for (const [el, now, lo2, hi2] of [
+      [left, start, lo, start + size - o.min()],
+      [right, size, o.min(), o.maxAt(start)],
+    ] as const) {
+      el.setAttribute("aria-valuemin", String(lo2));
+      el.setAttribute("aria-valuemax", String(hi2));
+      el.setAttribute("aria-valuenow", String(now));
+    }
+    left.setAttribute("aria-valuetext", `${formatBytes(start - lo)} free before it`);
+    right.setAttribute("aria-valuetext", formatBytes(size));
+    const freeAfter = Math.max(0, hi - start - size);
+    placeLabels(labels, [
+      { el: beforeLabel, end: b, text: start > lo ? `${formatBytes(start - lo)} free before it` : "" },
+      { el: sizeLbl, end: b + f, text: formatBytes(size) },
+      { el: afterLabel, end: 100, text: freeAfter > 0 ? `${formatBytes(freeAfter)} free after it` : "" },
+    ]);
+  }
+  /** Sets start and size within the limits; starts snap to whole MiB. */
+  function place(s: number, n: number, keep: "end" | "size" | "start"): void {
+    const end = start + size;
+    let ns = Math.round(s / MIB) * MIB;
+    if (ns < lo) ns = lo;
+    if (ns !== o.home && ns % MIB) ns = Math.ceil(ns / MIB) * MIB;
+    if (keep === "end") {
+      const [first, last] = o.edgeRange(end);
+      ns = Math.min(Math.max(ns, first), last);
+      if (!o.canMove()) ns = start;
+      start = atHome(ns);
+      size = end - start;
+    } else if (keep === "size") {
+      if (!o.canMove()) return;
+      // As far right as it fits, still on a whole MiB.
+      ns = Math.min(ns, Math.floor((hi - n) / MIB) * MIB);
+      start = Math.max(lo, atHome(ns));
+    } else {
+      const max = o.maxAt(start);
+      size = n >= max ? max : n <= o.min() ? o.min() : Math.round(n / MB) * MB;
+    }
+    showFields();
+    drawBar();
+    o.onChange();
+  }
+  const snapped = (n: number) => Math.round(n / step) * step;
+  let drag: { what: "left" | "right" | "move"; grab: number } | null = null;
+  const at = (e: PointerEvent) => {
+    const r = bar.getBoundingClientRect();
+    return lo + Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * span;
+  };
+  bar.addEventListener("pointerdown", (e) => {
+    const x = at(e);
+    const near = (b: number) => Math.abs(x - b) < span / 50;
+    const canMove = o.canMove();
+    let what: "left" | "right" | "move" = near(start + size)
+      ? "right"
+      : canMove && (near(start) || x < start)
+        ? "left"
+        : canMove && x > start && x < start + size
+          ? "move"
+          : "right";
+    if (o.fixedSize()) {
+      if (!canMove) return;
+      what = "move";
+    }
+    drag = { what, grab: x - start };
+    bar.setPointerCapture(e.pointerId);
+    (what === "left" ? left : right).focus();
+    if (what === "right") place(start, snapped(x) - start, "start");
+    else if (what === "left" && !near(start)) place(snapped(x), size, "end");
+  });
+  bar.addEventListener("pointermove", (e) => {
+    if (!drag || !bar.hasPointerCapture(e.pointerId)) return;
+    const x = at(e);
+    if (drag.what === "right") place(start, snapped(x) - start, "start");
+    else if (drag.what === "left") place(snapped(x), size, "end");
+    else place(snapped(x - drag.grab), size, "size");
+  });
+  bar.addEventListener("pointerup", () => (drag = null));
+  const keys = (el: HTMLElement, f: (delta: number, key: string) => void) =>
+    el.addEventListener("keydown", (e) => {
+      const k = step * (e.shiftKey ? 10 : 1);
+      const moves: Record<string, number> = { ArrowRight: k, ArrowUp: k, ArrowLeft: -k, ArrowDown: -k };
+      if (e.key in moves) f(moves[e.key], e.key);
+      else if (e.key === "Home" || e.key === "End") f(0, e.key);
+      else return;
+      e.preventDefault();
+    });
+  keys(right, (delta, key) => place(start, key === "Home" ? o.min() : key === "End" ? o.maxAt(start) : snapped(size + delta), "start"));
+  keys(left, (delta, key) => place(key === "Home" ? lo : key === "End" ? start + size - o.min() : snapped(start + delta), size, "end"));
+
+  const num = (el: HTMLInputElement) => {
+    const v = parseFloat(el.value.replace(",", "."));
+    return Number.isFinite(v) ? Math.round(v * unit()) : null;
+  };
+  /** Typed values are checked as typed, so out of range is said. Free
+   *  space before moves the partition (its size stays); the size and free
+   *  space after move its end. */
+  const typed = (which: "before" | "size" | "after") => {
+    const v = which === "before" ? num(beforeInput) : which === "size" ? num(sizeInput) : num(afterInput);
+    if (v == null) return;
+    if (which === "before") {
+      start = atHome(Math.round((lo + v) / MIB) * MIB);
+      // The size stays where it fits; otherwise the end stays at the
+      // last place it can be, and the partition shrinks from the left.
+      if (!o.fixedSize() && start + size > hi) size = hi - start;
+    } else if (which === "size") size = v;
+    else if (o.fixedSize()) start = Math.round((hi - v - size) / MIB) * MIB;
+    else size = hi - start - v;
+    drawBar();
+    o.onChange();
+  };
+  let lastTyped: "before" | "size" | "after" = "size";
+  const commit = () => {
+    if (!edited) return;
+    typed(lastTyped);
+    if (start >= lo && size >= o.min() && size <= o.maxAt(start) && start + size <= hi) showFields();
+  };
+  for (const [el, which] of [
+    [beforeInput, "before"],
+    [sizeInput, "size"],
+    [afterInput, "after"],
+  ] as const) {
+    el.addEventListener("input", () => {
+      edited = true;
+      lastTyped = which;
+      typed(which);
+    });
+    el.addEventListener("blur", commit);
+  }
+  unitSelect.addEventListener("change", fillFields);
+
+  return {
+    fields: h(
+      "div",
+      { class: "size-fields" },
+      field("Free space before", beforeInput),
+      field(o.sizeLabel, sizeInput),
+      field("Free space after", afterInput),
+      field("Unit", unitSelect),
+    ),
+    labels,
+    bar,
+    inputs: [beforeInput, sizeInput, afterInput],
+    beforeInput,
+    sizeInput,
+    get start() {
+      return start;
+    },
+    get size() {
+      return size;
+    },
+    set(s: number, n: number) {
+      start = s;
+      size = n;
+      showFields();
+      drawBar();
+    },
+    commit,
+    sync() {
+      const canMove = o.canMove();
+      left.hidden = !canMove;
+      left.tabIndex = canMove ? 0 : -1;
+      right.hidden = o.fixedSize();
+      sizeInput.disabled = o.fixedSize();
+      beforeInput.disabled = !canMove;
+      beforeInput.title = canMove ? "" : o.fixedReason();
+      fill.title = canMove ? "Drag to move the partition" : "";
+    },
+    redraw() {
+      showFields();
+      drawBar();
+    },
+  };
+}
+
 // ---------------------------------------------------------------- resize
 
 /** Move/Resize, like GParted: free space before, new size and free space
@@ -665,194 +890,34 @@ export function resizeDialog(opts: {
   // The span the partition may cover: free space before and after it.
   const lo = info.moveReason ? info.start : info.minStart;
   const hi = Math.max(info.maxEnd, info.start + info.current);
-  const span = Math.max(1, hi - lo);
-  let start = info.start;
-  let size = info.current;
-  const step = snapStep(span);
   /** The largest size at a start (at the current start: core's maximum,
    *  which also knows FAT's limits; recreated: a new partition's). */
   const maxAt = (s: number) =>
     recreate ? Math.max(0, Math.floor((hi - s - MIB) / MIB) * MIB) : fixedSize() ? info.current : s === info.start ? info.max : hi - s;
-
-  const input = (label: string) => h("input", { type: "text", class: "input size-input", inputmode: "decimal", "aria-label": label }) as HTMLInputElement;
-  const beforeInput = input("Free space before");
-  const sizeInput = input("New size");
-  const afterInput = input("Free space after");
-  const unitSelect = h("select", { class: "input unit", "aria-label": "Unit" }, h("option", { value: "MB" }, "MB"), h("option", { value: "GB" }, "GB")) as HTMLSelectElement;
-  const before = h("div", { class: "size-rest size-before" });
-  const fill = h("div", { class: `size-fill fs-${part.fs.key}` });
-  const rest = h("div", { class: "size-rest" });
-  const left = h("div", { class: "size-handle", role: "slider", "aria-label": "Start of the partition" });
-  const right = h("div", { class: "size-handle", role: "slider", tabindex: "0", "aria-label": "End of the partition" });
-  const beforeLabel = h("span", { class: "size-label free" });
-  const sizeLabel = h("span", { class: "size-label" });
-  const afterLabel = h("span", { class: "size-label free" });
-  const labels = labelRow(beforeLabel, sizeLabel, afterLabel);
-  const bar = h("div", { class: "size-bar" }, before, fill, rest, left, right);
   const summary = h("p", { class: "summary-line", "aria-live": "polite" });
   let dialog: Dialog | undefined;
   const check = liveCheck(summary, "Add to Queue", () => dialog, () =>
-    recreate && opts.recreate ? opts.recreate.tryRecreate(start, size) : opts.tryResize(start, size),
+    recreate && opts.recreate ? opts.recreate.tryRecreate(ed.start, ed.size) : opts.tryResize(ed.start, ed.size),
   );
-  let edited = false;
-
-  const unit = () => (unitSelect.value === "GB" ? 1e9 : 1e6);
-  const shown = (n: number) => {
-    const v = n / unit();
-    return unit() === 1e9 ? String(Math.round(v * 100) / 100) : String(Math.round(v));
-  };
-  function showFields(): void {
-    unitSelect.value = span >= 1e10 ? "GB" : "MB";
-    beforeInput.value = shown(start - lo);
-    sizeInput.value = shown(size);
-    afterInput.value = shown(Math.max(0, hi - start - size));
-    edited = false;
-  }
-  function drawBar(): void {
-    const pct = (n: number) => Math.min(100, Math.max(0, (n / span) * 100));
-    const b = pct(start - lo);
-    const f = Math.min(100 - b, pct(size));
-    const a = Math.max(0, 100 - b - f);
-    before.style.left = "0";
-    before.style.width = `${b}%`;
-    fill.style.left = `${b}%`;
-    fill.style.width = `${f}%`;
-    rest.style.left = `${b + f}%`;
-    rest.style.width = `${a}%`;
-    before.hidden = b <= 0;
-    rest.hidden = a <= 0;
-    left.style.left = `${b}%`;
-    right.style.left = `${b + f}%`;
-    for (const [el, now, lo2, hi2] of [
-      [left, start, lo, start + size - min],
-      [right, size, min, maxAt(start)],
-    ] as const) {
-      el.setAttribute("aria-valuemin", String(lo2));
-      el.setAttribute("aria-valuemax", String(hi2));
-      el.setAttribute("aria-valuenow", String(now));
-    }
-    left.setAttribute("aria-valuetext", `${formatBytes(start - lo)} free before it`);
-    right.setAttribute("aria-valuetext", formatBytes(size));
-    const freeAfter = Math.max(0, hi - start - size);
-    placeLabels(labels, [
-      { el: beforeLabel, end: b, text: start > lo ? `${formatBytes(start - lo)} free before it` : "" },
-      { el: sizeLabel, end: b + f, text: formatBytes(size) },
-      { el: afterLabel, end: 100, text: freeAfter > 0 ? `${formatBytes(freeAfter)} free after it` : "" },
-    ]);
-  }
-  /** Sets start and size within the limits; starts snap to whole MiB. */
-  function place(s: number, n: number, keep: "end" | "size" | "start"): void {
-    const end = start + size;
-    let ns = Math.round(s / MIB) * MIB;
-    if (ns < lo) ns = lo;
-    if (ns !== info.start && ns % MIB) ns = Math.ceil(ns / MIB) * MIB;
-    if (keep === "end") {
-      // The end where it is now: exactly core's range for the start edge.
-      const [first, last] =
-        !recreate && end === info.start + info.current
-          ? [info.edgeMinStart, info.edgeMaxStart]
-          : [lo, Math.max(lo, Math.floor((end - min) / MIB) * MIB)];
-      ns = Math.min(Math.max(ns, first), last);
-      if (!canMove) ns = info.start;
-      // A start within a step of where it is stays there.
-      if (Math.abs(ns - info.start) < MIB) ns = info.start;
-      start = ns;
-      size = end - start;
-    } else if (keep === "size") {
-      if (!canMove) return;
-      ns = Math.min(ns, hi - n);
-      if (Math.abs(ns - info.start) < MIB) ns = info.start;
-      start = Math.max(lo, ns);
-    } else {
-      size = n >= maxAt(start) ? maxAt(start) : n <= min ? min : Math.round(n / MB) * MB;
-    }
-    showFields();
-    drawBar();
-    check.run();
-  }
-  const snapped = (n: number) => Math.round(n / step) * step;
-  let drag: { what: "left" | "right" | "move"; grab: number } | null = null;
-  const at = (e: PointerEvent) => {
-    const r = bar.getBoundingClientRect();
-    return lo + Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * span;
-  };
-  bar.addEventListener("pointerdown", (e) => {
-    const x = at(e);
-    const near = (b: number) => Math.abs(x - b) < span / 50;
-    let what: "left" | "right" | "move" = near(start + size) ? "right" : canMove && near(start) ? "left" : canMove && x > start && x < start + size ? "move" : "right";
-    if (fixedSize()) {
-      if (!canMove) return;
-      what = "move";
-    }
-    drag = { what, grab: x - start };
-    bar.setPointerCapture(e.pointerId);
-    (what === "left" ? left : right).focus();
-    if (what === "right") place(start, snapped(x) - start, "start");
-  });
-  bar.addEventListener("pointermove", (e) => {
-    if (!drag || !bar.hasPointerCapture(e.pointerId)) return;
-    const x = at(e);
-    if (drag.what === "right") place(start, snapped(x) - start, "start");
-    else if (drag.what === "left") place(snapped(x), size, "end");
-    else place(snapped(x - drag.grab), size, "size");
-  });
-  bar.addEventListener("pointerup", () => (drag = null));
-  const keys = (el: HTMLElement, f: (delta: number, key: string) => void) =>
-    el.addEventListener("keydown", (e) => {
-      const k = step * (e.shiftKey ? 10 : 1);
-      const moves: Record<string, number> = { ArrowRight: k, ArrowUp: k, ArrowLeft: -k, ArrowDown: -k };
-      if (e.key in moves) f(moves[e.key], e.key);
-      else if (e.key === "Home" || e.key === "End") f(0, e.key);
-      else return;
-      e.preventDefault();
-    });
-  keys(right, (delta, key) => place(start, key === "Home" ? min : key === "End" ? maxAt(start) : snapped(size + delta), "start"));
-  keys(left, (delta, key) => place(key === "Home" ? lo : key === "End" ? start + size - min : snapped(start + delta), size, "end"));
-
-  const num = (el: HTMLInputElement) => {
-    const v = parseFloat(el.value.replace(",", "."));
-    return Number.isFinite(v) ? Math.round(v * unit()) : null;
-  };
-  /** Typed values are checked as typed, so out of range is said. Free
-   *  space before moves the partition (its size stays); the size and free
-   *  space after move its end. */
-  const typed = (which: "before" | "size" | "after") => {
-    const v = which === "before" ? num(beforeInput) : which === "size" ? num(sizeInput) : num(afterInput);
-    if (v == null) return;
-    if (which === "before") {
-      const s = lo + v;
-      start = Math.abs(s - info.start) < MIB ? info.start : Math.round(s / MIB) * MIB;
-      // The size stays where it fits; otherwise the end stays at the
-      // last place it can be, and the partition shrinks from the left.
-      if (!fixedSize() && start + size > hi) size = hi - start;
-    } else if (which === "size") size = v;
-    else if (fixedSize()) start = Math.round((hi - v - size) / MIB) * MIB;
-    else size = hi - start - v;
-    drawBar();
-    check.run();
-  };
-  let lastTyped: "before" | "size" | "after" = "size";
-  const commit = () => {
-    if (!edited) return;
-    typed(lastTyped);
-    if (start >= lo && size >= min && size <= maxAt(start) && start + size <= hi) showFields();
-  };
-  for (const [el, which] of [
-    [beforeInput, "before"],
-    [sizeInput, "size"],
-    [afterInput, "after"],
-  ] as const) {
-    el.addEventListener("input", () => {
-      edited = true;
-      lastTyped = which;
-      typed(which);
-    });
-    el.addEventListener("blur", commit);
-  }
-  unitSelect.addEventListener("change", () => {
-    beforeInput.value = shown(start - lo);
-    sizeInput.value = shown(size);
-    afterInput.value = shown(Math.max(0, hi - start - size));
+  const ed = placementEditor({
+    lo,
+    hi,
+    start: info.start,
+    size: info.current,
+    sizeLabel: "New size",
+    fillClass: () => `size-fill fs-${part.fs.key}`,
+    min: () => min,
+    maxAt,
+    fixedSize,
+    canMove: () => canMove,
+    // The end where it is now: exactly core's range for the start edge.
+    edgeRange: (end) =>
+      !recreate && end === info.start + info.current
+        ? [info.edgeMinStart, info.edgeMaxStart]
+        : [lo, Math.max(lo, Math.floor((end - min) / MIB) * MIB)],
+    home: info.start,
+    fixedReason: () => info.moveReason ?? "The start of this partition can't change.",
+    onChange: () => check.run(),
   });
 
   const moveNote = h("p", { class: "muted small" });
@@ -860,13 +925,7 @@ export function resizeDialog(opts: {
   /** Notes, handles and fields that follow the mode. */
   function sync(): void {
     canMove = recreate || movable;
-    left.hidden = !canMove;
-    left.tabIndex = canMove ? 0 : -1;
-    right.hidden = fixedSize();
-    sizeInput.disabled = fixedSize();
-    beforeInput.disabled = !canMove;
-    beforeInput.title = canMove ? "" : info.moveReason ?? "The start of this partition can't change.";
-    fill.title = canMove ? "Drag to move the partition" : "";
+    ed.sync();
     moveNote.textContent = recreate
       ? "Nothing is copied: the partition is deleted and created again, empty, so this is instant."
       : canMove
@@ -875,8 +934,8 @@ export function resizeDialog(opts: {
     limitsNote.textContent = fixedSize()
       ? `${part.fs.label} partitions can be moved but not resized: no tool can resize ${part.fs.label}. Drag the partition to move it.`
       : recreate
-        ? `Smallest: ${formatBytes(min)} · Largest here: ${formatBytes(maxAt(start))}. Drag either edge, or drag the partition to move it.`
-        : `Smallest: ${formatBytes(min)} (the space in use plus a safety margin) · Largest here: ${formatBytes(maxAt(start))}. Drag either edge, or drag the partition to move it.`;
+        ? `Smallest: ${formatBytes(min)} · Largest here: ${formatBytes(maxAt(ed.start))}. Drag either edge, or drag the partition to move it.`
+        : `Smallest: ${formatBytes(min)} (the space in use plus a safety margin) · Largest here: ${formatBytes(maxAt(ed.start))}. Drag either edge, or drag the partition to move it.`;
   }
   let recreateBox: HTMLElement | null = null;
   if (opts.recreate) {
@@ -903,6 +962,7 @@ export function resizeDialog(opts: {
       recreate = box.checked;
       warn.hidden = !recreate;
       min = recreate ? minSizeFor(r.fs) : info.min;
+      let { start, size } = ed;
       if (!recreate) {
         // Back to a move/resize: within its own limits.
         if (!movable) start = info.start;
@@ -910,26 +970,18 @@ export function resizeDialog(opts: {
       }
       size = Math.min(Math.max(size, min), maxAt(start));
       sync();
-      showFields();
-      drawBar();
+      ed.set(start, size);
       check.run();
     });
   }
   dialog = openDialog({
-    title: info.sizeAction === "move" ? "Move Partition" : "Move/Resize Partition",
+    title: info.sizeTitle ?? "Resize/Move Partition",
     wide: true,
     body: [
       h("p", { class: "muted small" }, `${part.displayName} · ${part.fs.label} · now ${formatBytes(info.current)} on ${diskTitle(d)}.`),
-      h(
-        "div",
-        { class: "size-fields" },
-        field("Free space before", beforeInput),
-        field("New size", sizeInput),
-        field("Free space after", afterInput),
-        field("Unit", unitSelect),
-      ),
-      labels,
-      bar,
+      ed.fields,
+      ed.labels,
+      ed.bar,
       limitsNote,
       moveNote,
       recreateBox,
@@ -943,9 +995,9 @@ export function resizeDialog(opts: {
         kind: "primary",
         disabled: true,
         action: async () => {
-          commit();
+          ed.commit();
           if (!(await check.now())) return false;
-          const err = await (recreate && opts.recreate ? opts.recreate.submit : opts.submit)({ start, size });
+          const err = await (recreate && opts.recreate ? opts.recreate.submit : opts.submit)({ start: ed.start, size: ed.size });
           if (err) {
             summary.className = "summary-line form-error";
             summary.textContent = err;
@@ -956,16 +1008,15 @@ export function resizeDialog(opts: {
       },
     ],
   });
-  for (const el of [beforeInput, sizeInput, afterInput]) submitOnEnter(el, () => dialog, "Add to Queue", commit, check);
+  for (const el of ed.inputs) submitOnEnter(el, () => dialog, "Add to Queue", ed.commit, check);
   sync();
-  showFields();
-  drawBar();
+  ed.redraw();
   summary.textContent = fixedSize()
     ? "Drag the partition, or type the free space before or after it."
     : canMove
       ? "Drag an edge or the partition, or type the sizes."
       : "Drag the edge or type the new size.";
-  const first = fixedSize() ? beforeInput : sizeInput;
+  const first = fixedSize() ? ed.beforeInput : ed.sizeInput;
   first.focus();
   first.select();
 }
