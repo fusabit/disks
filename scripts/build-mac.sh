@@ -49,8 +49,13 @@ echo
 echo "Checking the bundle…"
 for f in Contents/MacOS/fusabit-disks Contents/Helpers/fusabit-helper \
   Contents/Helpers/fs-tools/{mke2fs,e2fsck,resize2fs,tune2fs,mkntfs,ntfsresize,ntfsfix,ntfslabel,fatresize} \
-  Contents/Resources/icon.icns Contents/Resources/third-party/NOTICES.md; do
+  Contents/Resources/icon.icns Contents/Resources/LICENSE Contents/Resources/third-party/NOTICES.md \
+  Contents/Resources/third-party/licenses/app-dependencies.txt; do
   [[ -e "$APP/$f" ]] || die "missing in the app: $f"
+done
+# Every licence text and patch NOTICES.md links to is in the app too.
+for f in $(grep -oE '\((licenses|patches)/[^)]+\)' "$ROOT/third-party/NOTICES.md" | tr -d '()' | sort -u); do
+  [[ -e "$APP/Contents/Resources/third-party/$f" ]] || die "missing in the app: third-party/$f (named in NOTICES.md)"
 done
 for f in Contents/MacOS/fusabit-disks Contents/Helpers/fusabit-helper "Contents/Helpers/fs-tools/"*; do
   [[ -x "$APP/$f" && ! -d "$APP/$f" ]] || continue

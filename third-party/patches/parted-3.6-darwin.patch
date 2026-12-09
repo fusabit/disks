@@ -1,3 +1,9 @@
+Changes to GNU parted 3.6 for Fusabit Disks, by FUSA Management, 2026.
+Selects the macOS device backend (parted-darwin.c) on macOS, and keeps a
+FAT file system's "hidden sectors" (its partition offset) when it is
+resized on its own partition device. Licensed like GNU parted: GNU General
+Public License version 3 or later. See third-party/NOTICES.md.
+
 --- a/libparted/architecture.c
 +++ b/libparted/architecture.c
 @@ -31,6 +31,9 @@

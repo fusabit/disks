@@ -1,3 +1,9 @@
+Changes to fatresize 1.1.0 for Fusabit Disks, by FUSA Management, 2026.
+fatresize resizes only the file system on the device it is given (never a
+partition table), refuses -n and mounted devices, and with -f never
+converts between FAT16 and FAT32. Licensed like fatresize: GNU General
+Public License version 3 or later. See third-party/NOTICES.md.
+
 --- a/fatresize.c
 +++ b/fatresize.c
 @@ -147,72 +147,21 @@

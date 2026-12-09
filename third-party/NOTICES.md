@@ -14,10 +14,10 @@ Programs: `mke2fs`, `e2fsck`, `resize2fs`, `tune2fs`.
 
 - Source: https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.gz
   (SHA-256 `da274408bebbfd13a5a2fc3cfc66e3ffff17c48534673aa67f88d49b99123b96`)
-- Licence: GNU General Public License version 2; the `lib/ext2fs` and
-  `lib/e2p` libraries under the GNU Library General Public License version
-  2; `lib/uuid` under a BSD-style licence; `lib/et` and `lib/ss` under an
-  MIT-style licence.
+- Licence: GNU General Public License version 2; the `lib/ext2fs`,
+  `lib/e2p` and `lib/blkid` libraries under the GNU Library General Public
+  License version 2; `lib/uuid` under a BSD-style licence; `lib/et` and
+  `lib/ss` under an MIT-style licence.
 - Texts: [licenses/e2fsprogs-NOTICE.txt](licenses/e2fsprogs-NOTICE.txt)
   (with the full GPL v2),
   [licenses/e2fsprogs-libuuid-COPYING.txt](licenses/e2fsprogs-libuuid-COPYING.txt),
@@ -69,6 +69,25 @@ itself is not built.
   GPL v3, also fatresize's licence), authors in
   [licenses/parted-AUTHORS.txt](licenses/parted-AUTHORS.txt) and
   [licenses/fatresize-AUTHORS.txt](licenses/fatresize-AUTHORS.txt).
+
+## Fonts: Inter and Space Grotesk
+
+The app's text is set in Inter and its headings in Space Grotesk, bundled
+inside the app (from the `@fontsource/inter` and `@fontsource/space-grotesk`
+packages), so nothing depends on fonts installed on the Mac.
+
+- Licence: SIL Open Font License, Version 1.1.
+- Texts: in [licenses/app-dependencies.txt](licenses/app-dependencies.txt)
+  (with the fonts' copyright notices).
+
+## Libraries compiled into the app
+
+The app and `fusabit-helper` are built with Rust crates and, for the window's
+user interface, JavaScript packages, under permissive licences (MIT,
+Apache-2.0, BSD, Zlib, Unicode, MPL-2.0 and similar, all compatible with
+Fusabit Disks' GPL-3.0). Every package, its licence and its licence and
+notice texts: [licenses/app-dependencies.txt](licenses/app-dependencies.txt),
+made by `scripts/collect-licenses.py`.
 
 ## Source code
 
