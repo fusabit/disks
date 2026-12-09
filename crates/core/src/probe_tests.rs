@@ -232,6 +232,8 @@ fn fat_limits_keep_the_fat_type() {
             max: 0x0fff_fff0 * 4096,
             smallest: Some(257 * MIB),
             move_only: false,
+            cluster_size: Some(4096),
+            estimated: false,
         })
     );
     assert_eq!(fat_limits(&big, 0).unwrap().max, 2 * 1024 * 1024 * MIB);
@@ -263,6 +265,8 @@ fn fat_limits_keep_the_fat_type() {
             max: 239 * MIB,
             smallest: None,
             move_only: true,
+            cluster_size: Some(512),
+            estimated: false,
         })
     );
     // FAT12 is never resized.
@@ -337,4 +341,25 @@ fn detects_every_file_system_we_make_by_its_own_signature() {
         detect_fs(&fat(512, 8, 32, 0, 4_000_000, 3900, true)),
         Some(FsKind::Fat32)
     );
+}
+
+#[test]
+fn estimated_limits_use_what_macos_reports_without_root() {
+    let mut p = crate::ops::tests::test_image().partitions[2].clone();
+    p.details_need_admin = true;
+    p.fs_block_size = Some(512);
+    p.free_space = Some(100 * MIB);
+    let l = estimated_limits(&p).unwrap();
+    assert!(l.estimated && l.move_only);
+    assert_eq!(l.cluster_size, Some(512));
+    p.fs_block_size = None;
+    let l = estimated_limits(&p).unwrap();
+    assert!(l.estimated && !l.move_only && l.cluster_size.is_none());
+    assert_eq!(l.min, p.size - 100 * MIB);
+    p.fs = FsKind::Unknown;
+    p.free_space = None;
+    let l = estimated_limits(&p).unwrap();
+    assert_eq!((l.min, l.smallest), (0, Some(UNREAD_SMALLEST)));
+    p.fs = FsKind::Apfs;
+    assert_eq!(estimated_limits(&p), None);
 }

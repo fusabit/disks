@@ -170,11 +170,18 @@ fn check_name(fs: ops::NewFs, name: String) -> NameCheck {
 }
 
 /// Checks a new name for an existing partition whose file system has the
-/// key `fs` (`FsKind::key`) with core's rename rules. Pure.
+/// key `fs` (`FsKind::key`) with core's rename rules. `unread`: an
+/// unknown file system only root can read (checked against the real one
+/// at Apply). Pure.
 #[tauri::command]
-fn check_rename(fs: String, name: String) -> NameCheck {
+fn check_rename(fs: String, name: String, unread: Option<bool>) -> NameCheck {
     let kind = fusabit_core::FsKind::from_key(&fs).unwrap_or(fusabit_core::FsKind::Unknown);
-    match ops::rename_check(kind, &name) {
+    let checked = if unread == Some(true) && kind == fusabit_core::FsKind::Unknown {
+        ops::rename_check_unread(&name)
+    } else {
+        ops::rename_check(kind, &name)
+    };
+    match checked {
         Ok(effective) => NameCheck {
             error: None,
             effective,
@@ -360,36 +367,6 @@ fn add_known_details(inv: &mut Inventory) {
             fusabit_helper::inspect::apply_details(d, details);
         }
     }
-}
-
-/// Reads the partition details of a physical disk that only root can read
-/// (file system, space in use, resize limits), through the helper with
-/// administrator rights, and returns the scan with them. Read-only.
-#[tauri::command]
-async fn inspect_disk(state: State<'_, AppState>, disk: String) -> Result<Inventory, String> {
-    let inv = blocking(move || {
-        let d = find_disk(&discover()?, &disk)?;
-        let prompt = format!(
-            "Fusabit Disks wants to read how much of each partition on {disk} is in use (read-only)."
-        );
-        let events = run_read_task(&d, Task::Inspect, &prompt)?;
-        let details = events
-            .into_iter()
-            .find_map(|ev| match ev {
-                Event::Details { partitions, .. } => Some(partitions),
-                _ => None,
-            })
-            .ok_or("The helper did not report the details.")?;
-        DETAILS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(HashMap::new)
-            .insert(disk, details);
-        discover()
-    })
-    .await?;
-    *state.inventory.lock().unwrap() = Some(inv.clone());
-    Ok(inv)
 }
 
 #[derive(Clone, Serialize)]
@@ -801,6 +778,24 @@ struct MountResult {
     in_use: Vec<fusabit_helper::protocol::InUse>,
 }
 
+/// Ejects a whole external disk or disk image now, outside the queue, like
+/// Eject in Finder (`fusabit_helper::release::eject`: every volume
+/// unmounted and the disk detached, through `disk-io`). Never forced: when
+/// apps keep a volume busy, it says which. The UI offers it only without
+/// queued changes and never during Apply.
+#[tauri::command]
+async fn eject_disk(state: State<'_, AppState>, disk: String) -> Result<MountResult, String> {
+    let result = blocking(move || {
+        let inv = discover()?;
+        fusabit_helper::release::eject(&inv, &disk, policy()).map(|in_use| MountResult { in_use })
+    })
+    .await;
+    if let Ok(inv) = blocking(discover).await {
+        *state.inventory.lock().unwrap() = Some(inv);
+    }
+    result
+}
+
 /// Mounts or unmounts a partition now, outside the queue (no data
 /// changes), through `disk-io` (which refuses protected disks and, with
 /// `FUSABIT_IMAGES_ONLY=1`, anything but disk images). An APFS partition
@@ -834,29 +829,11 @@ async fn set_mounted(
                 Ok(_) => Ok(MountResult::default()),
                 Err(e) if !mount => {
                     let text = e.to_string();
-                    let points: Vec<String> =
-                        p.mount_point
-                            .iter()
-                            .cloned()
-                            .chain(p.apfs_container.iter().flat_map(|c| {
-                                c.volumes.iter().filter_map(|v| v.mount_point.clone())
-                            }))
-                            .collect();
-                    #[cfg(target_os = "macos")]
-                    let mut apps: Vec<String> = points
-                        .iter()
-                        .flat_map(|m| fusabit_platform::macos::in_use::apps_using(m))
-                        .collect();
-                    #[cfg(not(target_os = "macos"))]
-                    let mut apps: Vec<String> = Vec::new();
-                    #[cfg(target_os = "macos")]
+                    let apps = fusabit_helper::release::apps_using(
+                        &fusabit_helper::release::mount_points(&p),
+                        &text,
+                    );
                     if apps.is_empty() {
-                        apps.extend(fusabit_platform::macos::in_use::parse_dissenter(&text));
-                    }
-                    apps.sort();
-                    apps.dedup();
-                    if apps.is_empty() {
-                        let _ = points;
                         return Err(text);
                     }
                     Ok(MountResult {
@@ -988,7 +965,6 @@ pub fn run() {
             new_fs_limits,
             new_placement,
             check_for_errors,
-            inspect_disk,
             apply_operations,
             stop_after_step,
             stop_check,
@@ -999,6 +975,7 @@ pub fn run() {
             open_link,
             set_menu_state,
             set_mounted,
+            eject_disk,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Fusabit Disks");

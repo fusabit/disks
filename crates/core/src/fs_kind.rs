@@ -358,6 +358,7 @@ mod tests {
             volume_name: name.map(Into::into),
             mount_point: None,
             free_space: None,
+            fs_block_size: None,
             apfs_container: None,
             resize_limits: None,
             details_need_admin: false,

@@ -127,10 +127,10 @@ assert_disk_image "$DEV"
 diskutil eraseVolume FAT32 TINY "$id" >/dev/null
 read -r id k start cur lo hi < <(at "$AT")
 [[ "$k" == fat32 && "$lo" == "$cur" && "$hi" == "$cur" ]] || die "tiny FAT32: $k $lo..$hi of $cur"
-size_reason_at "$AT" | grep -q "clusters are smaller" || die "tiny FAT32: no reason: $(size_reason_at "$AT")"
+size_reason_at "$AT" | grep -q "uses 512-byte clusters, so it can only be moved, not resized" || die "tiny FAT32: no reason: $(size_reason_at "$AT")"
 out="$(helper "{\"version\":1,\"disks\":[\"$DISK\"],\"imagesOnly\":true,\"operations\":[$(resize_op "$id" "$AT" $((cur + 64 * MIB)))]}")" &&
   die "tiny FAT32 was resized" || true
-grep -q "Keep the size at" <<<"$out" || die "tiny FAT32: unexpected refusal: $out"
+grep -q "uses 512-byte clusters, so it can only be moved, not resized" <<<"$out" || die "tiny FAT32: unexpected refusal: $out"
 apply "$(resize_op "$id" "$AT" "$cur" $((AT + 32 * MIB)))"
 read -r id k start cur lo hi < <(at $((AT + 32 * MIB))) || die "tiny FAT32: not found after the move"
 clean fat32 "$id"

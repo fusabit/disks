@@ -102,13 +102,20 @@ pub struct Partition {
     /// Free bytes in the file system, when it is mounted and the OS reports
     /// it. `None` means unknown, not "full".
     pub free_space: Option<u64>,
+    /// The mounted file system's allocation block size (`statfs`
+    /// `f_bsize`; for FAT its cluster size), read without administrator
+    /// rights. `None` when it is not mounted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_block_size: Option<u64>,
     /// Set when this partition is the physical store of an APFS container.
     pub apfs_container: Option<ApfsContainer>,
     /// Resize limits reported by the OS, for file systems it can resize.
     pub resize_limits: Option<ResizeLimits>,
     /// The partition could not be read without administrator rights (a
     /// physical disk), so its file system, space in use and resize limits
-    /// are not known yet. The app asks the helper, as root, on demand.
+    /// are not known exactly. The app never asks for them: it estimates
+    /// them from what macOS reports (`probe::estimated_limits`), and the
+    /// helper reads the real ones, as root, when Apply runs.
     pub details_need_admin: bool,
     /// Whether the file system holds files or folders of its own
     /// (`alloc::has_files`; what macOS or Windows add by themselves does
@@ -134,6 +141,14 @@ pub struct ResizeLimits {
     /// than fatresize supports): moved at its size, like exFAT.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub move_only: bool,
+    /// FAT's cluster size, when known: the reason a FAT can only move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_size: Option<u64>,
+    /// Estimated from what macOS reports without administrator rights
+    /// (`probe::estimated_limits`); the helper checks the real limits at
+    /// Apply and refuses the step, before writing, if they don't allow it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub estimated: bool,
 }
 
 /// An APFS container and the volumes inside it.
@@ -240,6 +255,7 @@ mod tests {
             volume_name: None,
             mount_point: mount.map(Into::into),
             free_space: None,
+            fs_block_size: None,
             apfs_container: None,
             resize_limits: None,
             details_need_admin: false,

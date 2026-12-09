@@ -261,7 +261,7 @@ fn a_new_table_after_a_queued_move_and_shrink_leaves_only_the_table() {
     // move no longer plans): what a new table erases is gone either way.
     let mut unread = usb_stick();
     unread.partitions[0].resize_limits = None;
-    unread.partitions[0].details_need_admin = true;
+    unread.partitions[0].details_need_admin = false;
     let stale = crate::ops::tests::inv(vec![unread]);
     let q = add(
         &stale,

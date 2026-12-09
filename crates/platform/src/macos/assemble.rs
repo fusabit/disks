@@ -123,6 +123,7 @@ fn new_partition(
         volume_name,
         mount_point,
         free_space,
+        fs_block_size: None,
         apfs_container,
         resize_limits: None,
         details_need_admin: false,
@@ -300,29 +301,33 @@ fn mounted_from(from: &str, id: &str) -> bool {
 /// probed again), and the kernel's table is right for every file system.
 /// A mount point the table does not have is gone; free space is filled in
 /// where it was unknown. Pure; the caller reads the table.
-pub fn apply_mount_table(inv: &mut Inventory, table: &[(String, String, u64)]) {
-    let find = |id: &str| table.iter().find(|(from, _, _)| mounted_from(from, id));
+pub fn apply_mount_table(inv: &mut Inventory, table: &[(String, String, u64, u64)]) {
+    let find = |id: &str| table.iter().find(|(from, ..)| mounted_from(from, id));
     for d in &mut inv.disks {
         for p in &mut d.partitions {
             match &mut p.apfs_container {
                 Some(c) => {
                     for v in &mut c.volumes {
-                        v.mount_point = find(&v.id).map(|(_, on, _)| on.clone());
+                        v.mount_point = find(&v.id).map(|(_, on, ..)| on.clone());
                     }
                 }
                 None => match find(&p.id) {
-                    Some((_, on, free)) => {
+                    Some((_, on, free, block)) => {
                         p.mount_point = Some(on.clone());
                         p.free_space = p.free_space.or(Some((*free).min(p.size)));
+                        p.fs_block_size = (*block > 0).then_some(*block);
                     }
-                    None => p.mount_point = None,
+                    None => {
+                        p.mount_point = None;
+                        p.fs_block_size = None;
+                    }
                 },
             }
         }
     }
     for c in &mut inv.unattached_containers {
         for v in &mut c.volumes {
-            v.mount_point = find(&v.id).map(|(_, on, _)| on.clone());
+            v.mount_point = find(&v.id).map(|(_, on, ..)| on.clone());
         }
     }
 }

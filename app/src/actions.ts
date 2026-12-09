@@ -523,7 +523,9 @@ export function renameDialog(opts: {
   submit: Submit<Operation>;
 }): void {
   const { disk: d, part, fs } = opts;
-  const canBeEmpty = ["ext2", "ext3", "ext4", "ntfs"].includes(fs.key);
+  // Only root can read it: likely ext or NTFS; checked again at Apply.
+  const unread = part.detailsNeedAdmin && fs.key === "unknown";
+  const canBeEmpty = unread || ["ext2", "ext3", "ext4", "ntfs"].includes(fs.key);
   const input = h("input", { type: "text", class: "input", value: opts.current, spellcheck: "false", autocomplete: "off", "aria-label": "New name" }) as HTMLInputElement;
   input.placeholder = canBeEmpty ? "No name" : "";
   const note = h("div", { class: "field-help name-note", "aria-live": "polite" });
@@ -534,7 +536,7 @@ export function renameDialog(opts: {
   let seq = 0;
   const refresh = () => {
     const mine = ++seq;
-    void api.checkRename(fs.key, input.value).then((r) => {
+    void api.checkRename(fs.key, input.value, unread).then((r) => {
       if (mine !== seq) return;
       const typed = input.value.trim();
       input.classList.toggle("invalid", !!r.error);
@@ -985,6 +987,8 @@ export function resizeDialog(opts: {
       : recreate && opts.recreate
         ? `${fsSizeRange(opts.recreate.fs)} · Largest here: ${formatBytes(maxAt(ed.start))}. Drag either edge, or drag the partition to move it.`
         : `${smallestText()} · Largest here: ${formatBytes(maxAt(ed.start))}. Drag either edge, or drag the partition to move it.`;
+    if (info.estimated && !recreate)
+      limitsNote.textContent += " These limits are estimated without administrator rights; the exact ones are read when you press Apply, and the change is refused before anything is written if they don't allow it.";
   }
   let recreateBox: HTMLElement | null = null;
   if (opts.recreate) {
@@ -1540,7 +1544,36 @@ export function applyChanges(opts: {
 /** Mount or unmount a partition now. Unmount is never forced: when apps
  *  have files open there, a dialog names them, with Try again and Cancel. */
 export async function mountNow(opts: { disk: Disk; partition: string; name: string; mount: boolean; done: () => void }): Promise<void> {
-  const attempt = () => api.setMounted(opts.disk.id, opts.partition, opts.mount);
+  return releaseNow({
+    attempt: () => api.setMounted(opts.disk.id, opts.partition, opts.mount),
+    failTitle: opts.mount ? `Can't mount ${opts.name}` : `Can't unmount ${opts.name}`,
+    name: opts.name,
+    notDone: "was not unmounted",
+    done: opts.done,
+  });
+}
+
+/** Eject a whole disk now (every volume unmounted, the disk or disk image
+ *  detached), like Eject in Finder. Never forced: when apps have files
+ *  open, a dialog names them, with Try again and Cancel. */
+export async function ejectNow(opts: { disk: Disk; name: string; done: () => void }): Promise<void> {
+  return releaseNow({
+    attempt: () => api.ejectDisk(opts.disk.id),
+    failTitle: `Can't eject ${opts.name}`,
+    name: opts.name,
+    notDone: "was not ejected",
+    done: opts.done,
+  });
+}
+
+async function releaseNow(opts: {
+  attempt: () => Promise<{ inUse: { partition: string; name: string; apps: string[] }[] }>;
+  failTitle: string;
+  name: string;
+  notDone: string;
+  done: () => void;
+}): Promise<void> {
+  const attempt = opts.attempt;
   let ended = false;
   const done = () => {
     if (!ended) {
@@ -1550,7 +1583,7 @@ export async function mountNow(opts: { disk: Disk; partition: string; name: stri
   };
   const failed = (e: unknown) =>
     openDialog({
-      title: opts.mount ? `Can't mount ${opts.name}` : `Can't unmount ${opts.name}`,
+      title: opts.failTitle,
       body: [h("p", { class: "error-text" }, String(e))],
       buttons: [{ label: "Close", kind: "primary", autofocus: true }],
     });
@@ -1567,10 +1600,10 @@ export async function mountNow(opts: { disk: Disk; partition: string; name: stri
     return;
   }
   const list = h("ul", {}, ...r.inUse.map((u) => h("li", {}, `${inUseLine(u)}.`)));
-  const note = h("p", {}, "Save your work and quit the app (or close its files on this partition), then press Try again. Nothing was forced and nothing was changed.");
+  const note = h("p", {}, "Save your work and quit the app (or close its files there), then press Try again. Nothing was forced and nothing was changed.");
   openDialog({
     title: `${opts.name} is in use`,
-    body: [h("p", { class: "result bad" }, `${opts.name} was not unmounted: files on it are open.`), list, note],
+    body: [h("p", { class: "result bad" }, `${opts.name} ${opts.notDone}: files on it are open.`), list, note],
     buttons: [
       { label: "Cancel", autofocus: true },
       {

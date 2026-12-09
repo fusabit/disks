@@ -389,9 +389,10 @@ fn the_kernel_mount_table_decides_what_is_mounted() {
             "/dev/disk4s3".to_string(),
             "/Volumes/Linux?".to_string(),
             1000,
+            512,
         ),
-        ("/dev/disk3s1s1".to_string(), "/".to_string(), 0),
-        ("/dev/disk40s1".to_string(), "/Volumes/Other".to_string(), 0),
+        ("/dev/disk3s1s1".to_string(), "/".to_string(), 0, 4096),
+        ("/dev/disk40s1".to_string(), "/Volumes/Other".to_string(), 0, 4096),
     ];
     apply_mount_table(&mut inv, &table);
     // Not in the table: not mounted, whatever diskutil said.
@@ -399,6 +400,7 @@ fn the_kernel_mount_table_decides_what_is_mounted() {
     let s3 = find(&inv, "disk4s3");
     assert_eq!(s3.mount_point.as_deref(), Some("/Volumes/Linux?"));
     assert_eq!(s3.free_space, Some(1000));
+    assert_eq!(s3.fs_block_size, Some(512));
     let root = inv
         .disks
         .iter()

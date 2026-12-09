@@ -19,6 +19,7 @@ pub mod inspect;
 pub mod log;
 pub mod moves;
 pub mod protocol;
+pub mod release;
 pub mod validate;
 
 use fusabit_core::Inventory;

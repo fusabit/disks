@@ -23,6 +23,7 @@ fn part(id: &str, offset: u64, size: u64, fs: FsKind, name: &str) -> Partition {
         volume_name: Some(name.into()),
         mount_point: None,
         free_space: None,
+        fs_block_size: None,
         apfs_container: None,
         resize_limits: None,
         details_need_admin: false,
@@ -862,6 +863,7 @@ fn fat16_and_fat32_resize_within_their_type() {
         max: 0x0fff_fff0 * 4096,
         smallest: Some(257 * MIB),
         move_only: false,
+        ..Default::default()
     });
     let p = plan(&inv(vec![d.clone()]), &[], RELEASE);
     let info = &p.previews[0].resize[2];
@@ -931,12 +933,14 @@ fn fat16_and_fat32_resize_within_their_type() {
     );
 }
 
-/// On a physical disk the app can't read ext4/NTFS partitions: Resize
-/// says so (and the UI then reads the limits through the helper). Once the
-/// limits are known, shrinking works without any free space after the
-/// partition, on GPT and MBR.
+/// On a physical disk the app can't read ext4/NTFS partitions without
+/// administrator rights, and never asks for them before Apply: their
+/// limits are estimated (the helper checks the real ones at Apply), so
+/// the map has handles and a resize can be queued, marked as checked at
+/// Apply. Once the limits are known, shrinking works without any free
+/// space after the partition, on GPT and MBR.
 #[test]
-fn unread_partitions_ask_for_admin_and_shrink_without_free_space() {
+fn unread_partitions_are_estimated_and_shrink_without_free_space() {
     let mut d = test_image();
     d.partitions[0].fs = FsKind::Unknown;
     d.partitions[0].apfs_container = None;
@@ -944,11 +948,12 @@ fn unread_partitions_ask_for_admin_and_shrink_without_free_space() {
     d.partitions[0].details_need_admin = true;
     let p = plan(&inv(vec![d.clone()]), &[], RELEASE);
     let info = &p.previews[0].resize[0];
-    assert!(info.needs_admin);
-    assert_eq!(info.reason.as_deref(), Some(RESIZE_NEEDS_ADMIN));
-    // The map shows its handles at once: sizes unknown, the move range
-    // from the layout (free space after it), whatever macOS calls it.
-    assert_eq!((info.min, info.max), (info.current, info.current));
+    assert!(info.estimated);
+    assert_eq!(info.reason, None);
+    assert_eq!(info.unavailable, None);
+    // Space in use unknown: down to the smallest of what it could be plus
+    // the margin; the move range from the layout, whatever macOS calls it.
+    assert_eq!(info.min, safe_minimum(0).max(crate::probe::UNREAD_SMALLEST));
     assert_eq!(info.move_reason, None);
     assert_eq!(info.min_start, info.start);
     let regions = &p.previews[0].regions;
@@ -961,12 +966,18 @@ fn unread_partitions_ask_for_admin_and_shrink_without_free_space() {
         _ => 0,
     };
     assert_eq!(info.max_end, info.start + info.current + after);
-    assert!(err(&plan(
-        &inv(vec![d.clone()]),
-        &[resize("disk5s1", 300 * MIB)],
-        RELEASE
-    ))
-    .contains("administrator"));
+    let queued = plan(&inv(vec![d.clone()]), &[resize("disk5s1", 300 * MIB)], RELEASE);
+    assert!(queued.error.is_none(), "{:?}", queued.error);
+    assert!(queued.steps[0].summary.ends_with(ESTIMATED_NOTE));
+    // A name that suits ext and NTFS alike; the helper checks the real one.
+    let rename = |name: &str| Operation::RenamePartition {
+        disk: "disk5".into(),
+        partition: "disk5s1".into(),
+        offset: None,
+        name: name.into(),
+    };
+    assert!(plan(&inv(vec![d.clone()]), &[rename("Data")], RELEASE).error.is_none());
+    assert!(err(&plan(&inv(vec![d.clone()]), &[rename("A name of 17 chars")], RELEASE)).contains("16"));
 
     for scheme in [PartitionScheme::Gpt, PartitionScheme::Mbr] {
         for fs in [FsKind::Ntfs, FsKind::Ext4] {
@@ -981,7 +992,7 @@ fn unread_partitions_ask_for_admin_and_shrink_without_free_space() {
             let p = plan(&inv(vec![d.clone()]), &[], RELEASE);
             let info = &p.previews[0].resize[0];
             assert!(
-                !info.needs_admin && info.reason.is_none(),
+                !info.estimated && info.reason.is_none(),
                 "{:?}",
                 info.reason
             );
@@ -1905,6 +1916,7 @@ fn image_with(fs: FsKind, size: u64) -> Disk {
         smallest: crate::probe::fat_as_diskutil_makes(fs)
             .and_then(|f| crate::probe::fat_smallest(&f)),
         move_only: false,
+        ..Default::default()
     });
     d
 }
@@ -2014,6 +2026,7 @@ fn fat_with_tiny_clusters_moves_at_its_size() {
         max: size,
         smallest: None,
         move_only: true,
+        ..Default::default()
     });
     let i = inv(vec![d]);
     let info = &plan(&i, &[], RELEASE).previews[0].resize[2];
@@ -2035,4 +2048,70 @@ fn fat_with_tiny_clusters_moves_at_its_size() {
     .is_none());
     let grow = plan(&i, &[resize("disk5s3", size + 10 * MIB)], RELEASE);
     assert!(err(&grow).contains("Keep the size at"), "{}", err(&grow));
+}
+
+/// A FAT32 on a USB stick (only root can read it): mounted, macOS reports
+/// its cluster size (`statfs`), so a 512-byte-cluster FAT32 is known to be
+/// move-only without any password, and every refusal names that cause,
+/// never "no room to grow" when there is free space next to it.
+#[test]
+fn unread_fat_uses_what_macos_reports_and_says_the_real_cause() {
+    let mut d = test_image();
+    d.is_virtual = false;
+    d.bus = Some("USB".into());
+    let p = &mut d.partitions[2];
+    p.resize_limits = None;
+    p.details_need_admin = true;
+    p.mount_point = Some("/Volumes/TEST".into());
+    p.free_space = Some(300 * MIB);
+    p.fs_block_size = Some(512);
+    let current = p.size;
+    let pl = plan(&inv(vec![d.clone()]), &[], RELEASE);
+    let info = &pl.previews[0].resize[2];
+    let cause = "This FAT32 partition uses 512-byte clusters, so it can only be moved, not resized";
+    assert!(info.size_reason.as_deref().unwrap().starts_with(cause), "{info:?}");
+    assert_eq!((info.min, info.max), (current, current));
+    assert_eq!(info.unavailable, None, "free space after it: it can move");
+    assert_eq!(info.size_action, Some(crate::supported::SizeAction::Move));
+    let e = plan(&inv(vec![d.clone()]), &[resize("disk5s3", current + 100 * MIB)], RELEASE);
+    assert!(err(&e).starts_with(cause), "{}", err(&e));
+    // No free space next to it: the cause, then why it can't move either.
+    let mut full = d.clone();
+    full.size = 1_099_956_224 + 399_507_456 + 20_480;
+    let info = &plan(&inv(vec![full]), &[], RELEASE).previews[0].resize[2];
+    let why = info.unavailable.as_deref().unwrap();
+    assert!(why.starts_with(cause) && why.contains("no free space next to it"), "{why}");
+
+    // 4 KiB clusters: resizable, from the space in use macOS reports;
+    // checked again at Apply.
+    d.partitions[2].fs_block_size = Some(4096);
+    let pl = plan(&inv(vec![d.clone()]), &[], RELEASE);
+    let info = &pl.previews[0].resize[2];
+    assert!(info.estimated && info.size_reason.is_none() && info.max > current);
+    let ok = plan(&inv(vec![d.clone()]), &[resize("disk5s3", current + 100 * MIB)], RELEASE);
+    assert!(ok.error.is_none(), "{:?}", ok.error);
+    assert!(ok.steps[0].summary.ends_with(ESTIMATED_NOTE));
+    // Unmounted: nothing known but its size; resizable clusters assumed.
+    let p = &mut d.partitions[2];
+    p.mount_point = None;
+    p.free_space = None;
+    p.fs_block_size = None;
+    let info = &plan(&inv(vec![d]), &[], RELEASE).previews[0].resize[2];
+    assert!(info.estimated && info.size_reason.is_none() && info.unavailable.is_none());
+}
+
+/// Nothing possible: the message says why it can't shrink and why it
+/// can't grow, never a generic "no room".
+#[test]
+fn a_partition_that_can_do_nothing_says_why() {
+    let mut d = test_image();
+    d.size = 1_099_956_224 + 399_507_456 + 20_480;
+    d.partitions[2].resize_limits = Some(ResizeLimits {
+        min: 399_507_456,
+        max: 1 << 40,
+        ..Default::default()
+    });
+    let info = &plan(&inv(vec![d]), &[], RELEASE).previews[0].resize[2];
+    let why = info.unavailable.as_deref().unwrap();
+    assert!(why.contains("can't be smaller") && why.contains("no free space next to it"), "{why}");
 }

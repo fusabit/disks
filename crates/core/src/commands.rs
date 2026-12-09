@@ -1307,6 +1307,18 @@ pub fn mount_toggle(d: &Disk, partition: &str, mount: bool) -> Result<ToolComman
     })
 }
 
+/// Eject a whole disk now, outside the queue, like Eject in Finder or
+/// Disk Utility: `diskutil eject` unmounts every volume (APFS containers
+/// on it too) and detaches it; a disk image is detached from its file.
+/// Never forced: apps that keep a volume busy make it fail, and the caller
+/// says which. Refused for the internal disk.
+pub fn eject_disk(d: &Disk) -> Result<ToolCommand, String> {
+    if d.location == crate::Location::Internal {
+        return Err("The internal disk can't be ejected.".into());
+    }
+    Ok(ToolCommand::new(&d.id, true, &["eject", &d.id]))
+}
+
 /// Read-only: the NTFS volume label (`ntfslabel <device>` prints it).
 pub fn ntfs_label(d: &Disk, partition: &str) -> ToolCommand {
     ToolCommand::bundled(&d.id, FsTool::Ntfslabel, false, &[&device(partition)])

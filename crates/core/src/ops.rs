@@ -314,6 +314,20 @@ pub fn rename_check(fs: FsKind, name: &str) -> Result<String, String> {
     new.normalise_name(trimmed)
 }
 
+/// Added to a step that rests on estimated limits (`ResizeInfo::estimated`).
+pub const ESTIMATED_NOTE: &str =
+    "; its exact limits are read when you press Apply, and the step is refused before anything is written if they don't allow it";
+
+/// [`rename_check`] for a partition on a physical disk whose file system
+/// only root can read and macOS can't name (`details_need_admin`, most
+/// likely ext2/3/4 or NTFS): the name must suit both, so ext's shorter
+/// limit and NTFS's forbidden characters both apply. The helper checks it
+/// again at Apply against the real file system, before writing.
+pub fn rename_check_unread(name: &str) -> Result<String, String> {
+    rename_check(FsKind::Ntfs, name)?;
+    rename_check(FsKind::Ext4, name)
+}
+
 /// One queued change. Serialised for the UI as `{ "kind": "...", ... }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -613,10 +627,17 @@ pub struct ResizeInfo {
     /// The file system's smallest size (`smallest_size`; FAT its own):
     /// the dialog says "FAT32: at least 270 MB".
     pub floor: u64,
-    /// The limits can't be read without administrator rights (a physical
-    /// disk): the app reads them through the helper when the user asks to
-    /// resize, then plans again.
-    pub needs_admin: bool,
+    /// The limits are estimated from what macOS reports without
+    /// administrator rights (a physical disk, `probe::estimated_limits`):
+    /// the helper reads the real ones at Apply and refuses the step,
+    /// before writing anything, if they don't allow it.
+    pub estimated: bool,
+    /// Why its size item can do nothing now (the real cause: "This FAT32
+    /// partition uses 512-byte clusters, so it can only be moved, not
+    /// resized. There is no free space next to it to move it into."), or
+    /// `None` when something is possible. The app shows the item disabled
+    /// with this, and no handles.
+    pub unavailable: Option<String>,
     /// What its file system supports (`supported::supported`), and the
     /// size item to offer, if any (`supported::size_action`). The menus,
     /// the map's handles and the details panel follow these.
@@ -627,15 +648,6 @@ pub struct ResizeInfo {
     pub size_label: Option<&'static str>,
     pub size_title: Option<&'static str>,
 }
-
-/// Why a partition can't be renamed yet on a physical disk: its file
-/// system (ext, NTFS, FAT) is not known until the helper read it.
-pub const RENAME_NEEDS_ADMIN: &str =
-    "Fusabit Disks needs administrator rights to read this partition's file system first.";
-
-/// Why a partition's resize limits are not known yet on a physical disk.
-pub const RESIZE_NEEDS_ADMIN: &str =
-    "Fusabit Disks needs administrator rights to read how much of this partition is in use. Drag an edge or choose Resize to read it.";
 
 /// One validated step, ready to show in the queue and confirmation dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -892,11 +904,19 @@ struct Range {
     floor: u64,
     /// Why its size can't change, when `fixed`.
     size_reason: Option<String>,
+    /// From estimated limits (`probe::estimated_limits`).
+    estimated: bool,
 }
 
 /// Why a partition that can only move keeps its size.
-fn size_fixed_reason(fs: FsKind) -> String {
+fn size_fixed_reason(fs: FsKind, cluster: Option<u64>) -> String {
     match fs {
+        FsKind::Fat16 | FsKind::Fat32 if cluster.is_some() => format!(
+            "This {} partition uses {} clusters, so it can only be moved, not resized (resizing needs clusters of at least {}).",
+            fs.label(),
+            cluster_words(cluster.unwrap_or(0)),
+            if fs == FsKind::Fat32 { "4 KiB" } else { "1 KiB" },
+        ),
         FsKind::Exfat => "exFAT partitions can be moved but not resized: no tool can resize exFAT.".into(),
         FsKind::Fat16 | FsKind::Fat32 => format!(
             "This {fs} partition can be moved but not resized: its clusters are smaller than the resizer supports ({}). It was made by another tool or an older version.",
@@ -904,6 +924,15 @@ fn size_fixed_reason(fs: FsKind) -> String {
             fs = fs.label()
         ),
         _ => format!("{} partitions can be moved but not resized.", fs.label()),
+    }
+}
+
+/// "512-byte", "2 KiB".
+fn cluster_words(n: u64) -> String {
+    if n >= 1024 && n % 1024 == 0 {
+        format!("{} KiB", n / 1024)
+    } else {
+        format!("{n}-byte")
     }
 }
 
@@ -944,13 +973,19 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
             "This partition is queued for formatting. Apply that first, then resize it.".into(),
         );
     }
+    // Only root can read it (a physical disk): estimated from what macOS
+    // reports; the helper checks the real limits at Apply.
+    let unread = p.details_need_admin && p.resize_limits.is_none();
+    let known = if unread {
+        crate::probe::estimated_limits(p)
+    } else {
+        p.resize_limits
+    };
     // exFAT can't be resized, but it can be moved at the same size; so
     // can FAT with clusters fatresize can't handle.
-    let fixed = p.fs == FsKind::Exfat || p.resize_limits.is_some_and(|l| l.move_only);
-    if p.details_need_admin && p.resize_limits.is_none() && !fixed {
-        return Err(RESIZE_NEEDS_ADMIN.into());
-    }
-    if let Some(reason) = resize_unsupported(p.fs).filter(|_| !fixed) {
+    let fixed = p.fs == FsKind::Exfat || known.is_some_and(|l| l.move_only);
+    let unread_unknown = unread && p.fs == FsKind::Unknown;
+    if let Some(reason) = resize_unsupported(p.fs).filter(|_| !fixed && !unread_unknown) {
         return Err(reason);
     }
     if p.fs == FsKind::Apfs {
@@ -965,6 +1000,7 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
         }
     }
     let current = sim.regions[idx].size;
+    let estimated = known.is_some_and(|l| l.estimated);
     let limits = if fixed {
         Some(crate::ResizeLimits {
             min: current,
@@ -972,9 +1008,9 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
             ..Default::default()
         })
     } else {
-        p.resize_limits
+        known
     };
-    let size_reason = fixed.then(|| size_fixed_reason(p.fs));
+    let size_reason = fixed.then(|| size_fixed_reason(p.fs, known.and_then(|l| l.cluster_size)));
     let limits = limits.ok_or(match p.fs {
         FsKind::Apfs | FsKind::HfsPlus => {
             "macOS did not report how far this partition can be resized. Rescan and try again."
@@ -1004,7 +1040,11 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
         max = max.min(limits.max.max(current));
         fat_max = Some(limits.max.max(current));
     }
-    let move_reason = move_unsupported(d, sim, id, p.fs);
+    let move_reason = if unread_unknown {
+        layout_move_unsupported(d, sim, id)
+    } else {
+        move_unsupported(d, sim, id, p.fs)
+    };
     let min_start = match idx.checked_sub(1).map(|i| &sim.regions[i]) {
         Some(r) if move_reason.is_none() && matches!(r.content, RegionContent::Free) => {
             round_up_mib(r.offset).min(start)
@@ -1028,6 +1068,7 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
             fixed,
             floor,
             size_reason,
+            estimated,
         },
         move_reason,
     ))
@@ -1045,9 +1086,15 @@ fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
 }
 
 fn resize_range_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
+    let fs = d
+        .partitions
+        .iter()
+        .find(|p| p.id == id)
+        .map_or(FsKind::Unknown, |p| p.fs);
     match move_range(d, sim, id) {
         Ok((r, move_reason)) => {
             let (edge_min_start, edge_max_start) = start_edge_range(&r, move_reason.as_deref());
+            let unavailable = nothing_possible(fs, &r, move_reason.as_deref(), edge_min_start, edge_max_start);
             ResizeInfo {
                 partition: id.into(),
                 current: r.current,
@@ -1062,14 +1109,14 @@ fn resize_range_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
                 move_reason,
                 size_reason: r.size_reason,
                 floor: r.floor,
-                needs_admin: false,
+                estimated: r.estimated,
+                unavailable,
                 supports: Default::default(),
                 size_action: None,
                 size_label: None,
                 size_title: None,
             }
         }
-        Err(reason) if reason == RESIZE_NEEDS_ADMIN => unread_info(d, sim, id),
         Err(reason) => {
             let (start, current) = sim
                 .existing(id)
@@ -1087,7 +1134,8 @@ fn resize_range_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
                 move_reason: Some(reason.clone()),
                 size_reason: None,
                 floor: 0,
-                needs_admin: reason == RESIZE_NEEDS_ADMIN,
+                estimated: false,
+                unavailable: Some(reason.clone()),
                 reason: Some(reason),
                 supports: Default::default(),
                 size_action: None,
@@ -1098,58 +1146,60 @@ fn resize_range_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
     }
 }
 
-/// A partition whose limits only root can read (a physical disk): its
-/// size limits are unknown (`min` = `max` = `current`), but where it could
-/// move is known from the layout, so the map shows both handles at once and
-/// the app reads the limits when a drag starts. An unknown file system
-/// there is one macOS can't name (ext, NTFS, FAT): its move range comes
-/// from the layout alone; reading it says whether it can move at all.
-fn unread_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
-    let (idx, start, current) = sim.existing(id).map_or((None, 0, 0), |i| {
-        (Some(i), sim.regions[i].offset, sim.regions[i].size)
-    });
-    let fs = d
-        .partitions
-        .iter()
-        .find(|p| p.id == id)
-        .map_or(FsKind::Unknown, |p| p.fs);
-    let move_reason = if fs == FsKind::Unknown {
-        layout_move_unsupported(d, sim, id)
-    } else {
-        move_unsupported(d, sim, id, fs)
-    };
-    let free = |i: Option<usize>| {
-        i.and_then(|i| sim.regions.get(i))
-            .filter(|r| matches!(r.content, RegionContent::Free))
-    };
-    let after = free(idx.map(|i| i + 1)).map_or(0, |r| max_new_partition_size(r.size));
-    let before = free(idx.and_then(|i| i.checked_sub(1)));
-    let movable = move_reason.is_none();
-    let min_start = before
-        .filter(|_| movable)
-        .map_or(start, |r| round_up_mib(r.offset).min(start));
-    ResizeInfo {
-        partition: id.into(),
-        current,
-        min: current,
-        max: current,
-        reason: Some(RESIZE_NEEDS_ADMIN.into()),
-        start,
-        min_start,
-        max_end: start + current + after,
-        // Unknown until the partition is read (the app reads it when a
-        // handle is grabbed, then uses the real range).
-        edge_min_start: min_start,
-        edge_max_start: start,
-        move_reason,
-        size_reason: None,
-        floor: smallest_size(fs),
-        needs_admin: true,
-        supports: Default::default(),
-        size_action: None,
-        size_label: None,
-        size_title: None,
+/// Why neither edge can change and the partition can't move: the real
+/// cause, never "no room" when there is free space next to it.
+fn nothing_possible(
+    fs: FsKind,
+    r: &Range,
+    move_reason: Option<&str>,
+    edge_min_start: u64,
+    edge_max_start: u64,
+) -> Option<String> {
+    let end = r.start + r.current;
+    let room = r.min_start < r.start || r.max_end > end;
+    let can_move = move_reason.is_none() && room;
+    if r.min < r.max || edge_min_start < edge_max_start || can_move {
+        return None;
     }
+    let no_room = "There is no free space next to it.";
+    if let Some(size) = &r.size_reason {
+        return Some(match move_reason {
+            Some(m) if room => format!("{size} {m}"),
+            _ => format!("{size} There is no free space next to it to move it into."),
+        });
+    }
+    let shrink = if r.current <= r.floor {
+        format!(
+            "{} partitions can't be smaller than {}, and this one is {}.",
+            fs.label(),
+            format_bytes(r.floor),
+            format_bytes(r.current)
+        )
+    } else {
+        format!(
+            "It can't be smaller: the space in use plus a safety margin is {}.",
+            format_bytes(r.min.max(r.current))
+        )
+    };
+    let grow = match r.fat_max {
+        Some(f) if r.current >= f && r.max_end > end => format!(
+            "It can't grow either: {} can't address more than {} with its clusters.",
+            fs.label(),
+            format_bytes(f)
+        ),
+        _ if room => match move_reason {
+            Some(m) => format!("The free space is before it, and {}", lower_first(m)),
+            None => no_room.into(),
+        },
+        _ => no_room.into(),
+    };
+    Some(format!("{shrink} {grow}"))
+}
+
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map_or_else(String::new, |f| f.to_lowercase().chain(c).collect())
 }
 
 /// The largest size a new partition may have in a free region: whole MiB,
@@ -1622,9 +1672,10 @@ fn simulate(
                 sim.resized.push(partition.clone());
             }
             let name = partition_name(d, partition);
+            let checked = if r.estimated { ESTIMATED_NOTE } else { "" };
             if !moves {
                 return Ok(format!(
-                    "{}: {} partition {} from {} to {}",
+                    "{}: {} partition {} from {} to {}{checked}",
                     d.id,
                     if *size > current { "grow" } else { "shrink" },
                     name,
@@ -1652,7 +1703,7 @@ fn simulate(
                 }
             };
             Ok(format!(
-                "{}: move partition {name} {by} to the {direction}{sized} (its data is copied block by block)",
+                "{}: move partition {name} {by} to the {direction}{sized} (its data is copied block by block){checked}",
                 d.id
             ))
         }
@@ -1675,13 +1726,15 @@ fn simulate(
                 .ok_or_else(|| format!("{partition} is not on this disk."))?;
             let format = sim.formats.iter().find(|f| f.partition == *partition);
             let fs = format.map_or(p.fs, |f| f.fs);
-            if format.is_none() && p.details_need_admin && fs == FsKind::Unknown {
-                return Err(RENAME_NEEDS_ADMIN.into());
-            }
+            let unread = format.is_none() && p.details_need_admin && fs == FsKind::Unknown;
             if fs == FsKind::Apfs && format.is_none() && p.renamable_volume().is_none() {
                 return Err("This APFS container has no volume to rename.".into());
             }
-            let new = rename_check(fs, name)?;
+            let new = if unread {
+                rename_check_unread(name)?
+            } else {
+                rename_check(fs, name)?
+            };
             let current = sim
                 .renames
                 .iter()

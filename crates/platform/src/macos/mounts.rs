@@ -72,6 +72,9 @@ pub struct Mounted {
     pub on: String,
     /// Bytes free for the user (`f_bavail` × `f_bsize`).
     pub free: u64,
+    /// The file system's allocation block size (`f_bsize`; FAT: its
+    /// cluster size).
+    pub block_size: u64,
 }
 
 /// Every mounted file system, or `None` when the table can't be read.
@@ -89,6 +92,7 @@ pub fn mount_table() -> Option<Vec<Mounted>> {
                     .to_string_lossy()
                     .into_owned(),
                 free: s.f_bavail.saturating_mul(u64::from(s.f_bsize)),
+                block_size: u64::from(s.f_bsize),
             })
             .collect(),
     )

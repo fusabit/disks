@@ -18,12 +18,11 @@ export const api = {
   queueRemoveCreated: (ops: Operation[], step: number) => invoke<Simplified>("queue_remove_created", { ops, step }),
   checkName: (fs: NewFs, name: string) => invoke<NameCheck>("check_name", { fs, name }),
   /** Core's rename rules for a partition with file system `fs`. */
-  checkRename: (fs: FsKey, name: string) => invoke<NameCheck>("check_rename", { fs, name }),
+  checkRename: (fs: FsKey, name: string, unread = false) => invoke<NameCheck>("check_rename", { fs, name, unread }),
   /** Every file system New Partition and Format offer, with its sizes. */
   fsLimits: () => invoke<FsLimits[]>("new_fs_limits"),
   /** Where a new partition can go in a free region (core's `new_placement`). */
   newPlacement: (offset: number, size: number) => invoke<NewPlacement | null>("new_placement", { offset, size }),
-  inspect: (disk: string) => invoke<Inventory>("inspect_disk", { disk }),
   check: (disk: string, partition: string | null) => invoke<CheckResult>("check_for_errors", { disk, partition }),
   apply: (ops: Operation[]) => invoke<ApplyReport>("apply_operations", { ops }),
   /** "Stop after this step" while Apply runs. */
@@ -43,6 +42,10 @@ export const api = {
    *  `inUse` lists apps that kept an unmount from happening. */
   setMounted: (disk: string, partition: string, mount: boolean) =>
     invoke<{ inUse: { partition: string; name: string; apps: string[] }[] }>("set_mounted", { disk, partition, mount }),
+  /** Eject a whole disk now (every volume unmounted, the disk or image
+   *  detached), like Finder. `inUse` lists apps that kept it from happening. */
+  ejectDisk: (disk: string) =>
+    invoke<{ inUse: { partition: string; name: string; apps: string[] }[] }>("eject_disk", { disk }),
   openLink: (which: "website" | "repository") => invoke<void>("open_link", { which }),
 };
 

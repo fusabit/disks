@@ -110,7 +110,7 @@ fn subcommand_writes(program: Program, args: &[String]) -> Option<bool> {
         "verifyVolume" | "verifyDisk" => false,
         "eraseDisk" | "partitionDisk" | "addPartition" | "eraseVolume" | "repairVolume"
         | "repairDisk" | "resizeVolume" | "unmountDisk" | "mountDisk" | "unmount" | "mount"
-        | "rename" => true,
+        | "rename" | "eject" => true,
         "apfs" => match args.get(1).map(String::as_str) {
             Some("deleteContainer" | "resizeContainer") => true,
             _ => return None,
@@ -381,6 +381,7 @@ mod tests {
             volume_name: None,
             mount_point: None,
             free_space: None,
+            fs_block_size: None,
             apfs_container: None,
             resize_limits: None,
             details_need_admin: false,
@@ -579,6 +580,9 @@ mod tests {
         .unwrap();
         check(&cmd(true, &["unmountDisk", "disk5"]), &d, DEV).unwrap();
         check(&cmd(true, &["mountDisk", "disk5"]), &d, DEV).unwrap();
+        check(&cmd(true, &["eject", "disk5"]), &d, DEV).unwrap();
+        assert!(check(&cmd(false, &["eject", "disk5"]), &d, DEV).is_err());
+        assert!(check(&cmd(true, &["eject", "disk4"]), &d, DEV).is_err());
         assert!(check(&cmd(false, &["unmountDisk", "disk5"]), &d, DEV).is_err());
         assert!(check(&cmd(true, &["resizeVolume", "disk5s1", "limits"]), &d, DEV).is_err());
         assert!(check(

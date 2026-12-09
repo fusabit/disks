@@ -7,7 +7,8 @@
 //! Only partitions of unprotected disks are probed; nothing is written.
 //! Partitions that can't be read (a physical disk without administrator
 //! rights) keep what macOS reported and are marked
-//! `details_need_admin`: the app then asks the helper, which runs this
+//! `details_need_admin`: core then estimates their limits from what macOS
+//! reports (`probe::estimated_limits`), and at Apply the helper runs this
 //! same probe as root. A mounted NTFS volume needs no reading: macOS
 //! reports its free space.
 

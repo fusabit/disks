@@ -329,6 +329,8 @@ pub fn fat_limits(info: &FatInfo, used: u64) -> Option<ResizeLimits> {
             max: info.size,
             smallest: None,
             move_only: true,
+            cluster_size: Some(info.cluster_size),
+            estimated: false,
         });
     }
     let max = match info.kind {
@@ -340,7 +342,52 @@ pub fn fat_limits(info: &FatInfo, used: u64) -> Option<ResizeLimits> {
         max: max.max(info.size),
         smallest: fat_smallest(info),
         move_only: false,
+        cluster_size: Some(info.cluster_size),
+        estimated: false,
     })
+}
+
+/// The smallest size of a partition on a physical disk whose file system
+/// only root can read and macOS can't name (most likely ext2/3/4): the
+/// smallest of the file systems it could be.
+pub const UNREAD_SMALLEST: u64 = 40 * MIB;
+
+/// Resize limits of a partition only root can read (a physical disk,
+/// `Partition::details_need_admin`), estimated from what macOS reports
+/// without administrator rights: the space in use and allocation block
+/// size of a mounted volume (`statfs`), else nothing but its size. Marked
+/// `estimated`: the helper reads the real limits at Apply and refuses a
+/// step they don't allow, before writing anything.
+///
+/// FAT: a mounted volume's block size is its cluster size, so whether it
+/// can only move is known; unmounted, clusters fatresize can resize are
+/// assumed (the helper finds out at Apply). ext, NTFS and an unknown file system: at least
+/// the space in use (0 when unknown) and their smallest size. `None` for
+/// file systems whose limits macOS reports itself (APFS, HFS+) or that
+/// can't be resized.
+pub fn estimated_limits(p: &crate::Partition) -> Option<ResizeLimits> {
+    let used = p.free_space.map_or(0, |f| p.size.saturating_sub(f));
+    let mut limits = match p.fs {
+        FsKind::Fat16 | FsKind::Fat32 => {
+            let mut info = fat_as_diskutil_makes(p.fs)?;
+            info.size = p.size;
+            let known = p.fs_block_size.filter(|b| *b >= 512);
+            info.cluster_size = known.unwrap_or(info.cluster_size);
+            let mut l = fat_limits(&info, used)?;
+            if known.is_none() {
+                l.cluster_size = None;
+            }
+            l
+        }
+        FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 | FsKind::Ntfs => limits(used, p.size),
+        FsKind::Unknown => ResizeLimits {
+            smallest: Some(UNREAD_SMALLEST),
+            ..limits(used, p.size)
+        },
+        _ => return None,
+    };
+    limits.estimated = true;
+    Some(limits)
 }
 
 /// Resize limits from a minimum size; the maximum is decided by the free

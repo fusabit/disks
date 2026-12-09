@@ -67,9 +67,11 @@ export interface Partition {
   freeSpace: number | null;
   apfsContainer: ApfsContainer | null;
   /** OS resize limits (APFS, HFS+ on changeable disks). */
-  resizeLimits: { min: number; max: number; smallest?: number; moveOnly?: boolean } | null;
+  resizeLimits: { min: number; max: number; smallest?: number; moveOnly?: boolean; clusterSize?: number; estimated?: boolean } | null;
+  /** The mounted volume's allocation block size (FAT: cluster size). */
+  fsBlockSize?: number;
   /** Only root can read it (a physical disk): file system, name and
-   *  limits are read through the helper on demand. */
+   *  limits are estimated; the helper reads the real ones at Apply. */
   detailsNeedAdmin: boolean;
   /** Whether its file system holds files of its own (system folders such
    *  as .fseventsd don't count); null = unknown. */
@@ -196,9 +198,13 @@ export interface ResizeInfo {
   /** Its file system's smallest size (core's `smallest_size`; FAT its
    *  own): "FAT32: at least 269 MB". 0 when unknown. */
   floor: number;
-  /** A physical disk only root can read: Resize first reads the partition
-   *  through the helper (administrator prompt), then resizes as usual. */
-  needsAdmin: boolean;
+  /** Limits estimated from what macOS reports without administrator
+   *  rights (a physical disk): the helper reads the real ones at Apply and
+   *  refuses the step, before writing, if they don't allow it. */
+  estimated: boolean;
+  /** Why the size item can do nothing now (the real cause, from core);
+   *  null when something is possible. */
+  unavailable: string | null;
   /** What its file system supports (core's `supported`): menus, map and
    *  details panel show only these. */
   supports: Supported;

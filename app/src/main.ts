@@ -11,7 +11,7 @@ import { h } from "./dom";
 import { bestUsedFor, diskTitle, formatBytes, locationLabel, protectionSummary, schemeLabel, UNALLOCATED } from "./format";
 import { icon } from "./icons";
 import { runIntro } from "./logo";
-import { applyChanges, canMoveAtAll, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, loadFsLimits, mountNow, newPartitionDialog, newTableDialog, renameDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
+import { applyChanges, canMoveAtAll, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, loadFsLimits, mountNow, ejectNow, newPartitionDialog, newTableDialog, renameDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
 import { initTheme, themeSwitch } from "./theme";
 import { attachTooltip } from "./tooltip";
 import type { ApfsContainer, ApfsVolume, Disk, DiskPreview, FsKey, FsKind, Inventory, NewFs, Operation, Partition, PendingMove, Plan, ResizeInfo, Supported } from "./types";
@@ -448,10 +448,14 @@ function resizeInfoOf(d: Disk, partition: string): ResizeInfo | null {
   return previewOf(d).resize.find((r) => r.partition === partition) ?? null;
 }
 
-/** Resize… is offered: the range is known and not empty, or it can be read
- *  first (a physical disk only root can read). */
+/** Said where limits are estimated (a physical disk only root can read). */
+const ESTIMATED_NOTE = "Limits are estimated without administrator rights; they are checked when you press Apply.";
+
+/** Resize… does something: core gives no reason why nothing is possible
+ *  (estimated limits on a physical disk count: the helper checks them at
+ *  Apply). */
 function canOfferResize(info: ResizeInfo | null): boolean {
-  return !!info && (info.needsAdmin || (!info.reason && (info.min < info.max || canMoveAtAll(info))));
+  return !!info && !info.reason && !info.unavailable && (info.min < info.max || canMoveAtAll(info));
 }
 
 function pendingCount(diskId: string): number {
@@ -515,6 +519,7 @@ function syncControls(): void {
       refresh: !busy,
       "disk.new-table": canChange,
       "disk.check": canCheck,
+      "disk.eject": !!d && canEject(d) && !ejectLockReason(d),
       "partition.new": canChange && row?.kind === "free" && !previewOf(d!).newPartitionBlocked,
       "partition.delete": canChange && live,
       "partition.format": canChange && live && !!sup?.format,
@@ -533,6 +538,8 @@ function syncControls(): void {
       "partition.resize": !live || !!info?.sizeAction,
       "partition.check": !live || !!sup?.check,
       "partition.mount": !live || mounted || !!sup?.mount,
+      // Not for the internal disk.
+      "disk.eject": !d || canEject(d),
     })
     .catch(() => {});
 }
@@ -653,7 +660,36 @@ function diskMenu(d: Disk): MenuEntry[] {
       : []),
     { label: "New Partition Table…", disabled: !!lock, onSelect: () => newTable(d) },
     { label: "Check Disk for Errors", disabled: !!checkLock, onSelect: () => check(d, null) },
+    ...(canEject(d)
+      ? [
+          "separator" as const,
+          { label: "Eject", disabled: !!ejectLockReason(d), onSelect: () => eject(d) },
+          ...(ejectLockReason(d) && !lock ? [{ note: ejectLockReason(d)! }] : []),
+        ]
+      : []),
   ];
+}
+
+/** Eject is offered for every disk but the internal one. */
+function canEject(d: Disk): boolean {
+  return d.location !== "internal";
+}
+
+/** Why Eject is off now: locked, queued changes, Apply running. */
+function ejectLockReason(d: Disk): string | null {
+  if (demo) return "Demo data: changes are turned off outside the app.";
+  if (applying) return "Changes are being applied.";
+  if (d.protection.isProtected) return lockReason(d);
+  const n = pendingCount(d.id);
+  if (n > 0) return `This disk has ${n} pending change${n === 1 ? "" : "s"}. Apply or discard ${n === 1 ? "it" : "them"} before ejecting.`;
+  return null;
+}
+
+/** Eject now (not queued): every volume unmounted and the disk or disk
+ *  image detached. Names the apps that keep it busy. */
+function eject(d: Disk): void {
+  if (!canEject(d) || ejectLockReason(d)) return;
+  void ejectNow({ disk: d, name: diskTitle(d), done: () => void load() });
 }
 
 function rowMenu(d: Disk, row: Row): MenuEntry[] {
@@ -680,9 +716,7 @@ function rowMenu(d: Disk, row: Row): MenuEntry[] {
       // what it supports but can't do now is shown disabled, with why.
       const sizeAction = info?.sizeAction ?? null;
       const noResize =
-        !info || info.needsAdmin || (part && recreateOf(d, part, info))
-          ? null
-          : (info.reason ?? (!canOfferResize(info) ? "There is no room to grow and nothing to shrink." : null));
+        !info || (part && recreateOf(d, part, info)) ? null : (info.reason ?? info.unavailable ?? null);
       entries.push(
         { header: row.name },
         ...lockedEntries(lock ?? checkLock),
@@ -692,7 +726,7 @@ function rowMenu(d: Disk, row: Row): MenuEntry[] {
           ? [
               { label: info?.sizeLabel ?? "Resize/Move…", disabled: !!lock || !!noResize, onSelect: () => resizePartition(d, row) },
               ...(noResize && !lock ? [{ note: noResize }] : []),
-              ...(info?.needsAdmin && !lock ? [{ note: "Asks for administrator rights to read the partition first." }] : []),
+              ...(info?.estimated && !noResize && !lock ? [{ note: ESTIMATED_NOTE }] : []),
             ]
           : []),
         { label: "Delete Partition", danger: true, disabled: !!lock, onSelect: () => deletePartition(d, row.key) },
@@ -787,24 +821,11 @@ function formatPartition(d: Disk, row: Row): void {
 
 /** Rename… : a new name for the partition's file system, queued like
  *  any other change. A partition only root can read (its file system is
- *  not known yet) is read through the helper first. */
+ *  not known yet) gets a name that suits ext and NTFS alike; the helper
+ *  checks it against the real file system at Apply. */
 function renamePartition(d: Disk, row: Row): void {
   if (lockReason(d) || !row.part || !canRename(d, row)) return;
   const part = row.part;
-  if (part.detailsNeedAdmin && part.fs.key === "unknown") {
-    void (async () => {
-      const fresh = await readDisk(d);
-      const p = fresh?.partitions.find((x) => x.offset === part.offset && x.size === part.size);
-      const r = fresh && p ? rowsOf(fresh).find((x) => x.kind === "existing" && x.key === p.id) : null;
-      if (!fresh || !r) return;
-      if (!canRename(fresh, r) || r.part?.fs.key === "unknown") {
-        alertDialog("Can't rename this partition", `${r.fs.label} partitions can't be renamed.`);
-        return;
-      }
-      renamePartition(fresh, r);
-    })();
-    return;
-  }
   renameDialog({
     disk: d,
     part,
@@ -850,8 +871,8 @@ function resizePartition(d: Disk, row: Row): void {
   if (lockReason(d) || !row.part) return;
   const part = row.part;
   const info = resizeInfoOf(d, part.id);
-  if (info?.needsAdmin) {
-    void readThenResize(d, part);
+  if (info && !info.reason && info.unavailable && !recreateOf(d, part, info)) {
+    alertDialog(`Can't ${(info.sizeLabel ?? "resize").replace("…", "").toLowerCase()} this partition`, info.unavailable);
     return;
   }
   if (!info || !info.sizeAction || (!canOfferResize(info) && !recreateOf(d, part, info))) return;
@@ -903,21 +924,6 @@ function recreateOf(d: Disk, part: Partition, info: ResizeInfo) {
       return null;
     },
   };
-}
-
-/** A physical disk only root can read: read its partitions through the
- *  helper (one administrator prompt, read-only), then open Resize. */
-async function readThenResize(d: Disk, part: Partition): Promise<void> {
-  const fresh = await readDisk(d);
-  const p = fresh?.partitions.find((x) => x.offset === part.offset && x.size === part.size);
-  const row = fresh && p ? rowsOf(fresh).find((r) => r.kind === "existing" && r.key === p.id) : null;
-  const info = fresh && p ? resizeInfoOf(fresh, p.id) : null;
-  if (!fresh || !p || !row || !info) return;
-  if (info.needsAdmin || info.reason || (!canOfferResize(info) && !recreateOf(fresh, p, info))) {
-    alertDialog("Can't resize this partition", info.reason ?? "There is no room to grow and nothing to shrink.");
-    return;
-  }
-  resizePartition(fresh, row);
 }
 
 function deletePartition(d: Disk, id: string): void {
@@ -998,6 +1004,9 @@ function onMenuItem(id: string): void {
       break;
     case "disk.check":
       check(d, null);
+      break;
+    case "disk.eject":
+      eject(d);
       break;
     case "partition.new":
       if (row?.kind === "free") newPartition(d, row);
@@ -1216,20 +1225,20 @@ function renderMap(d: Disk, key: string | null): HTMLElement {
       const info = resizeInfoOf(d, row.key);
       // No handles where the file system can't resize or move (core's
       // `size_action`), nor where it can't now.
-      if (!info || !info.sizeAction || (info.reason && !info.needsAdmin)) continue;
+      if (!info || !info.sizeAction || info.reason || info.unavailable) continue;
       const prev = rows[i - 1]?.kind === "free" ? { row: rows[i - 1], el: wraps[i - 1] } : null;
       const next = rows[i + 1]?.kind === "free" ? { row: rows[i + 1], el: wraps[i + 1] } : null;
       // A fixed size (exFAT) has no edges: the dialog moves it.
-      const fixed = !info.needsAdmin && info.min === info.max && info.max === info.current;
+      const fixed = info.min === info.max && info.max === info.current;
       // Core's range for the start edge (the dialog uses the same).
-      const canStart = info.needsAdmin || info.edgeMinStart < info.edgeMaxStart;
+      const canStart = info.edgeMinStart < info.edgeMaxStart;
       if (!info.moveReason && !fixed && canStart) {
         const edge = startDivider(d, map, row, info, wraps[i], prev);
         edge.classList.add("at-start");
         if (i > 0 && !prev) edge.classList.add("pair");
         wraps[i].append(edge);
       }
-      if (info.needsAdmin || info.min < info.max) {
+      if (info.min < info.max) {
         const edge = divider(d, map, row, info, wraps[i], next);
         edge.classList.add("at-end");
         if (i < rows.length - 1 && !next) edge.classList.add("pair");
@@ -1285,58 +1294,6 @@ function ghostFree(): HTMLElement {
   );
 }
 
-/** A partition whose limits only root can read: read the disk once (one
- *  administrator prompt, read-only), then show its handles with the real
- *  limits. Returns the scanned disk, or null if it was not read. */
-async function readDisk(d: Disk): Promise<Disk | null> {
-  if (applying || reading) return null;
-  reading = true;
-  const before = statusEl.textContent;
-  statusEl.textContent = `Reading the partitions of ${d.id}…`;
-  syncControls();
-  let error: string | null = null;
-  try {
-    inventory = await api.inspect(d.id);
-    await replan();
-  } catch (err) {
-    error = String(err);
-  } finally {
-    reading = false;
-    statusEl.textContent = before;
-    render();
-  }
-  if (error) {
-    if (!error.startsWith("Cancelled")) alertDialog("Can't read this partition", error);
-    return null;
-  }
-  return inventory?.disks.find((x) => x.id === d.id) ?? null;
-}
-
-/** A handle whose limits were unknown was grabbed: read them, then put the
- *  focus on the same handle with the real limits (or say why it can't). */
-async function readThenDrag(d: Disk, part: Partition, which: "start" | "end"): Promise<void> {
-  const fresh = await readDisk(d);
-  const p = fresh?.partitions.find((x) => x.offset === part.offset && x.size === part.size);
-  if (!fresh || !p) return;
-  const info = resizeInfoOf(fresh, p.id);
-  if (!info || info.needsAdmin) return;
-  const attr = which === "start" ? "data-start-for" : "data-for";
-  const handle = detailEl.querySelector<HTMLElement>(`.map-divider[${attr}="${CSS.escape(p.id)}"]`);
-  if (!handle) {
-    alertDialog("Can't resize this partition", info.reason ?? info.moveReason ?? "There is no room to grow and nothing to shrink.");
-    return;
-  }
-  handle.focus();
-  const r = handle.getBoundingClientRect();
-  const tip = document.body.appendChild(h("div", { class: "map-tip", role: "status" }, `Ready: drag to resize (${formatBytes(info.min)} to ${formatBytes(info.max)})`));
-  tip.style.left = `${r.left + r.width / 2}px`;
-  tip.style.top = `${r.top}px`;
-  const remove = () => tip.remove();
-  window.setTimeout(remove, 4000);
-  handle.addEventListener("pointerdown", remove, { once: true });
-  handle.addEventListener("blur", remove, { once: true });
-}
-
 /** The left edge of a partition with free space before it: drag (or arrow
  *  keys) to move its start; its end stays, so it grows or shrinks.
  *  Releasing only queues the change (a move: its data will be copied). */
@@ -1373,9 +1330,7 @@ function startDivider(
     "aria-valuenow": String(info.start),
     "aria-valuetext": `${formatBytes(info.current)}`,
     "data-start-for": right.key,
-    title: info.needsAdmin
-      ? `Drag to move the start of ${right.name} (reads the partition first: asks for administrator rights)`
-      : `Drag to move the start of ${right.name} (its end stays; its data is copied)`,
+    title: `Drag to move the start of ${right.name} (its end stays; its data is copied)${info.estimated ? ". " + ESTIMATED_NOTE : ""}`,
   });
   let start = info.start;
   let tip: HTMLElement | null = null;
@@ -1421,10 +1376,6 @@ function startDivider(
   el.addEventListener("pointerdown", (e) => {
     e.preventDefault();
     e.stopPropagation();
-    if (info.needsAdmin) {
-      void readThenDrag(d, part, "start");
-      return;
-    }
     el.setPointerCapture(e.pointerId);
     el.classList.add("dragging");
     el.focus();
@@ -1450,10 +1401,6 @@ function startDivider(
     if (s == null) return;
     e.preventDefault();
     e.stopPropagation();
-    if (info.needsAdmin) {
-      void readThenDrag(d, part, "start");
-      return;
-    }
     const r = el.getBoundingClientRect();
     show(s, r.left + r.width / 2, r.top);
   });
@@ -1498,9 +1445,7 @@ function divider(
     "aria-valuenow": String(left.size),
     "aria-valuetext": formatBytes(left.size),
     "data-for": left.key,
-    title: info.needsAdmin
-      ? `Drag to resize ${left.name} (reads the partition first: asks for administrator rights)`
-      : `Drag to resize ${left.name} (${formatBytes(info.min)} to ${formatBytes(info.max)})`,
+    title: `Drag to resize ${left.name} (${formatBytes(info.min)} to ${formatBytes(info.max)})${info.estimated ? ". " + ESTIMATED_NOTE : ""}`,
   });
   let size = left.size;
   let tip: HTMLElement | null = null;
@@ -1544,10 +1489,6 @@ function divider(
   el.addEventListener("pointerdown", (e) => {
     e.preventDefault();
     e.stopPropagation();
-    if (info.needsAdmin) {
-      void readThenDrag(d, part, "end");
-      return;
-    }
     el.setPointerCapture(e.pointerId);
     el.classList.add("dragging");
     el.focus();
@@ -1574,10 +1515,6 @@ function divider(
     if (n == null) return;
     e.preventDefault();
     e.stopPropagation();
-    if (info.needsAdmin) {
-      void readThenDrag(d, part, "end");
-      return;
-    }
     const r = el.getBoundingClientRect();
     show(n, r.left + r.width / 2, r.top);
   });
@@ -1698,11 +1635,9 @@ function renderDetails(d: Disk, key: string | null): HTMLElement {
     ["File system", row.formatted ? `${p.fs.label} → ${row.fs.label}` : p.fs.label],
     ["Size", `${formatBytes(p.size)} (${p.size.toLocaleString("en-US")} bytes)`],
     ...(info?.supports.resize && info.sizeReason && !lockReason(d)
-      ? [["Resize range", "Can't be resized, only moved"] as [string, string]]
+      ? [["Resize range", info.sizeReason] as [string, string]]
       : info?.supports.resize && !info.reason && !lockReason(d)
-      ? [["Resize range", `${formatBytes(info.min)} to ${formatBytes(info.max)}`] as [string, string]]
-      : info?.needsAdmin && info.supports.resize && !lockReason(d)
-        ? [["Resize range", "Read when you drag an edge or choose Resize (needs administrator rights)"] as [string, string]]
+      ? [["Resize range", `${info.estimated ? "About " : ""}${formatBytes(info.min)} to ${formatBytes(info.max)}${info.estimated ? " (estimated; checked when you press Apply)" : ""}`] as [string, string]]
         : []),
     ["Used / free", used != null ? usageBar(used, p.size, usageNote) : p.mountPoint ? "Unknown" : "Unknown (not mounted)"],
     ["Mount point", p.mountPoint ?? (c ? mountSummary(c) : "Not mounted")],

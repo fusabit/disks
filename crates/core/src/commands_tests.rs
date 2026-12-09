@@ -17,6 +17,7 @@ fn disk() -> Disk {
         volume_name: Some(name.into()),
         mount_point: None,
         free_space: None,
+        fs_block_size: None,
         apfs_container: None,
         resize_limits: None,
         details_need_admin: false,
@@ -713,4 +714,15 @@ fn a_move_reports_how_much_it_copied() {
         "moved a partition on disk5 (105 MB) from byte 1048576 to byte 2097152: copied and verified only the 8.4 MB that ext4 uses, of 105 MB, table entry updated"
     );
     assert_eq!(cmd.change_with_output("").unwrap(), cmd.change().unwrap());
+}
+
+#[test]
+fn eject_detaches_the_whole_disk_never_forced_never_internal() {
+    let d = disk_with(FsKind::Fat32);
+    let c = eject_disk(&d).unwrap();
+    assert_eq!(c.display(), format!("diskutil eject {}", d.id));
+    assert!(c.writes && !c.display().contains("force"));
+    let mut internal = d.clone();
+    internal.location = crate::Location::Internal;
+    assert!(eject_disk(&internal).is_err());
 }

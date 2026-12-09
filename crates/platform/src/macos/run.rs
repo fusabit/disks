@@ -209,8 +209,10 @@ pub fn discover_quick() -> Result<Inventory, Error> {
 /// table (when it can be read; otherwise what diskutil said stays).
 fn with_mount_table(inventory: &mut Inventory) {
     if let Some(table) = super::mounts::mount_table() {
-        let table: Vec<(String, String, u64)> =
-            table.into_iter().map(|m| (m.from, m.on, m.free)).collect();
+        let table: Vec<(String, String, u64, u64)> = table
+            .into_iter()
+            .map(|m| (m.from, m.on, m.free, m.block_size))
+            .collect();
         apply_mount_table(inventory, &table);
     }
 }
