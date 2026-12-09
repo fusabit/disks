@@ -279,6 +279,29 @@ fn needs_admin(text: &str) -> bool {
     .any(|m| t.contains(m))
 }
 
+/// A command for `path` with a clean environment. The helper may run as
+/// root with the user's environment (Authorization Services passes it on):
+/// nothing from it (DYLD_*, TMPDIR, config paths...) reaches a tool that
+/// writes to a disk. The bundled tools get no locale either; `diskutil`
+/// keeps only the user's text encoding, so names with accents or other
+/// scripts reach it unchanged.
+fn base_command(path: &std::path::Path, program: Program) -> Command {
+    let mut command = Command::new(path);
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    if matches!(program, Program::Bundled(_)) {
+        command.env("LANG", "C");
+    } else {
+        for key in ["LANG", "LC_ALL", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"] {
+            if let Some(v) = std::env::var_os(key) {
+                command.env(key, v);
+            }
+        }
+    }
+    command
+}
+
 /// Check and run one command. Read-only commands return their output even
 /// when they report problems (`success == false`); a failing write is an
 /// error.
@@ -306,15 +329,7 @@ pub fn run_with_progress(
             ));
         }
     };
-    let mut command = Command::new(&path);
-    if matches!(cmd.program, Program::Bundled(_)) {
-        // No inherited search path, config or locale for the bundled tools.
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("LANG", "C");
-    }
-    let mut child = command
+    let mut child = base_command(&path, cmd.program)
         .args(&cmd.args)
         .stdin(if cmd.stdin.is_some() {
             Stdio::piped()
@@ -852,6 +867,39 @@ mod tests {
             DEV,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn tools_get_a_clean_environment() {
+        let env = |program| {
+            let out = base_command(std::path::Path::new("/usr/bin/env"), program)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        // The test process has HOME (and much more); the tool gets none of
+        // it (the same way it would get no DYLD_* or TMPDIR).
+        assert!(std::env::var_os("HOME").is_some());
+        for program in [Program::Diskutil, Program::Bundled(FsTool::Mke2fs)] {
+            let text = env(program);
+            assert!(!text.contains("HOME="), "{text}");
+            assert!(text.contains("PATH=/usr/bin:/bin:/usr/sbin:/sbin"));
+            let names: Vec<&str> = text.lines().filter_map(|l| l.split('=').next()).collect();
+            for n in names {
+                assert!(
+                    [
+                        "PATH",
+                        "LANG",
+                        "LC_ALL",
+                        "LC_CTYPE",
+                        "__CF_USER_TEXT_ENCODING"
+                    ]
+                    .contains(&n),
+                    "{n} reached the tool"
+                );
+            }
+        }
+        assert!(env(Program::Bundled(FsTool::Mke2fs)).contains("LANG=C"));
     }
 
     #[test]

@@ -542,6 +542,63 @@ pub fn gpt_locate(primary_header: &[u8], block: u64) -> Result<GptLocation, Stri
     })
 }
 
+/// Checks that both GPT headers describe a sane layout on a disk of
+/// `disk_blocks` blocks before anything is written where they point:
+/// the primary at LBA 1 with its entries between it and the first usable
+/// block, the backup header valid (checksum, its own LBA) at the LBA the
+/// primary names, with its entries after the last usable block and before
+/// itself. A header is only checksummed, not authenticated: without this a
+/// damaged or crafted table could make a table write land on partition
+/// data (or, with an LBA large enough to overflow, anywhere on the disk).
+pub fn gpt_check_layout(
+    primary: &[u8],
+    backup: &[u8],
+    disk_blocks: u64,
+    block: u64,
+) -> Result<GptLocation, String> {
+    let loc = gpt_locate(primary, block)?;
+    let bad = |what: &str| Err(format!("the GPT {what}; repair the disk first"));
+    let entry_blocks = loc.entries_len / block;
+    let (first_usable, last_usable) = (u64_at(primary, 40), u64_at(primary, 48));
+    if u64_at(primary, 24) != 1 {
+        return bad("header is not where it says it is");
+    }
+    if !(loc.backup_lba > last_usable && loc.backup_lba < disk_blocks) {
+        return bad("backup header is outside the disk");
+    }
+    if loc.entries_lba < 2
+        || !matches!(loc.entries_lba.checked_add(entry_blocks), Some(e) if e <= first_usable)
+    {
+        return bad("entry array overlaps the usable area");
+    }
+    if first_usable > last_usable {
+        return bad("usable area is empty");
+    }
+    // The backup header: its own checksum, at the place the primary names.
+    let size = u32_at(primary, 12) as usize;
+    if backup.len() < size || &backup[0..8] != b"EFI PART" || u32_at(backup, 12) as usize != size {
+        return bad("backup header is missing");
+    }
+    let mut copy = backup[..size].to_vec();
+    copy[16..20].fill(0);
+    if crc32(&copy) != u32_at(backup, 16) {
+        return bad("backup header checksum is wrong");
+    }
+    if u64_at(backup, 24) != loc.backup_lba
+        || u32_at(backup, 80) != u32_at(primary, 80)
+        || u32_at(backup, 84) != u32_at(primary, 84)
+    {
+        return bad("backup header does not match the primary");
+    }
+    let backup_entries = u64_at(backup, 72);
+    if backup_entries <= last_usable
+        || !matches!(backup_entries.checked_add(entry_blocks), Some(e) if e <= loc.backup_lba)
+    {
+        return bad("backup entry array overlaps the usable area");
+    }
+    Ok(loc)
+}
+
 /// The buffers to write back after adding a GPT entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GptUpdate {

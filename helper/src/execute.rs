@@ -17,7 +17,7 @@
 //! `unmountDisk` is skipped when nothing of the disk is mounted. At the end, partitions that were mounted before the run, and
 //! new ones, are mounted again; a partition whose step failed is not.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use fusabit_core::commands::{self, Program, ToolCommand};
@@ -33,6 +33,44 @@ use crate::Detail;
 
 /// Rescans the disks being changed ([`crate::discover_disks`]).
 pub type Scan<'a> = &'a dyn Fn(Detail) -> Result<Inventory, String>;
+
+/// What makes a disk the disk the request was checked against. macOS
+/// gives a disk's name (`disk4`) to the next disk connected once it is
+/// gone: a disk unplugged and another plugged in between two steps would
+/// otherwise get the rest of the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    size: u64,
+    block_size: Option<u64>,
+    media_name: Option<String>,
+    bus: Option<String>,
+    is_virtual: bool,
+    image_path: Option<String>,
+}
+
+impl Identity {
+    pub fn of(d: &Disk) -> Identity {
+        Identity {
+            size: d.size,
+            block_size: d.block_size,
+            media_name: d.media_name.clone(),
+            bus: d.bus.clone(),
+            is_virtual: d.is_virtual,
+            image_path: d.image_path.clone(),
+        }
+    }
+}
+
+/// The identity of every disk of the run, from the scan it was checked on.
+pub type Pins = BTreeMap<String, Identity>;
+
+pub fn pin(inv: &Inventory, disks: &BTreeSet<String>) -> Pins {
+    inv.disks
+        .iter()
+        .filter(|d| disks.contains(&d.id))
+        .map(|d| (d.id.clone(), Identity::of(d)))
+        .collect()
+}
 
 const MIB: u64 = 1024 * 1024;
 
@@ -159,10 +197,15 @@ fn in_use_of(d: &Disk, ids: &[String]) -> Vec<InUse> {
 /// (all of a disk's when a step unmounts the whole disk, else the step's
 /// own partition) that apps have files open on. Read-only; nothing is
 /// unmounted, never forced.
-fn preflight(ops: &[Operation], inv: &Inventory, allowed: &BTreeSet<String>) -> Vec<InUse> {
+fn preflight(
+    ops: &[Operation],
+    inv: &Inventory,
+    allowed: &BTreeSet<String>,
+    pins: &Pins,
+) -> Vec<InUse> {
     let mut out: Vec<InUse> = Vec::new();
     for op in ops {
-        let Ok(d) = find(inv, op.disk()) else {
+        let Ok(d) = find(inv, op.disk(), pins) else {
             continue;
         };
         if !allowed.contains(&d.id) {
@@ -274,6 +317,7 @@ pub fn run(
     emit: &mut dyn FnMut(Event),
 ) {
     let run_started = std::time::Instant::now();
+    let pins = pin(&first, allowed);
     emit(Event::Started { steps: ops.len() });
     // Mounted before the run (partition starts), and every start.
     let mut was_mounted = mounted_starts(&first, allowed);
@@ -302,7 +346,7 @@ pub fn run(
     let mut failed_at: Option<(String, u64)> = None;
     // Apps using a partition the queue needs: stop before anything runs.
     let t = std::time::Instant::now();
-    let busy = preflight(ops, &current, allowed);
+    let busy = preflight(ops, &current, allowed, &pins);
     crate::log::time("check which apps use the partitions", t);
     if !busy.is_empty() {
         error = Some(format!(
@@ -392,7 +436,7 @@ pub fn run(
                     "{id} is not one of the disks in the request"
                 )));
             }
-            let disk = find(&current, &id).map_err(refuse)?;
+            let disk = find(&current, &id, &pins).map_err(refuse)?;
             op.rebind(&disk).map_err(refuse)?;
             let check = ops::plan(&current, std::slice::from_ref(&op), policy);
             if let Some(e) = check.error {
@@ -449,6 +493,7 @@ pub fn run(
                 &holds,
                 moves_dir,
                 record.as_mut(),
+                &pins,
                 emit,
             )?;
             let t = std::time::Instant::now();
@@ -542,6 +587,7 @@ pub fn run(
         &known,
         &fresh,
         failed_at.as_ref(),
+        &pins,
         emit,
     );
     crate::log::time("mount again", t);
@@ -614,6 +660,7 @@ fn run_commands(
     holds: &[(String, Box<dyn Hold>)],
     moves_dir: &Path,
     mut record: Option<&mut MoveRecord>,
+    pins: &Pins,
     emit: &mut dyn FnMut(Event),
 ) -> Result<(), Halt> {
     let id = disk.id.clone();
@@ -643,7 +690,7 @@ fn run_commands(
             // or moved: wait for macOS to list it, then use its
             // identifier.
             let waited = std::time::Instant::now();
-            let found = wait_for_partition(scan, &id, offset);
+            let found = wait_for_partition(scan, &id, offset, pins);
             crate::log::time("wait for the new partition to be listed", waited);
             let (fresh, new_id) = match found {
                 Ok(x) => x,
@@ -823,8 +870,9 @@ pub fn resume(
         Err(e) => eprintln!("fusabit-helper: can't hold {disk_id} unmounted: {e}"),
     }
     let known = all_starts(&first, &allowed);
+    let pins = pin(&first, &allowed);
     let result = (|| -> Result<(), Halt> {
-        let disk = find(&first, disk_id).map_err(|e| Halt::Tool(ToolError::Refused(e)))?;
+        let disk = find(&first, disk_id, &pins).map_err(|e| Halt::Tool(ToolError::Refused(e)))?;
         let cmds = commands::resume_move(
             &disk,
             &ops::current_layout(&disk),
@@ -845,6 +893,7 @@ pub fn resume(
             &holds,
             moves_dir,
             Some(&mut copy),
+            &pins,
             emit,
         )?;
         confirm_moved(disk_id, rec, scan)
@@ -901,6 +950,7 @@ pub fn resume(
         &known,
         &[],
         failed_at.as_ref(),
+        &pins,
         emit,
     );
     send_details(&allowed, scan, emit);
@@ -924,6 +974,7 @@ fn remount(
     known: &[(String, u64)],
     fresh: &[(String, u64)],
     failed_at: Option<&(String, u64)>,
+    pins: &Pins,
     emit: &mut dyn FnMut(Event),
 ) {
     // The scan that verified the last step, when the run ended with it.
@@ -931,7 +982,7 @@ fn remount(
         return;
     };
     for d in inv.disks.iter().filter(|d| allowed.contains(&d.id)) {
-        let Ok(disk) = find(&inv, &d.id) else {
+        let Ok(disk) = find(&inv, &d.id, pins) else {
             continue;
         };
         for p in &disk.partitions {
@@ -1096,14 +1147,20 @@ fn send_details(allowed: &BTreeSet<String>, scan: Scan, emit: &mut dyn FnMut(Eve
     }
 }
 
-/// The disk from a scan, with protection assessed again here.
-fn find(inv: &Inventory, id: &str) -> Result<Disk, String> {
+/// The disk from a scan, with protection assessed again here, and only if
+/// it is still the disk the run was checked against (`pins`).
+fn find(inv: &Inventory, id: &str, pins: &Pins) -> Result<Disk, String> {
     let mut d = inv
         .disks
         .iter()
         .find(|d| d.id == id)
         .cloned()
         .ok_or_else(|| format!("{id} is no longer connected"))?;
+    if pins.get(id).is_some_and(|p| *p != Identity::of(&d)) {
+        return Err(format!(
+            "{id} is no longer the disk this was checked against (it was disconnected and another disk now has its name). Nothing more was written to it"
+        ));
+    }
     d.protection = assess(&d);
     if d.protection.is_protected {
         return Err(format!("{id} is a protected disk"));
@@ -1113,13 +1170,18 @@ fn find(inv: &Inventory, id: &str) -> Result<Disk, String> {
 
 /// Rescans until the partition starting at `offset` (within 1 MiB) is
 /// listed on `disk`, for up to about 10 seconds.
-fn wait_for_partition(scan: Scan, disk: &str, offset: u64) -> Result<(Disk, String), String> {
+fn wait_for_partition(
+    scan: Scan,
+    disk: &str,
+    offset: u64,
+    pins: &Pins,
+) -> Result<(Disk, String), String> {
     for attempt in 0..20 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
         let inv = scan(Detail::Layout)?;
-        let Ok(d) = find(&inv, disk) else {
+        let Ok(d) = find(&inv, disk, pins) else {
             continue;
         };
         let found = d
@@ -1134,4 +1196,60 @@ fn wait_for_partition(scan: Scan, disk: &str, offset: u64) -> Result<(Disk, Stri
     Err(format!(
         "macOS did not list the partition on {disk} at byte {offset}. Rescan to see the disk as it is."
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fusabit_core::{Location, PartitionScheme, Protection};
+
+    fn disk(id: &str, media: &str) -> Disk {
+        Disk {
+            id: id.into(),
+            device_node: format!("/dev/{id}"),
+            size: 16_000_000_000,
+            media_name: Some(media.into()),
+            scheme: PartitionScheme::Gpt,
+            bus: Some("USB".into()),
+            location: Location::External,
+            is_virtual: false,
+            image_path: None,
+            removable: true,
+            ejectable: true,
+            block_size: Some(512),
+            partitions: vec![],
+            protection: Protection::default(),
+        }
+    }
+
+    /// A disk unplugged during Apply and another one plugged in gets the
+    /// same name; the rest of the queue must not run on it.
+    #[test]
+    fn a_disk_that_took_the_name_of_the_checked_one_is_refused() {
+        let first = Inventory {
+            disks: vec![disk("disk4", "SanDisk Ultra")],
+            unattached_containers: vec![],
+            details_pending: false,
+        };
+        let pins = pin(&first, &["disk4".to_string()].into());
+        find(&first, "disk4", &pins).unwrap();
+        let other = Inventory {
+            disks: vec![disk("disk4", "Kingston DataTraveler")],
+            unattached_containers: vec![],
+            details_pending: false,
+        };
+        assert!(find(&other, "disk4", &pins)
+            .unwrap_err()
+            .contains("no longer the disk"));
+        let mut bigger = disk("disk4", "SanDisk Ultra");
+        bigger.size *= 2;
+        let bigger = Inventory {
+            disks: vec![bigger],
+            unattached_containers: vec![],
+            details_pending: false,
+        };
+        assert!(find(&bigger, "disk4", &pins).is_err());
+        // A disk not pinned (not part of the run) is not judged here.
+        find(&other, "disk4", &Pins::new()).unwrap();
+    }
 }

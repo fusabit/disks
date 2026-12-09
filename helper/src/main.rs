@@ -53,7 +53,7 @@ fn main() -> ExitCode {
         "start: uid {uid}, euid {euid}, arguments {args:?}"
     ));
 
-    let code = run(&args, &mut log);
+    let code = run(&args, uid, &mut log);
 
     log.line(&format!("exit {code}"));
     println!("fusabit-helper: exit {code}");
@@ -61,7 +61,7 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-fn run(args: &[String], log: &mut Log) -> u8 {
+fn run(args: &[String], invoker: u32, log: &mut Log) -> u8 {
     let (request, events) = match args {
         [a, r, b, e] if a == "--request" && b == "--events" => (Path::new(r), Path::new(e)),
         _ => {
@@ -70,7 +70,7 @@ fn run(args: &[String], log: &mut Log) -> u8 {
             return 64;
         }
     };
-    let (dir, owner) = match files::work_dir(request, events) {
+    let dir = match files::work_dir(request, events, Some(invoker)) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("fusabit-helper: {e}");
@@ -78,7 +78,7 @@ fn run(args: &[String], log: &mut Log) -> u8 {
             return 64;
         }
     };
-    let mut out = match files::create_events(events, owner) {
+    let mut out = match files::create_events(&dir, events) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("fusabit-helper: {e}");
@@ -172,7 +172,7 @@ fn run(args: &[String], log: &mut Log) -> u8 {
         2
     };
 
-    let req = match files::read_request(request, owner) {
+    let req = match files::read_request(&dir, request) {
         Ok(r) => r,
         Err(e) => return refuse(log, e),
     };
@@ -309,7 +309,7 @@ fn run(args: &[String], log: &mut Log) -> u8 {
     }
     // "Stop after this step": the app creates this file in the private
     // folder of the request.
-    let stop_file = dir.join("stop");
+    let stop_file = dir.path.join("stop");
     let stop = || stop_file.symlink_metadata().is_ok();
     let allowed: BTreeSet<String> = req.disks.iter().cloned().collect();
     let mut failed = false;

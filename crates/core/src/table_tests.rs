@@ -736,3 +736,63 @@ fn deletes_a_logical_partition_from_the_chain() {
     assert_eq!(mbr_entry(&s, 1), (0x05, 2000, 1063));
     assert!(mbr_delete_logical(&chain, ext + 1).is_err());
 }
+
+/// Recomputes a header's checksum after a test changed it.
+fn reseal(h: &mut [u8]) {
+    h[16..20].fill(0);
+    let crc = crc32(&h[..92]);
+    h[16..20].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[test]
+fn gpt_layout_accepts_valid_tables_of_both_kinds() {
+    let g = gpt(DISK, &[(2048, 4095)]);
+    gpt_check_layout(&g.primary, &g.backup, DISK, B).unwrap();
+    for block in [512u64, 4096] {
+        let blocks = 64 * 1024 * 1024 / block;
+        let disk = written(NewScheme::Gpt, blocks, block);
+        let b = block as usize;
+        let backup = &disk[(blocks as usize - 1) * b..];
+        gpt_check_layout(&disk[b..2 * b], backup, blocks, block).unwrap();
+    }
+}
+
+#[test]
+fn gpt_layout_refuses_locations_that_would_write_onto_data() {
+    let check = |g: &Gpt| gpt_check_layout(&g.primary, &g.backup, DISK, B);
+    // Entry array inside the usable area (where partitions live).
+    let mut g = gpt(DISK, &[]);
+    g.primary[72..80].copy_from_slice(&4096u64.to_le_bytes());
+    reseal(&mut g.primary);
+    assert!(check(&g).unwrap_err().contains("entry array"));
+    // An LBA so large that LBA × block size wraps around to byte 0.
+    let mut g = gpt(DISK, &[]);
+    g.primary[72..80].copy_from_slice(&(1u64 << 55).to_le_bytes());
+    reseal(&mut g.primary);
+    assert!(check(&g).is_err());
+    // Backup header beyond the disk, or inside the usable area.
+    for alt in [DISK, DISK + 100, 4096] {
+        let mut g = gpt(DISK, &[]);
+        g.primary[32..40].copy_from_slice(&alt.to_le_bytes());
+        reseal(&mut g.primary);
+        assert!(check(&g).is_err(), "backup at {alt}");
+    }
+    // Backup entries inside the usable area.
+    let mut g = gpt(DISK, &[]);
+    g.backup[72..80].copy_from_slice(&4096u64.to_le_bytes());
+    reseal(&mut g.backup);
+    assert!(check(&g).unwrap_err().contains("backup entry array"));
+    // Backup header damaged, or not the one at that place.
+    let mut g = gpt(DISK, &[]);
+    g.backup[72] ^= 1;
+    assert!(check(&g).unwrap_err().contains("checksum"));
+    let mut g = gpt(DISK, &[]);
+    g.backup[24..32].copy_from_slice(&5u64.to_le_bytes());
+    reseal(&mut g.backup);
+    assert!(check(&g).unwrap_err().contains("match"));
+    // Primary claiming to be somewhere else.
+    let mut g = gpt(DISK, &[]);
+    g.primary[24..32].copy_from_slice(&7u64.to_le_bytes());
+    reseal(&mut g.primary);
+    assert!(check(&g).is_err());
+}

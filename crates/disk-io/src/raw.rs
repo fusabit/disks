@@ -13,9 +13,9 @@ use std::os::unix::fs::FileExt;
 use fusabit_core::commands::ToolCommand;
 use fusabit_core::probe::PROBE_LEN;
 use fusabit_core::table::{
-    crc32, ebr_chain, gpt_add, gpt_delete, gpt_edit, gpt_locate, gpt_move, mbr_add, mbr_delete,
-    mbr_delete_logical, mbr_edit, mbr_edit_logical, mbr_extended, mbr_move, mbr_primary_at,
-    new_table, EntryKind, NewScheme,
+    crc32, ebr_chain, gpt_add, gpt_check_layout, gpt_delete, gpt_edit, gpt_locate, gpt_move,
+    mbr_add, mbr_delete, mbr_delete_logical, mbr_edit, mbr_edit_logical, mbr_extended, mbr_move,
+    mbr_primary_at, new_table, EntryKind, NewScheme,
 };
 use fusabit_core::{Disk, PartitionScheme};
 
@@ -237,19 +237,28 @@ pub fn write_table(
         .write(true)
         .open(&node)
         .map_err(|e| io_error(e, &format!("open {node}"), cmd))?;
+    // The device just opened must be the disk the scan saw: the name could
+    // have passed to another disk since (disconnected and replaced).
+    same_device(device_geometry(&f), disk).map_err(ToolError::Refused)?;
+    let failed = |why: String| ToolError::Failed {
+        command: cmd.display(),
+        output: why,
+    };
+    // Byte offset of a block, never wrapping around, never past the disk.
+    let at = |lba: u64, len: u64| -> Result<u64, ToolError> {
+        lba.checked_mul(b)
+            .filter(|&o| o.checked_add(len).is_some_and(|e| e <= disk.size))
+            .ok_or_else(|| failed(format!("block {lba} is outside the disk")))
+    };
     let read = |lba: u64, len: u64| -> Result<Vec<u8>, ToolError> {
         let mut buf = vec![0u8; len as usize];
-        f.read_exact_at(&mut buf, lba * b)
+        f.read_exact_at(&mut buf, at(lba, len)?)
             .map_err(|e| io_error(e, "read", cmd))?;
         Ok(buf)
     };
     let write = |lba: u64, data: &[u8]| -> Result<(), ToolError> {
-        f.write_all_at(data, lba * b)
+        f.write_all_at(data, at(lba, data.len() as u64)?)
             .map_err(|e| io_error(e, "write", cmd))
-    };
-    let failed = |why: String| ToolError::Failed {
-        command: cmd.display(),
-        output: why,
     };
 
     let done = match (parsed.scheme, &parsed.op) {
@@ -308,15 +317,7 @@ pub fn write_table(
                     Err(e) => return Err(failed(e)),
                 }
             } else {
-                let primary = read(1, b)?;
-                let loc = gpt_locate(&primary, b).map_err(failed)?;
-                if loc.backup_lba >= disk.size / b {
-                    return Err(failed(
-                        "the backup GPT header is beyond the end of the disk".into(),
-                    ));
-                }
-                let entries = read(loc.entries_lba, loc.entries_len)?;
-                let backup = read(loc.backup_lba, b)?;
+                let (primary, entries, backup) = read_gpt(&read, disk.size / b, b)?;
                 match gpt_move(
                     &primary,
                     &entries,
@@ -498,15 +499,7 @@ pub fn write_table(
             describe(&parsed, disk)
         }
         (_, op) => {
-            let primary = read(1, b)?;
-            let loc = gpt_locate(&primary, b).map_err(failed)?;
-            if loc.backup_lba >= disk.size / b {
-                return Err(failed(
-                    "the backup GPT header is beyond the end of the disk".into(),
-                ));
-            }
-            let entries = read(loc.entries_lba, loc.entries_len)?;
-            let backup = read(loc.backup_lba, b)?;
+            let (primary, entries, backup) = read_gpt(&read, disk.size / b, b)?;
             let up = match *op {
                 TableOp::Add {
                     start,
@@ -551,8 +544,12 @@ pub fn write_table(
             describe(&parsed, disk)
         }
     };
-    // Writes to a raw device node are not cached, and macOS answers fsync
-    // on one with ENOTTY; anything else is a real error.
+    // Writes to a raw device node are not cached by macOS, but the disk
+    // may keep them in its own cache: ask it to write them to the medium
+    // before the step is reported done (power loss, unplugging). macOS
+    // answers fsync on a raw device with ENOTTY; anything else is a real
+    // error.
+    flush_device(&f);
     if let Err(e) = f.sync_all() {
         if e.raw_os_error() != Some(25) {
             return Err(io_error(e, "sync", cmd));
@@ -564,6 +561,78 @@ pub fn write_table(
         stdout: done,
         stderr: String::new(),
     })
+}
+
+/// Primary header, entry array, backup header.
+type GptBlocks = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// Reads the primary GPT header, its entry array and the backup header,
+/// after checking that every place they name is a sane place on a disk of
+/// `blocks` blocks (`gpt_check_layout`), so the writes that follow never
+/// land on partition data.
+fn read_gpt(
+    read: &dyn Fn(u64, u64) -> Result<Vec<u8>, ToolError>,
+    blocks: u64,
+    b: u64,
+) -> Result<GptBlocks, ToolError> {
+    let refuse = |e: String| ToolError::Refused(e);
+    let primary = read(1, b)?;
+    let backup_lba = gpt_locate(&primary, b).map_err(refuse)?.backup_lba;
+    if backup_lba >= blocks {
+        return Err(refuse(
+            "the backup GPT header is beyond the end of the disk; repair the disk first".into(),
+        ));
+    }
+    let backup = read(backup_lba, b)?;
+    let loc = gpt_check_layout(&primary, &backup, blocks, b).map_err(refuse)?;
+    let entries = read(loc.entries_lba, loc.entries_len)?;
+    Ok((primary, entries, backup))
+}
+
+/// The opened device's block count and block size (DKIOCGETBLOCKCOUNT,
+/// DKIOCGETBLOCKSIZE); `None` where the OS can't say (not a disk).
+fn device_geometry(f: &File) -> Option<(u64, u32)> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn ioctl(fd: i32, request: u64, ...) -> i32;
+        }
+        const DKIOCGETBLOCKSIZE: u64 = 0x4004_6418;
+        const DKIOCGETBLOCKCOUNT: u64 = 0x4008_6419;
+        let (mut size, mut count) = (0u32, 0u64);
+        // SAFETY: both ioctls write one integer of the type given.
+        let ok = unsafe {
+            ioctl(f.as_raw_fd(), DKIOCGETBLOCKSIZE, &mut size as *mut u32) == 0
+                && ioctl(f.as_raw_fd(), DKIOCGETBLOCKCOUNT, &mut count as *mut u64) == 0
+        };
+        ok.then_some((count, size))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = f;
+        None
+    }
+}
+
+/// The device opened has the size and block size the scan reported for
+/// `disk`; otherwise it is not the disk the step was planned for.
+pub(crate) fn same_device(geometry: Option<(u64, u32)>, disk: &Disk) -> Result<(), String> {
+    let Some((count, size)) = geometry else {
+        return Err(format!(
+            "could not read the size of {}; nothing was written",
+            disk.id
+        ));
+    };
+    let bytes = count.checked_mul(size as u64);
+    let block_ok = !matches!(disk.block_size, Some(b) if b != size as u64);
+    if bytes != Some(disk.size) || !block_ok {
+        return Err(format!(
+            "{} is no longer the disk that was checked (its size changed: was it disconnected and another disk connected?); nothing was written",
+            disk.id
+        ));
+    }
+    Ok(())
 }
 
 enum NewTable {
@@ -848,15 +917,18 @@ fn fix_hidden_sectors(
             if &first[3..11] != b"NTFS    " {
                 return Ok(String::new());
             }
+            // From the volume itself: never trusted to stay in range.
             let sectors = u64::from_le_bytes(first[40..48].try_into().unwrap());
-            places.push(sectors * bps);
+            if let Some(at) = sectors.checked_mul(bps) {
+                places.push(at);
+            }
         }
         Boot::None | Boot::Exfat => {}
     }
     let (old, new) = ((from / bps) as u32, (to / bps) as u32);
     let mut fixed = 0;
     for at in places {
-        if at + 512 > len {
+        if !matches!(at.checked_add(512), Some(end) if end <= len) {
             continue;
         }
         let abs = to + at;
@@ -997,6 +1069,10 @@ pub fn read_partition_start(disk: &Disk, partition: &str) -> std::io::Result<Vec
     Ok(buf)
 }
 
+/// The most `area_reader` reads at once (an NTFS $Bitmap of a 16 TiB
+/// volume with 4 KiB clusters is 512 MiB).
+const MAX_AREA_READ: u64 = 512 << 20;
+
 /// Reads any bytes of the area `[base, base + limit)` of the raw device
 /// `f` (which only reads whole blocks), for `fusabit_core::alloc`; offsets
 /// are from `base`. Small reads go through a 1 MiB window, so scattered
@@ -1011,6 +1087,13 @@ pub(crate) fn area_reader(
     const WINDOW: u64 = 1 << 20;
     let mut cache: (u64, Vec<u8>) = (0, Vec::new());
     move |at, n| {
+        // Sizes come from the file system's own (untrusted) structures:
+        // refuse absurd ones rather than run out of memory.
+        if n as u64 > MAX_AREA_READ {
+            return Err(format!(
+                "{n} bytes at byte {at} is more than is ever read at once"
+            ));
+        }
         let end = at
             .checked_add(n as u64)
             .filter(|&e| e <= limit)
@@ -1331,6 +1414,85 @@ mod tests {
         fix_hidden_sectors(&f, 512, from, to, len, Boot::Ntfs).unwrap();
         assert_eq!(hidden_at(&f, to), (to / 512) as u32);
         assert_eq!(hidden_at(&f, to + sectors * 512), (to / 512) as u32);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    fn disk(size: u64, block: Option<u64>) -> Disk {
+        Disk {
+            id: "disk5".into(),
+            device_node: "/dev/disk5".into(),
+            size,
+            media_name: None,
+            scheme: PartitionScheme::Gpt,
+            bus: Some("Disk Image".into()),
+            location: fusabit_core::Location::External,
+            is_virtual: true,
+            image_path: None,
+            removable: false,
+            ejectable: true,
+            block_size: block,
+            partitions: vec![],
+            protection: fusabit_core::Protection::default(),
+        }
+    }
+
+    /// A table write opens `/dev/rdiskN` by name; if that name now belongs
+    /// to another disk (the scanned one was replaced), nothing is written.
+    #[test]
+    fn a_table_write_refuses_a_device_that_is_not_the_scanned_disk() {
+        let d = disk(1 << 30, Some(512));
+        same_device(Some((1 << 21, 512)), &d).unwrap();
+        assert!(same_device(Some((1 << 22, 512)), &d)
+            .unwrap_err()
+            .contains("no longer the disk"));
+        assert!(same_device(Some((1 << 18, 4096)), &d).is_err());
+        assert!(same_device(None, &d).is_err());
+        assert!(same_device(Some((u64::MAX, 4096)), &d).is_err());
+        same_device(Some((1 << 21, 512)), &disk(1 << 30, None)).unwrap();
+    }
+
+    /// The NTFS sector count comes from the volume; one that overflows
+    /// when turned into bytes must not make the fix write elsewhere.
+    #[test]
+    fn hidden_sectors_fix_ignores_an_overflowing_sector_count() {
+        let mib = 1u64 << 20;
+        let (from, to, len) = (8 * mib, mib, 4 * mib);
+        let (path, f) = scratch("ntfs-overflow", 16 << 20);
+        let old = (from / 512) as u32;
+        let mut boot = vec![0u8; 512];
+        boot[3..11].copy_from_slice(b"NTFS    ");
+        boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+        boot[28..32].copy_from_slice(&old.to_le_bytes());
+        // 2^55 + 2 sectors: × 512 wraps around to byte 1024.
+        boot[40..48].copy_from_slice(&((1u64 << 55) + 2).to_le_bytes());
+        boot[510] = 0x55;
+        boot[511] = 0xAA;
+        f.write_all_at(&boot, to).unwrap();
+        let mut decoy = vec![0u8; 512];
+        decoy[28..32].copy_from_slice(&old.to_le_bytes());
+        decoy[510] = 0x55;
+        decoy[511] = 0xAA;
+        f.write_all_at(&decoy, to + 1024).unwrap();
+        let said = fix_hidden_sectors(&f, 512, from, to, len, Boot::Ntfs).unwrap();
+        assert!(said.contains("1 boot sector"), "{said}");
+        let mut back = vec![0u8; 512];
+        f.read_exact_at(&mut back, to + 1024).unwrap();
+        assert_eq!(back, decoy, "nothing written at the wrapped-around place");
+        f.read_exact_at(&mut back, to).unwrap();
+        assert_eq!(&back[28..32], &((to / 512) as u32).to_le_bytes());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// File-system structures name the sizes `area_reader` reads; an
+    /// absurd one is refused instead of exhausting memory.
+    #[test]
+    fn area_reader_refuses_absurd_sizes() {
+        let (path, f) = scratch("area-cap", 1 << 20);
+        let mut rd = area_reader(&f, 0, u64::MAX / 2, 512);
+        assert!(rd(0, (MAX_AREA_READ + 1) as usize)
+            .unwrap_err()
+            .contains("more than"));
+        assert_eq!(rd(0, 512).unwrap().len(), 512);
         std::fs::remove_file(path).unwrap();
     }
 }
