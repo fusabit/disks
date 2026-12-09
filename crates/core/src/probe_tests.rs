@@ -114,7 +114,14 @@ Please make a test run using both the -n and -s options before real resizing!\n"
 
 #[test]
 fn limits_and_labels() {
-    assert_eq!(limits(10, 100), ResizeLimits { min: 10, max: 100 });
+    assert_eq!(
+        limits(10, 100),
+        ResizeLimits {
+            min: 10,
+            max: 100,
+            ..Default::default()
+        }
+    );
     assert_eq!(limits(200, 100).min, 100);
     assert_eq!(
         parse_ntfs_label("Windows Data\n").as_deref(),
@@ -165,7 +172,11 @@ fn fat_type_comes_from_the_cluster_count() {
         FatInfo {
             kind: FsKind::Fat32,
             cluster_size: 4096,
-            size: 399_507_456
+            size: 399_507_456,
+            sector_size: 512,
+            reserved_sectors: 32,
+            fats: 2,
+            root_entries: 0,
         }
     );
     // 1 GiB FAT16 with 16 KiB clusters (65,504 clusters).
@@ -198,45 +209,84 @@ fn fat_limits_keep_the_fat_type() {
         kind: FsKind::Fat32,
         cluster_size: 4096,
         size: 400 * MIB,
+        sector_size: 512,
+        reserved_sectors: 32,
+        fats: 2,
+        root_entries: 0,
     };
     // FAT32 can't go below 65,520 clusters of 4 KiB (FAT16 would be
-    // needed); FAT16 not below 32,760 of 1 KiB.
-    assert_eq!(fat_min_size(FsKind::Fat32), Some(0xfff0 * 4096 + 2 * MIB));
-    assert_eq!(fat_min_size(FsKind::Fat16), Some(0x7ff8 * 1024 + 2 * MIB));
-    assert_eq!(fat_min_size(FsKind::Exfat), None);
-    assert_eq!(fat_min_size(FsKind::Fat12), None);
+    // needed), plus its reserved sectors and two FATs for them: 256.5 MiB.
+    assert_eq!(fat_smallest(&f32), Some(257 * MIB));
+    // Larger clusters are halved down to 4 KiB: the same smallest size.
+    let big = FatInfo {
+        cluster_size: 32768,
+        ..f32
+    };
+    assert_eq!(fat_smallest(&big), Some(257 * MIB));
     // The space in use is the minimum; the type and cluster size the
     // maximum (FAT32: 2 TiB at most).
     assert_eq!(
         fat_limits(&f32, 111 * MIB),
         Some(ResizeLimits {
             min: 111 * MIB,
-            max: 0x0fff_fff0 * 4096
+            max: 0x0fff_fff0 * 4096,
+            smallest: Some(257 * MIB),
+            move_only: false,
         })
     );
-    let big = FatInfo {
-        cluster_size: 32768,
-        ..f32
-    };
     assert_eq!(fat_limits(&big, 0).unwrap().max, 2 * 1024 * 1024 * MIB);
+    // FAT16: not below 32,760 clusters of 1 KiB, its root directory and
+    // FATs: 32.1 MiB.
     let f16 = FatInfo {
         kind: FsKind::Fat16,
         cluster_size: 16384,
         size: 512 * MIB,
+        sector_size: 512,
+        reserved_sectors: 1,
+        fats: 2,
+        root_entries: 512,
     };
     assert_eq!(fat_limits(&f16, 5 * MIB).unwrap().max, 0xfff0 * 16384);
-    // libparted can't resize FAT32 with clusters under 4 KiB, nor FAT12.
+    assert_eq!(fat_smallest(&f16), Some(33 * MIB));
+    // libparted can't resize FAT32 with clusters under 4 KiB: moved at
+    // its size only.
     let small = FatInfo {
-        cluster_size: 2048,
+        cluster_size: 512,
+        size: 239 * MIB,
         ..f32
     };
-    assert_eq!(fat_limits(&small, 0), None);
+    assert!(!fat_resizable(&small));
+    assert_eq!(
+        fat_limits(&small, 0),
+        Some(ResizeLimits {
+            min: 239 * MIB,
+            max: 239 * MIB,
+            smallest: None,
+            move_only: true,
+        })
+    );
+    // FAT12 is never resized.
     let f12 = FatInfo {
         kind: FsKind::Fat12,
         cluster_size: 512,
         size: MIB,
+        ..f16
     };
     assert_eq!(fat_limits(&f12, 0), None);
+    assert_eq!(fat_smallest(&f12), None);
+}
+
+#[test]
+fn new_fat_is_made_resizable() {
+    // What diskutil writes (measured on disk images): FAT32 with 4 KiB
+    // clusters only above 260 MiB, so a new FAT32 is never smaller.
+    let f32 = fat_as_diskutil_makes(FsKind::Fat32).unwrap();
+    assert!(fat_resizable(&f32));
+    assert_eq!(fat_smallest(&f32), Some(257 * MIB));
+    let f16 = fat_as_diskutil_makes(FsKind::Fat16).unwrap();
+    assert!(fat_resizable(&f16));
+    assert_eq!(fat_smallest(&f16), Some(33 * MIB));
+    assert_eq!(fat_as_diskutil_makes(FsKind::Exfat), None);
 }
 
 #[test]

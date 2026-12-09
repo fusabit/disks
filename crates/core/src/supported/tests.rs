@@ -84,6 +84,8 @@ fn info(start: u64, current: u64, min_start: u64, max_end: u64) -> ResizeInfo {
         edge_min_start: start,
         edge_max_start: start,
         move_reason: None,
+        size_reason: None,
+        floor: 0,
         needs_admin: false,
         supports: Supported::default(),
         size_action: None,
@@ -129,6 +131,11 @@ fn exfat_moves_only_with_free_space_next_to_it_and_where_it_can_move() {
         size_action(s, &info(100 * MIB, 10 * MIB, 100 * MIB, 111 * MIB)),
         Some(SizeAction::Move)
     );
+    // FAT whose size can't change (tiny clusters) moves like exFAT.
+    let fat = supported(FsKind::Fat32, false);
+    let mut fixed = info(100 * MIB, 10 * MIB, 99 * MIB, 110 * MIB);
+    fixed.size_reason = Some("clusters".into());
+    assert_eq!(size_action(fat, &fixed), Some(SizeAction::Move));
     let mut logical = info(100 * MIB, 10 * MIB, 50 * MIB, 200 * MIB);
     logical.move_reason =
         Some("Partitions inside an extended partition can't be moved yet.".into());

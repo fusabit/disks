@@ -261,6 +261,7 @@ fn formats_and_resizes_keep_or_change_the_file_system_as_planned() {
     limited.partitions[0].resize_limits = Some(crate::ResizeLimits {
         min: 100 * MIB,
         max: 1000 * MIB,
+        ..Default::default()
     });
     let shrink = expected(
         &limited,

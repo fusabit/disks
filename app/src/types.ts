@@ -67,7 +67,7 @@ export interface Partition {
   freeSpace: number | null;
   apfsContainer: ApfsContainer | null;
   /** OS resize limits (APFS, HFS+ on changeable disks). */
-  resizeLimits: { min: number; max: number } | null;
+  resizeLimits: { min: number; max: number; smallest?: number; moveOnly?: boolean } | null;
   /** Only root can read it (a physical disk): file system, name and
    *  limits are read through the helper on demand. */
   detailsNeedAdmin: boolean;
@@ -190,6 +190,12 @@ export interface ResizeInfo {
   edgeMaxStart: number;
   /** Set when it can't be moved (minStart = start then). */
   moveReason: string | null;
+  /** Set when its size can't change, only where it is (exFAT, FAT with
+   *  clusters too small for the resizer): the Move dialog says why. */
+  sizeReason: string | null;
+  /** Its file system's smallest size (core's `smallest_size`; FAT its
+   *  own): "FAT32: at least 269 MB". 0 when unknown. */
+  floor: number;
   /** A physical disk only root can read: Resize first reads the partition
    *  through the helper (administrator prompt), then resizes as usual. */
   needsAdmin: boolean;

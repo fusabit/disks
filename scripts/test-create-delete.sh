@@ -32,7 +32,7 @@ chmod 700 "$WORK"
 trap 'rm -rf "$WORK"' EXIT
 
 MIB=1048576
-PART=$((256 * MIB))
+PART=$((272 * MIB)) # FAT32 needs 261 MiB (core's smallest size)
 
 field() { plutil -extract "$2" raw - <<<"$(diskutil info -plist "$1")" 2>/dev/null || true; }
 slices() { diskutil list "$DISK" | grep -oE "${DISK}s[0-9]+$" || true; }

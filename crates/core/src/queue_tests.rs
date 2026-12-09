@@ -13,6 +13,7 @@ fn image() -> Inventory {
     d.partitions[2].resize_limits = Some(ResizeLimits {
         min: 20 * MIB,
         max: 2 << 40,
+        ..Default::default()
     });
     inv(vec![d])
 }
@@ -286,6 +287,7 @@ fn a_new_table_keeps_what_comes_after_it_and_other_disks() {
     other.partitions[0].resize_limits = Some(ResizeLimits {
         min: 1_000_000_000,
         max: other.partitions[0].size,
+        ..Default::default()
     });
     let inv = inv(vec![image_with_limits(), other]);
     let at = trailing_free_offset();
@@ -406,7 +408,7 @@ fn a_created_partition_before_a_new_table_leaves_with_it() {
         &inv,
         &[
             create(at, 100 * MIB, NewFs::Exfat, "A"),
-            create(at + 200 * MIB, 100 * MIB, NewFs::Fat32, "B"),
+            create(at + 200 * MIB, 100 * MIB, NewFs::Fat16, "B"),
             new_table(TableScheme::Mbr),
         ],
     );

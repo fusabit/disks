@@ -33,7 +33,9 @@ pub struct Supported {
 /// The size menu item a partition gets, if any, named like GParted's:
 /// "Resize/Move…" for a file system that can do both, "Resize…" for one
 /// that can only be resized (APFS), "Move…" for one that can only move at
-/// its own size (exFAT). All open the Move/Resize dialog, titled to match.
+/// its own size (exFAT, or FAT with clusters too small for the resizer:
+/// `ResizeInfo::size_reason`). All open the Move/Resize dialog, titled to
+/// match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SizeAction {
@@ -107,7 +109,8 @@ pub fn supported(fs: FsKind, unread: bool) -> Supported {
 /// when there is no room. Whether it can move is the file system's
 /// support, not where it is now: the name stays the same on every disk.
 pub fn size_action(s: Supported, info: &ResizeInfo) -> Option<SizeAction> {
-    if s.resize {
+    // Its size can't change (exFAT, FAT with tiny clusters): Move only.
+    if s.resize && info.size_reason.is_none() {
         return Some(if s.move_ {
             SizeAction::ResizeMove
         } else {

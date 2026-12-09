@@ -159,10 +159,19 @@ export const minSizeFor = (f: NewFs): number => fsLimits.get(f)?.min ?? 16 * MIB
 /** Largest, or Infinity (core's `max_size`). */
 const maxSizeFor = (f: NewFs): number => fsLimits.get(f)?.max ?? Infinity;
 
-/** "Sizes: 8.4 MB to 2.1 GB." / "Sizes: from 16.8 MB." */
-function fsLimitText(f: NewFs): string {
+/** "FAT32: at least 274 MB" / "FAT16: 34.6 MB to 2.1 GB": core's limits
+ *  (the smallest is the same one Resize/Move keeps, so the partition can
+ *  be resized later). */
+function fsSizeRange(f: NewFs): string {
+  const label = FS_OPTIONS.find((o) => o.value === f)?.label ?? f;
   const max = maxSizeFor(f);
-  return Number.isFinite(max) ? `Sizes: ${formatBytes(minSizeFor(f))} to ${formatBytes(max)}.` : `Sizes: from ${formatBytes(minSizeFor(f))}.`;
+  return Number.isFinite(max)
+    ? `${label}: ${formatBytes(minSizeFor(f))} to ${formatBytes(max)}`
+    : `${label}: at least ${formatBytes(minSizeFor(f))}`;
+}
+
+function fsLimitText(f: NewFs): string {
+  return `${fsSizeRange(f)}.`;
 }
 
 /** Marks the file-system buttons whose sizes don't fit `size` (they stay
@@ -262,6 +271,10 @@ export async function newPartitionDialog(opts: {
   const nameFld = nameField(name, () => fs);
   const nameInput = nameFld.input;
   const summary = h("p", { class: "summary-line", "aria-live": "polite" });
+  const sizeLimit = h("p", { class: "muted small size-limit" });
+  /** "FAT32: at least 274 MB", and when the free space is smaller, so. */
+  const sizeLimitText = () =>
+    maxAt(lo) < minSizeFor(fs) ? `${fsSizeRange(fs)}: this free space is too small for it.` : `${fsSizeRange(fs)}.`;
   let dialog: Dialog | undefined;
   const op = (): Operation => ({
     kind: "createPartition",
@@ -281,11 +294,13 @@ export async function newPartitionDialog(opts: {
     size: maxAt(lo),
     sizeLabel: "Size",
     fillClass: () => `size-fill fs-${fsKey(fs)} new`,
-    min: () => Math.min(minSizeFor(fs), maxAt(lo)),
+    // Never smaller than the file system's smallest size, dragged or
+    // typed (core refuses it too).
+    min: () => minSizeFor(fs),
     maxAt,
     fixedSize: () => false,
     canMove: () => true,
-    edgeRange: (end) => [lo, Math.max(lo, Math.floor((end - Math.min(minSizeFor(fs), end - lo)) / MIB) * MIB)],
+    edgeRange: (end) => [lo, Math.max(lo, Math.floor((end - minSizeFor(fs)) / MIB) * MIB)],
     home: null,
     fixedReason: () => "",
     onChange: () => {
@@ -315,6 +330,9 @@ export async function newPartitionDialog(opts: {
       fsHelp.textContent = `${help} The size was set to its largest, ${formatBytes(fsMax)}.`;
       size = Math.floor(fsMax / MIB) * MIB;
     } else fsHelp.textContent = help;
+    // Never below the new file system's smallest size.
+    if (size < minSizeFor(v)) size = Math.min(minSizeFor(v), maxAt(ed.start));
+    sizeLimit.textContent = sizeLimitText();
     nameFld.refresh();
     ed.set(ed.start, size);
     markFits(fsGroup, size);
@@ -330,6 +348,7 @@ export async function newPartitionDialog(opts: {
       field("File system", fsGroup, fsHelp),
       nameFld.el,
       ed.fields,
+      sizeLimit,
       ed.labels,
       ed.bar,
       h("p", { class: "muted small" }, "Drag either edge, or drag the partition to place it at the start, the end or anywhere in the free space; or type the sizes."),
@@ -740,8 +759,9 @@ function placementEditor(o: {
       what = "move";
     }
     drag = { what, grab: x - start };
+    bar.classList.add("dragging");
     bar.setPointerCapture(e.pointerId);
-    (what === "left" ? left : right).focus();
+    if (what !== "move") (what === "left" ? left : right).focus();
     if (what === "right") place(start, snapped(x) - start, "start");
     else if (what === "left" && !near(start)) place(snapped(x), size, "end");
   });
@@ -752,7 +772,12 @@ function placementEditor(o: {
     else if (drag.what === "left") place(snapped(x), size, "end");
     else place(snapped(x - drag.grab), size, "size");
   });
-  bar.addEventListener("pointerup", () => (drag = null));
+  const endDrag = () => {
+    drag = null;
+    bar.classList.remove("dragging");
+  };
+  bar.addEventListener("pointerup", endDrag);
+  bar.addEventListener("pointercancel", endDrag);
   const keys = (el: HTMLElement, f: (delta: number, key: string) => void) =>
     el.addEventListener("keydown", (e) => {
       const k = step * (e.shiftKey ? 10 : 1);
@@ -780,7 +805,10 @@ function placementEditor(o: {
       // The size stays where it fits; otherwise the end stays at the
       // last place it can be, and the partition shrinks from the left.
       if (!o.fixedSize() && start + size > hi) size = hi - start;
-    } else if (which === "size") size = v;
+    } else if (which === "size") {
+      if (o.fixedSize()) return;
+      size = v;
+    }
     else if (o.fixedSize()) start = Math.round((hi - v - size) / MIB) * MIB;
     else size = hi - start - v;
     drawBar();
@@ -835,10 +863,15 @@ function placementEditor(o: {
     commit,
     sync() {
       const canMove = o.canMove();
-      left.hidden = !canMove;
-      left.tabIndex = canMove ? 0 : -1;
-      right.hidden = o.fixedSize();
-      sizeInput.disabled = o.fixedSize();
+      const fixed = o.fixedSize();
+      // Moved at its size: no edge handles, the whole partition is
+      // dragged (hand cursor); its size is shown, read-only.
+      left.hidden = !canMove || fixed;
+      left.tabIndex = canMove && !fixed ? 0 : -1;
+      right.hidden = fixed;
+      bar.classList.toggle("move-only", fixed && canMove);
+      sizeInput.readOnly = fixed;
+      sizeInput.title = fixed ? "This partition keeps its size: it can only move." : "";
       beforeInput.disabled = !canMove;
       beforeInput.title = canMove ? "" : o.fixedReason();
       fill.title = canMove ? "Drag to move the partition" : "";
@@ -885,15 +918,22 @@ export function resizeDialog(opts: {
   /** Can move at all (into free space before or after it). */
   const movable = canMoveAtAll(info);
   let canMove = movable;
-  /** exFAT: moved at its size, never resized. */
-  const fixedSize = () => !recreate && info.min === info.max && info.max === info.current;
+  /** Moved at its size, never resized (exFAT, FAT with tiny clusters:
+   *  core's `sizeReason`); recreated, it gets a size again. */
+  const fixedSize = () => !recreate && (info.sizeReason != null || (info.min === info.max && info.max === info.current));
   // The span the partition may cover: free space before and after it.
   const lo = info.moveReason ? info.start : info.minStart;
   const hi = Math.max(info.maxEnd, info.start + info.current);
   /** The largest size at a start (at the current start: core's maximum,
    *  which also knows FAT's limits; recreated: a new partition's). */
   const maxAt = (s: number) =>
-    recreate ? Math.max(0, Math.floor((hi - s - MIB) / MIB) * MIB) : fixedSize() ? info.current : s === info.start ? info.max : hi - s;
+    recreate && opts.recreate
+      ? Math.max(0, Math.min(Math.floor((hi - s - MIB) / MIB) * MIB, maxSizeFor(opts.recreate.fs)))
+      : fixedSize()
+        ? info.current
+        : s === info.start
+          ? info.max
+          : hi - s;
   const summary = h("p", { class: "summary-line", "aria-live": "polite" });
   let dialog: Dialog | undefined;
   const check = liveCheck(summary, "Add to Queue", () => dialog, () =>
@@ -920,6 +960,15 @@ export function resizeDialog(opts: {
     onChange: () => check.run(),
   });
 
+  /** The smallest size and why: the file system's own smallest (the same
+   *  as New Partition's), or the space in use plus a margin. */
+  const smallestText = () => {
+    const fsName = part.fs.label;
+    if (info.floor > 0 && info.current <= info.floor && info.min === info.current)
+      return `${fsName}: at least ${formatBytes(info.floor)}. This partition is ${formatBytes(info.current)} already, so it can grow and move, not shrink`;
+    if (info.floor > 0 && info.min === info.floor) return `${fsName}: at least ${formatBytes(info.floor)}`;
+    return `Smallest: ${formatBytes(info.min)} (the space in use plus a safety margin${info.floor > 0 ? `; ${fsName}: at least ${formatBytes(info.floor)}` : ""})`;
+  };
   const moveNote = h("p", { class: "muted small" });
   const limitsNote = h("p", { class: "muted small" });
   /** Notes, handles and fields that follow the mode. */
@@ -932,10 +981,10 @@ export function resizeDialog(opts: {
         ? "Moving copies only the data the file system uses, block by block, and verifies it."
         : info.moveReason ?? "Its start stays where it is: there is no free space around it and it can't get smaller.";
     limitsNote.textContent = fixedSize()
-      ? `${part.fs.label} partitions can be moved but not resized: no tool can resize ${part.fs.label}. Drag the partition to move it.`
-      : recreate
-        ? `Smallest: ${formatBytes(min)} · Largest here: ${formatBytes(maxAt(ed.start))}. Drag either edge, or drag the partition to move it.`
-        : `Smallest: ${formatBytes(min)} (the space in use plus a safety margin) · Largest here: ${formatBytes(maxAt(ed.start))}. Drag either edge, or drag the partition to move it.`;
+      ? `${info.sizeReason ?? `${part.fs.label} partitions can be moved but not resized.`} Drag the partition to move it.`
+      : recreate && opts.recreate
+        ? `${fsSizeRange(opts.recreate.fs)} · Largest here: ${formatBytes(maxAt(ed.start))}. Drag either edge, or drag the partition to move it.`
+        : `${smallestText()} · Largest here: ${formatBytes(maxAt(ed.start))}. Drag either edge, or drag the partition to move it.`;
   }
   let recreateBox: HTMLElement | null = null;
   if (opts.recreate) {
@@ -964,9 +1013,14 @@ export function resizeDialog(opts: {
       min = recreate ? minSizeFor(r.fs) : info.min;
       let { start, size } = ed;
       if (!recreate) {
-        // Back to a move/resize: within its own limits.
+        // Back to a move/resize: within its own limits; a partition that
+        // can only move gets its own size back (and no edge handles).
         if (!movable) start = info.start;
-        if (fixedSize()) size = info.current;
+        if (fixedSize()) {
+          size = info.current;
+          start = Math.max(lo, Math.min(start, Math.floor((hi - size) / MIB) * MIB));
+          if (start + size > hi) start = info.start;
+        }
       }
       size = Math.min(Math.max(size, min), maxAt(start));
       sync();

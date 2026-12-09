@@ -52,6 +52,36 @@ pub enum NewFs {
 /// 1 TiB.
 const TIB: u64 = 1024 * 1024 * MIB;
 
+/// The smallest partition a file system may have, the one rule for New
+/// Partition and Format (`NewFs::min_size`) and for Resize/Move (no
+/// partition is shrunk below it): a partition the app makes can always be
+/// resized later, and shrunk back to the size it was made with. Measured
+/// on disk images: what the OS reports as the smallest size of a new,
+/// empty file system ([`safe_minimum`] of it) fits, also after growing it.
+/// FAT: what libparted needs to keep the FAT type
+/// (`probe::fat_smallest`) for the boot sector `diskutil` writes, and
+/// FAT32 above 260 MiB, where `diskutil` starts using 4 KiB clusters
+/// (smaller ones fatresize can't resize). An existing FAT partition's
+/// own boot sector gives its real smallest size (`ResizeLimits::
+/// smallest`), never more than this. 0 for file systems we can neither
+/// make nor resize.
+pub fn smallest_size(kind: FsKind) -> u64 {
+    let fat = |k| {
+        crate::probe::fat_as_diskutil_makes(k)
+            .and_then(|f| crate::probe::fat_smallest(&f))
+            .unwrap_or(0)
+    };
+    match kind {
+        FsKind::Apfs | FsKind::HfsPlus | FsKind::Ext4 => 64 * MIB,
+        FsKind::Ext3 => 48 * MIB,
+        FsKind::Ext2 | FsKind::Ntfs => 40 * MIB,
+        FsKind::Exfat => 8 * MIB,
+        FsKind::Fat32 => fat(FsKind::Fat32).max(crate::probe::FAT32_SMALL_CLUSTERS_UP_TO + MIB),
+        FsKind::Fat16 => fat(FsKind::Fat16),
+        _ => 0,
+    }
+}
+
 impl NewFs {
     /// Every file system we can make, in the order the dialogs offer them.
     pub const ALL: [NewFs; 9] = [
@@ -102,18 +132,10 @@ impl NewFs {
         matches!(self, NewFs::Ext4 | NewFs::Ext3 | NewFs::Ext2 | NewFs::Ntfs)
     }
 
-    /// Smallest partition we offer for this file system (FAT16: the
-    /// smallest `diskutil` formats, tested on disk images).
+    /// Smallest partition we offer for this file system: the shared
+    /// [`smallest_size`], which Resize/Move never shrinks below either.
     pub fn min_size(self) -> u64 {
-        match self {
-            NewFs::Apfs => 64 * MIB,
-            NewFs::Exfat => 8 * MIB,
-            NewFs::Fat32 => 40 * MIB,
-            NewFs::Fat16 => 8 * MIB,
-            NewFs::HfsPlus => 16 * MIB,
-            NewFs::Ext4 | NewFs::Ext3 | NewFs::Ext2 => 16 * MIB,
-            NewFs::Ntfs => 16 * MIB,
-        }
+        smallest_size(self.kind())
     }
 
     /// Largest partition for this file system: FAT16 2 GiB (the largest
@@ -135,7 +157,7 @@ impl NewFs {
         let label = self.kind().label();
         if size < self.min_size() {
             return Some(format!(
-                "{label} needs a partition of at least {}; this one would have {}.",
+                "{label} needs at least {}, so that it can be resized later; this one would have {}.",
                 format_bytes(self.min_size()),
                 format_bytes(size)
             ));
@@ -584,6 +606,13 @@ pub struct ResizeInfo {
     pub edge_min_start: u64,
     pub edge_max_start: u64,
     pub move_reason: Option<String>,
+    /// Why its size can't change, only where it is (exFAT, FAT with
+    /// clusters too small for the resizer); the Move dialog shows it and
+    /// the size item is "Move…".
+    pub size_reason: Option<String>,
+    /// The file system's smallest size (`smallest_size`; FAT its own):
+    /// the dialog says "FAT32: at least 270 MB".
+    pub floor: u64,
     /// The limits can't be read without administrator rights (a physical
     /// disk): the app reads them through the helper when the user asks to
     /// resize, then plans again.
@@ -846,7 +875,7 @@ fn layout_move_unsupported(d: &Disk, sim: &DiskPreview, id: &str) -> Option<Stri
 }
 
 /// How far a partition can be resized and moved in the simulated layout.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Range {
     start: u64,
     current: u64,
@@ -859,6 +888,23 @@ struct Range {
     fat_max: Option<u64>,
     /// Whether the size can change (exFAT: no).
     fixed: bool,
+    /// The file system's smallest size (`smallest_size`, FAT its own).
+    floor: u64,
+    /// Why its size can't change, when `fixed`.
+    size_reason: Option<String>,
+}
+
+/// Why a partition that can only move keeps its size.
+fn size_fixed_reason(fs: FsKind) -> String {
+    match fs {
+        FsKind::Exfat => "exFAT partitions can be moved but not resized: no tool can resize exFAT.".into(),
+        FsKind::Fat16 | FsKind::Fat32 => format!(
+            "This {fs} partition can be moved but not resized: its clusters are smaller than the resizer supports ({}). It was made by another tool or an older version.",
+            if fs == FsKind::Fat32 { "FAT32 needs at least 4 KiB" } else { "FAT16 needs at least 1 KiB" },
+            fs = fs.label()
+        ),
+        _ => format!("{} partitions can be moved but not resized.", fs.label()),
+    }
 }
 
 /// The start edge's range with the end kept: from the free space before
@@ -898,8 +944,9 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
             "This partition is queued for formatting. Apply that first, then resize it.".into(),
         );
     }
-    // exFAT can't be resized, but it can be moved at the same size.
-    let fixed = p.fs == FsKind::Exfat;
+    // exFAT can't be resized, but it can be moved at the same size; so
+    // can FAT with clusters fatresize can't handle.
+    let fixed = p.fs == FsKind::Exfat || p.resize_limits.is_some_and(|l| l.move_only);
     if p.details_need_admin && p.resize_limits.is_none() && !fixed {
         return Err(RESIZE_NEEDS_ADMIN.into());
     }
@@ -922,10 +969,12 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
         Some(crate::ResizeLimits {
             min: current,
             max: current,
+            ..Default::default()
         })
     } else {
         p.resize_limits
     };
+    let size_reason = fixed.then(|| size_fixed_reason(p.fs));
     let limits = limits.ok_or(match p.fs {
         FsKind::Apfs | FsKind::HfsPlus => {
             "macOS did not report how far this partition can be resized. Rescan and try again."
@@ -934,13 +983,14 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
         FsKind::Fat16 | FsKind::Fat32 => "This FAT partition can't be resized: it could not be read, or its clusters are smaller than the resizer supports (FAT32 needs at least 4 KiB, FAT16 1 KiB). Check it for errors, then rescan.",
         _ => "The space in use on this partition could not be read, so it can't be resized safely. Rescan and try again.",
     })?;
-    // FAT keeps its type (FAT16 or FAT32): its own smallest and largest
-    // sizes (see `probe::fat_limits`).
-    let fat_min = crate::probe::fat_min_size(p.fs).unwrap_or(0);
+    // Never below the file system's smallest size (FAT: its own, from its
+    // boot sector, which keeps its type); a partition already smaller
+    // (made by another tool) can still grow and move, not shrink.
+    let floor = limits.smallest.unwrap_or_else(|| smallest_size(p.fs));
     let min = if fixed {
         current
     } else {
-        safe_minimum(limits.min).max(fat_min).min(current)
+        safe_minimum(limits.min).max(floor).min(current)
     };
     let following = match sim.regions.get(idx + 1) {
         Some(r) if matches!(r.content, RegionContent::Free) => r.size,
@@ -976,6 +1026,8 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
             max_end,
             fat_max,
             fixed,
+            floor,
+            size_reason,
         },
         move_reason,
     ))
@@ -1008,6 +1060,8 @@ fn resize_range_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
                 edge_min_start,
                 edge_max_start,
                 move_reason,
+                size_reason: r.size_reason,
+                floor: r.floor,
                 needs_admin: false,
                 supports: Default::default(),
                 size_action: None,
@@ -1031,6 +1085,8 @@ fn resize_range_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
                 edge_min_start: start,
                 edge_max_start: start,
                 move_reason: Some(reason.clone()),
+                size_reason: None,
+                floor: 0,
                 needs_admin: reason == RESIZE_NEEDS_ADMIN,
                 reason: Some(reason),
                 supports: Default::default(),
@@ -1086,6 +1142,8 @@ fn unread_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
         edge_min_start: min_start,
         edge_max_start: start,
         move_reason,
+        size_reason: None,
+        floor: smallest_size(fs),
         needs_admin: true,
         supports: Default::default(),
         size_action: None,
@@ -1464,20 +1522,36 @@ fn simulate(
                 .iter()
                 .find(|p| p.id == *partition)
                 .map_or(FsKind::Unknown, |p| p.fs);
-            if fs == FsKind::Exfat && *size != current {
+            if r.fixed && *size != current {
                 return Err(format!(
-                    "exFAT partitions can be moved but not resized (no tool can resize exFAT): keep the size at {}.",
+                    "{} Keep the size at {}.",
+                    r.size_reason.as_deref().unwrap_or("Its size can't change."),
                     format_bytes(current)
                 ));
             }
-            let fat_min = crate::probe::fat_min_size(fs);
             if *size < min {
-                if fat_min == Some(min) {
+                if min == current && current <= r.floor {
                     return Err(format!(
-                        "The smallest size for {fs} is {}: smaller, it would have too few clusters and have to be converted to another FAT type.",
-                        format_bytes(min),
+                        "{fs} partitions can't be smaller than {}, and this one is {} already: it can grow and move, not shrink.",
+                        format_bytes(r.floor),
+                        format_bytes(current),
                         fs = fs.label()
                     ));
+                }
+                if min == r.floor {
+                    return Err(if commands::is_resizable_fat(fs) {
+                        format!(
+                            "The smallest size for this {fs} partition is {}: smaller, it would have too few clusters and have to be converted to another FAT type.",
+                            format_bytes(min),
+                            fs = fs.label()
+                        )
+                    } else {
+                        format!(
+                            "{fs} partitions can't be smaller than {}.",
+                            format_bytes(min),
+                            fs = fs.label()
+                        )
+                    });
                 }
                 return Err(format!(
                     "The smallest safe size is {} (the space in use plus a safety margin).",

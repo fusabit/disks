@@ -27,11 +27,13 @@ fn moves_take_time_by_space_in_use_and_bus() {
     d.partitions[1].resize_limits = Some(ResizeLimits {
         min: 100 * MIB,
         max: 0,
+        ..Default::default()
     });
     let nearly_empty = step(&move_op(&d, 64 * MIB), &d);
     d.partitions[1].resize_limits = Some(ResizeLimits {
         min: 80_000 * MIB,
         max: 0,
+        ..Default::default()
     });
     let full = step(&move_op(&d, 64 * MIB), &d);
     assert!(nearly_empty.max < 180, "{nearly_empty:?}");
@@ -49,6 +51,7 @@ fn moves_take_time_by_space_in_use_and_bus() {
     img.partitions[1].resize_limits = Some(ResizeLimits {
         min: 80_000 * MIB,
         max: 0,
+        ..Default::default()
     });
     assert!(step(&move_op(&img, 64 * MIB), &img).max < full.max / 5);
 }

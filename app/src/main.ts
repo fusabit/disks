@@ -734,6 +734,26 @@ function onRowContext(d: Disk, row: Row, e: Event): void {
   openContextMenu(me.clientX, me.clientY, rowMenu(d, row));
 }
 
+/** The second click of a double-click. Taken from the click's own count
+ *  (not a `dblclick` listener): the first click re-renders the map and
+ *  the table, so the second lands on a new element. */
+function isDoubleClick(e: Event): boolean {
+  return (e as MouseEvent).detail === 2;
+}
+
+/** Double-click: New Partition on free space, Format on a partition that
+ *  can be formatted. Nothing on a locked disk, on EFI System or Recovery
+ *  partitions, or on queued new or deleted ones. Only opens the dialog;
+ *  nothing is queued until Add to Queue. */
+function onRowDoubleClick(d: Disk, row: Row): void {
+  if (lockReason(d)) return;
+  if (row.kind === "free") {
+    if (!previewOf(d).newPartitionBlocked) newPartition(d, row);
+  } else if (row.kind === "existing" && supportsOf(d, row)?.format) {
+    formatPartition(d, row);
+  }
+}
+
 // ---------------------------------------------------------------- actions
 
 function newTable(d: Disk): void {
@@ -1593,7 +1613,10 @@ function segment(d: Disk, row: Row, key: string | null): HTMLElement {
       title: label,
       tabindex: selected ? "0" : "-1",
       "data-id": row.key,
-      onclick: () => select(d, row.key, true),
+      onclick: (e: Event) => {
+        select(d, row.key, true);
+        if (isDoubleClick(e)) onRowDoubleClick(d, row);
+      },
       oncontextmenu: (e: Event) => onRowContext(d, row, e),
     },
     h(
@@ -1674,7 +1697,9 @@ function renderDetails(d: Disk, key: string | null): HTMLElement {
   rows.push(
     ["File system", row.formatted ? `${p.fs.label} → ${row.fs.label}` : p.fs.label],
     ["Size", `${formatBytes(p.size)} (${p.size.toLocaleString("en-US")} bytes)`],
-    ...(info?.supports.resize && !info.reason && !lockReason(d)
+    ...(info?.supports.resize && info.sizeReason && !lockReason(d)
+      ? [["Resize range", "Can't be resized, only moved"] as [string, string]]
+      : info?.supports.resize && !info.reason && !lockReason(d)
       ? [["Resize range", `${formatBytes(info.min)} to ${formatBytes(info.max)}`] as [string, string]]
       : info?.needsAdmin && info.supports.resize && !lockReason(d)
         ? [["Resize range", "Read when you drag an edge or choose Resize (needs administrator rights)"] as [string, string]]
@@ -1811,7 +1836,10 @@ function renderTable(d: Disk, key: string | null): HTMLElement {
       .join(" ");
     const attrs = {
       class: cls,
-      onclick: () => select(d, r.key),
+      onclick: (e: Event) => {
+        select(d, r.key);
+        if (isDoubleClick(e)) onRowDoubleClick(d, r);
+      },
       oncontextmenu: (e: Event) => onRowContext(d, r, e),
     };
     const mount = r.kind === "existing" || r.kind === "deleted" ? (p?.mountPoint ?? (c ? "" : "Not mounted")) : "";

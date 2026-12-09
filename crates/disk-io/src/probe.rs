@@ -153,13 +153,18 @@ fn enrich_with(inv: &mut Inventory, full: bool) {
                 let used = match d.partitions[i].free_space {
                     // Mounted: macOS reports the free space.
                     Some(free) => Some(size.saturating_sub(free)),
-                    None => query(commands::fs_limits(d, &id), d)
+                    // fatresize is only asked about a FAT it can resize.
+                    None if probe::fat_resizable(&fat) => query(commands::fs_limits(d, &id), d)
                         .and_then(|o| probe::parse_fatresize_minimum(&o)),
+                    None => None,
                 };
                 let p = &mut d.partitions[i];
                 if let Some(used) = used {
                     p.free_space = p.free_space.or(Some(size.saturating_sub(used)));
-                    p.resize_limits = probe::fat_limits(&fat, used);
+                }
+                // Clusters too small for fatresize: it can still move.
+                if used.is_some() || !probe::fat_resizable(&fat) {
+                    p.resize_limits = probe::fat_limits(&fat, used.unwrap_or(size));
                 }
             } else {
                 continue;

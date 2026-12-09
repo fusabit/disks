@@ -164,6 +164,14 @@ pub struct FatInfo {
     pub cluster_size: u64,
     /// Size of the file system in bytes.
     pub size: u64,
+    /// Bytes per sector.
+    pub sector_size: u64,
+    /// Sectors before the first FAT.
+    pub reserved_sectors: u64,
+    /// Number of FATs (2 as a rule).
+    pub fats: u64,
+    /// Entries of the FAT12/16 root directory (0 on FAT32).
+    pub root_entries: u64,
 }
 
 /// Reads the FAT boot sector at the start of a partition.
@@ -208,6 +216,10 @@ pub fn parse_fat(start: &[u8]) -> Option<FatInfo> {
         kind,
         cluster_size: sector * per_cluster,
         size: total * sector,
+        sector_size: sector,
+        reserved_sectors: reserved,
+        fats,
+        root_entries,
     })
 }
 
@@ -221,10 +233,6 @@ pub fn parse_fatresize_minimum(output: &str) -> Option<u64> {
         .and_then(|n| n.trim().parse().ok())
 }
 
-/// Space FAT needs besides its clusters (reserved sectors, the two
-/// tables, the FAT16 root directory, alignment), rounded up generously.
-const FAT_OVERHEAD: u64 = 2 * MIB;
-
 /// Smallest cluster size libparted resizes with: FAT16 1 KiB, FAT32 4 KiB.
 fn fat_min_cluster_size(kind: FsKind) -> Option<u64> {
     match kind {
@@ -234,29 +242,94 @@ fn fat_min_cluster_size(kind: FsKind) -> Option<u64> {
     }
 }
 
-/// The smallest size a FAT16/FAT32 file system can be resized to without
-/// changing its type: libparted needs at least 32,760 clusters (FAT16) or
-/// 65,520 (FAT32) of at least its minimum cluster size. `None` for other
-/// file systems.
-pub fn fat_min_size(kind: FsKind) -> Option<u64> {
-    let clusters = match kind {
-        FsKind::Fat16 => 0xfff0 / 2,
-        FsKind::Fat32 => 0xfff0,
+/// The fewest clusters libparted accepts after a resize without changing
+/// the FAT type: FAT16 32,760 (half its most), FAT32 65,520.
+fn fat_min_clusters(kind: FsKind) -> Option<u64> {
+    match kind {
+        FsKind::Fat16 => Some(0xfff0 / 2),
+        FsKind::Fat32 => Some(0xfff0),
+        _ => None,
+    }
+}
+
+/// Whether fatresize can change this FAT's size: FAT16 or FAT32 with
+/// clusters of at least libparted's smallest (it keeps or halves them,
+/// never enlarges them).
+pub fn fat_resizable(info: &FatInfo) -> bool {
+    fat_min_cluster_size(info.kind).is_some_and(|c| info.cluster_size >= c)
+}
+
+/// The smallest size this FAT16/FAT32 file system can be resized to
+/// without changing its type, computed from its own boot sector as
+/// libparted does (`fat_calc_resize_sizes`): its reserved sectors (at
+/// least libparted's: FAT32 32, FAT16 1), the FAT16 root directory, the
+/// FATs for the fewest clusters it accepts, and those clusters at the
+/// smallest size libparted halves this file system's clusters down to;
+/// plus one of its own clusters for libparted's alignment, rounded up to a
+/// whole MiB. `None` for other file systems.
+pub fn fat_smallest(info: &FatInfo) -> Option<u64> {
+    let clusters = fat_min_clusters(info.kind)?;
+    let floor = fat_min_cluster_size(info.kind)?;
+    // Halved down to libparted's smallest (a power of two of the sector).
+    let mut cluster = info.cluster_size.max(floor);
+    while cluster / 2 >= floor {
+        cluster /= 2;
+    }
+    let sector = info.sector_size.max(512);
+    let reserved = info
+        .reserved_sectors
+        .max(if info.kind == FsKind::Fat32 { 32 } else { 1 });
+    let entry = if info.kind == FsKind::Fat32 { 4 } else { 2 };
+    let fat_sectors = ((clusters + 2) * entry).div_ceil(sector);
+    let root_sectors = (info.root_entries * 32).div_ceil(sector);
+    let sectors = reserved + info.fats.max(1) * fat_sectors + root_sectors;
+    let bytes = sectors * sector + clusters * cluster + info.cluster_size.max(cluster);
+    Some(bytes.div_ceil(MIB) * MIB)
+}
+
+/// The boot sector `diskutil eraseVolume` writes for a new FAT16 or FAT32
+/// partition (tested on disk images: FAT32 32 reserved sectors, FAT16 one
+/// and 512 root entries, two FATs, 512-byte sectors; clusters of at least
+/// 4 KiB above 260 MiB for FAT32, 2 KiB from 16 MiB for FAT16).
+pub fn fat_as_diskutil_makes(kind: FsKind) -> Option<FatInfo> {
+    let (cluster_size, reserved_sectors, root_entries) = match kind {
+        FsKind::Fat32 => (4096, 32, 0),
+        FsKind::Fat16 => (2048, 1, 512),
         _ => return None,
     };
-    Some(clusters * fat_min_cluster_size(kind)? + FAT_OVERHEAD)
+    Some(FatInfo {
+        kind,
+        cluster_size,
+        size: 0,
+        sector_size: 512,
+        reserved_sectors,
+        fats: 2,
+        root_entries,
+    })
 }
+
+/// FAT32 partitions `diskutil` makes with 512-byte clusters up to this
+/// size (Microsoft's table: 4 KiB clusters above 260 MiB, tested on disk
+/// images); fatresize can't resize those.
+pub const FAT32_SMALL_CLUSTERS_UP_TO: u64 = 260 * MIB;
 
 /// Resize limits of a FAT file system for fatresize, which keeps its type
 /// and keeps or halves its cluster size, never enlarges it: `min` is the
-/// space in use (`ops` adds headroom and [`fat_min_size`]); `max` is the
-/// most clusters its type allows (FAT16 65,520, FAT32 0x0FFFFFF0) of its
-/// current size, and at most 2 TiB for FAT32 (our limit for creating it
-/// too). `None` if it can't be resized: FAT12, or clusters smaller than
-/// libparted's minimum.
+/// space in use (`ops` adds headroom), `smallest` its own smallest size
+/// ([`fat_smallest`]); `max` is the most clusters its type allows (FAT16
+/// 65,520, FAT32 0x0FFFFFF0) of its current size, and at most 2 TiB for
+/// FAT32 (our limit for creating it too). With clusters smaller than
+/// libparted's minimum its size can't change, but it can still move:
+/// `move_only`. `None` for FAT12.
 pub fn fat_limits(info: &FatInfo, used: u64) -> Option<ResizeLimits> {
-    if info.cluster_size < fat_min_cluster_size(info.kind)? {
-        return None;
+    fat_min_cluster_size(info.kind)?;
+    if !fat_resizable(info) {
+        return Some(ResizeLimits {
+            min: info.size,
+            max: info.size,
+            smallest: None,
+            move_only: true,
+        });
     }
     let max = match info.kind {
         FsKind::Fat16 => 0xfff0 * info.cluster_size,
@@ -265,6 +338,8 @@ pub fn fat_limits(info: &FatInfo, used: u64) -> Option<ResizeLimits> {
     Some(ResizeLimits {
         min: used.min(info.size),
         max: max.max(info.size),
+        smallest: fat_smallest(info),
+        move_only: false,
     })
 }
 
@@ -274,6 +349,7 @@ pub fn limits(minimum: u64, size: u64) -> ResizeLimits {
     ResizeLimits {
         min: minimum.min(size),
         max: size,
+        ..Default::default()
     }
 }
 

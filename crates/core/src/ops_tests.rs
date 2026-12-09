@@ -148,6 +148,7 @@ pub(crate) fn image_with_limits() -> Disk {
     d.partitions[0].resize_limits = Some(ResizeLimits {
         min: 34_393_292,
         max: 600_813_568,
+        ..Default::default()
     });
     d
 }
@@ -276,7 +277,7 @@ fn deleting_apfs_deletes_its_container() {
 #[test]
 fn create_after_a_queued_create_refers_to_that_step() {
     let i = inv(vec![test_image()]);
-    let first = create(trailing_free_offset(), 100_000_000, NewFs::Fat32, "one");
+    let first = create(trailing_free_offset(), 100_000_000, NewFs::Fat16, "one");
     let second = create(
         trailing_free_offset() + 100_000_000,
         100_000_000,
@@ -287,7 +288,7 @@ fn create_after_a_queued_create_refers_to_that_step() {
     assert_eq!(plan.error, None);
     assert_eq!(
         plan.steps[0].summary,
-        "disk5: create FAT32 partition ONE, 100 MB"
+        "disk5: create FAT16 partition ONE, 100 MB"
     );
     assert_eq!(
         plan.steps[1].commands,
@@ -332,7 +333,7 @@ fn sizes_are_checked() {
     let free = DISK_SIZE - 33 * 512 - off;
     assert_eq!(
         err(&plan(&i, &[create(off, MIB, NewFs::Fat32, "A")], DEV)),
-        "FAT32 needs a partition of at least 41.9 MB; this one would have 1.0 MB."
+        "FAT32 needs at least 274 MB, so that it can be resized later; this one would have 1.0 MB."
     );
     let too_big = plan(&i, &[create(off, free, NewFs::Exfat, "A")], DEV);
     assert!(err(&too_big).starts_with("At most "), "{}", err(&too_big));
@@ -619,7 +620,7 @@ fn resize_limits_are_enforced() {
     );
     assert_eq!(
         e(&[resize("disk5s2", 300_000_000)]),
-        "exFAT partitions can be moved but not resized (no tool can resize exFAT): keep the size at 499 MB."
+        "exFAT partitions can be moved but not resized: no tool can resize exFAT. Keep the size at 499 MB."
     );
     assert_eq!(
         e(&[
@@ -846,6 +847,7 @@ fn ext4_and_ntfs_can_be_resized_with_known_limits() {
         d.partitions[2].resize_limits = Some(ResizeLimits {
             min: 50 * MIB,
             max: 0,
+            ..Default::default()
         });
         let p = plan(&inv(vec![d]), &[resize("disk5s3", 300 * MIB)], RELEASE);
         assert!(p.error.is_none(), "{fs:?}: {:?}", p.error);
@@ -858,13 +860,16 @@ fn fat16_and_fat32_resize_within_their_type() {
     d.partitions[2].resize_limits = Some(ResizeLimits {
         min: 111 * MIB,
         max: 0x0fff_fff0 * 4096,
+        smallest: Some(257 * MIB),
+        move_only: false,
     });
     let p = plan(&inv(vec![d.clone()]), &[], RELEASE);
     let info = &p.previews[0].resize[2];
     assert_eq!(info.reason, None);
     // FAT32 keeps at least 65,520 clusters of 4 KiB, more than the space
-    // in use plus headroom here.
-    assert_eq!(Some(info.min), crate::probe::fat_min_size(FsKind::Fat32));
+    // in use plus headroom here: its own smallest size.
+    assert_eq!(info.min, 257 * MIB);
+    assert_eq!(info.floor, 257 * MIB);
     assert!(info.max > 399_507_456, "grows into the free space after it");
 
     let shrink = plan(
@@ -882,7 +887,7 @@ fn fat16_and_fat32_resize_within_their_type() {
         RELEASE,
     );
     assert!(
-        err(&too_small).contains("The smallest size for FAT32 is 270 MB"),
+        err(&too_small).contains("The smallest size for this FAT32 partition is 269 MB"),
         "{}",
         err(&too_small)
     );
@@ -892,6 +897,7 @@ fn fat16_and_fat32_resize_within_their_type() {
     d.partitions[2].resize_limits = Some(ResizeLimits {
         min: 5 * MIB,
         max: 0xfff0 * 8192,
+        ..Default::default()
     });
     let p = plan(&inv(vec![d.clone()]), &[], RELEASE);
     let info = &p.previews[0].resize[2];
@@ -970,6 +976,7 @@ fn unread_partitions_ask_for_admin_and_shrink_without_free_space() {
             d.partitions[0].resize_limits = Some(ResizeLimits {
                 min: 20 * MIB,
                 max: 0,
+                ..Default::default()
             });
             let p = plan(&inv(vec![d.clone()]), &[], RELEASE);
             let info = &p.previews[0].resize[0];
@@ -1114,7 +1121,7 @@ fn empty_names_show_in_the_summary_and_the_commands() {
         "{:?}",
         exfat.steps[0].commands
     );
-    let fat = p(NewFs::Fat32, "");
+    let fat = p(NewFs::Fat16, "");
     assert!(
         fat.steps[0].commands[2].contains("UNTITLED"),
         "{:?}",
@@ -1163,6 +1170,7 @@ fn ext4_after_free_space() -> (Disk, Vec<Operation>) {
     d.partitions[2].resize_limits = Some(ResizeLimits {
         min: 50 * MIB,
         max: 0,
+        ..Default::default()
     });
     (d, vec![delete("disk5s2")])
 }
@@ -1240,6 +1248,7 @@ fn moves_are_checked() {
     d2.partitions[0].resize_limits = Some(ResizeLimits {
         min: 34_393_292,
         max: 600_813_568,
+        ..Default::default()
     });
     let p = plan(&inv(vec![d2]), &[], RELEASE);
     assert!(p.previews[0].resize[0]
@@ -1342,6 +1351,7 @@ pub(crate) fn usb_stick() -> Disk {
     ntfs.resize_limits = Some(ResizeLimits {
         min: 1_000_000_000,
         max: ntfs.size,
+        ..Default::default()
     });
     let mut d = Disk {
         id: "disk4".into(),
@@ -1475,6 +1485,7 @@ fn edge_ranges_are_exactly_what_the_plan_accepts() {
     d.partitions[2].resize_limits = Some(ResizeLimits {
         min: 20 * MIB,
         max: 2 << 40,
+        ..Default::default()
     });
     assert_edges_match_plan(&inv(vec![d.clone()]));
     // Free space before and after FAT32 (exFAT deleted first).
@@ -1493,6 +1504,7 @@ fn edge_ranges_are_exactly_what_the_plan_accepts() {
     fat16.partitions[1].resize_limits = Some(ResizeLimits {
         min: 5 * MIB,
         max: 0xfff0 * 8192,
+        ..Default::default()
     });
     let i = inv(vec![fat16]);
     let info = plan(&i, &[], RELEASE).previews[0].resize[1].clone();
@@ -1549,8 +1561,9 @@ fn every_file_system_can_be_made_with_its_own_tool() {
 
 #[test]
 fn size_limits_explain_what_fits() {
-    // FAT16: 8 MiB to 2 GiB, what diskutil formats.
-    assert_eq!(NewFs::Fat16.size_problem(8 * MIB), None);
+    // FAT16: 33 MiB (what fatresize can still resize) to 2 GiB (what
+    // diskutil formats).
+    assert_eq!(NewFs::Fat16.size_problem(33 * MIB), None);
     assert_eq!(NewFs::Fat16.size_problem(2048 * MIB), None);
     assert_eq!(
         NewFs::Fat16.size_problem(3000 * MIB).unwrap(),
@@ -1558,7 +1571,7 @@ fn size_limits_explain_what_fits() {
     );
     assert_eq!(
         NewFs::Fat16.size_problem(4 * MIB).unwrap(),
-        "FAT16 needs a partition of at least 8.4 MB; this one would have 4.2 MB."
+        "FAT16 needs at least 34.6 MB, so that it can be resized later; this one would have 4.2 MB."
     );
     let tib = 1024 * 1024 * MIB;
     assert!(NewFs::Ext2
@@ -1573,7 +1586,7 @@ fn size_limits_explain_what_fits() {
     let i = inv(vec![small]);
     assert_eq!(
         err(&plan(&i, &[format("disk5s3", NewFs::Ext2, "")], DEV)),
-        "ext2 needs a partition of at least 16.8 MB; this one has 5.2 MB."
+        "ext2 needs at least 41.9 MB, so that it can be resized later; this one has 5.2 MB."
     );
     // A 3 GB free space can't take FAT16 at full size.
     let mut d = test_image();
@@ -1877,4 +1890,149 @@ fn a_new_partition_must_start_on_a_whole_mib_inside_the_free_space() {
     assert!(msg(pl.last_start(50 * MIB).unwrap() + MIB)
         .unwrap()
         .starts_with("At most"));
+}
+
+/// disk5s3 as a partition of `fs` with `size` bytes, nearly empty.
+fn image_with(fs: FsKind, size: u64) -> Disk {
+    let mut d = test_image();
+    let p = &mut d.partitions[2];
+    p.fs = fs;
+    p.size = size;
+    p.resize_limits = Some(ResizeLimits {
+        min: MIB,
+        // FAT's own largest size: far away here.
+        max: 1 << 40,
+        smallest: crate::probe::fat_as_diskutil_makes(fs)
+            .and_then(|f| crate::probe::fat_smallest(&f)),
+        move_only: false,
+    });
+    d
+}
+
+fn moved_to(p: &str, size: u64, start: u64) -> Operation {
+    Operation::ResizePartition {
+        disk: "disk5".into(),
+        partition: p.into(),
+        offset: None,
+        size,
+        new_start: Some(start),
+    }
+}
+
+#[test]
+fn new_partitions_can_always_be_resized_later() {
+    // One minimum for New Partition, Format and Resize/Move.
+    for fs in NewFs::ALL {
+        assert_eq!(fs.min_size(), smallest_size(fs.kind()), "{fs:?}");
+        assert!(fs.size_problem(fs.min_size()).is_none(), "{fs:?}");
+        assert!(fs.size_problem(fs.min_size() - MIB).is_some(), "{fs:?}");
+    }
+    // FAT32 from 261 MiB: diskutil uses 4 KiB clusters only above
+    // 260 MiB, and fatresize can't resize smaller ones.
+    assert_eq!(NewFs::Fat32.min_size(), 261 * MIB);
+    assert_eq!(NewFs::Fat16.min_size(), 33 * MIB);
+    let start = 1_099_956_224;
+    for fs in NewFs::ALL {
+        let kind = fs.kind();
+        if matches!(kind, FsKind::Apfs | FsKind::Exfat) {
+            continue;
+        }
+        let min = fs.min_size();
+        // Made at its smallest size: it can grow and move; it shrinks no
+        // further (FAT32 a little: to its own smallest size, 257 MiB).
+        let i = inv(vec![image_with(kind, min)]);
+        let info = &plan(&i, &[], RELEASE).previews[0].resize[2];
+        assert_eq!(info.reason, None, "{fs:?}");
+        assert_eq!(info.min, info.floor, "{fs:?}");
+        assert_eq!(
+            info.min,
+            if fs == NewFs::Fat32 { 257 * MIB } else { min },
+            "{fs:?}"
+        );
+        assert!(info.max > min, "{fs:?} can grow");
+        assert_eq!(info.size_reason, None, "{fs:?}");
+        for op in [
+            resize("disk5s3", min + 64 * MIB),
+            moved_to("disk5s3", min, start + 10 * MIB),
+        ] {
+            let p = plan(&i, &[op], RELEASE);
+            assert!(p.error.is_none(), "{fs:?}: {:?}", p.error);
+        }
+        let shrink = plan(&i, &[resize("disk5s3", info.min - MIB)], RELEASE);
+        assert!(
+            err(&shrink).contains("can't be smaller than")
+                || err(&shrink).contains("too few clusters"),
+            "{fs:?}: {}",
+            err(&shrink)
+        );
+        // Grown, it shrinks back to its smallest size.
+        let i = inv(vec![image_with(kind, min + 64 * MIB)]);
+        let p = plan(&i, &[resize("disk5s3", min)], RELEASE);
+        assert!(p.error.is_none(), "{fs:?}: {:?}", p.error);
+        let floor = plan(&i, &[], RELEASE).previews[0].resize[2].floor;
+        let p = plan(&i, &[resize("disk5s3", floor - MIB)], RELEASE);
+        assert!(p.error.is_some(), "{fs:?} below its smallest size");
+    }
+}
+
+#[test]
+fn partitions_below_the_minimum_grow_and_move_but_never_shrink() {
+    // A 16 MiB ext4 partition made by another tool.
+    let i = inv(vec![image_with(FsKind::Ext4, 16 * MIB)]);
+    let info = &plan(&i, &[], RELEASE).previews[0].resize[2];
+    assert_eq!(info.min, 16 * MIB);
+    assert!(info.max > 16 * MIB);
+    assert_eq!(
+        info.size_action,
+        Some(crate::supported::SizeAction::ResizeMove)
+    );
+    assert!(plan(&i, &[resize("disk5s3", 100 * MIB)], RELEASE)
+        .error
+        .is_none());
+    assert!(plan(
+        &i,
+        &[moved_to("disk5s3", 16 * MIB, 1_099_956_224 + 5 * MIB)],
+        RELEASE
+    )
+    .error
+    .is_none());
+    assert_eq!(
+        err(&plan(&i, &[resize("disk5s3", 15 * MIB)], RELEASE)),
+        "ext4 partitions can't be smaller than 67.1 MB, and this one is 16.8 MB already: it can grow and move, not shrink."
+    );
+}
+
+#[test]
+fn fat_with_tiny_clusters_moves_at_its_size() {
+    // 239 MB FAT32 with 512-byte clusters (what diskutil makes up to
+    // 260 MiB): fatresize can't resize it, but it can move.
+    let mut d = test_image();
+    let size = 238_026_752;
+    d.partitions[2].size = size;
+    d.partitions[2].resize_limits = Some(ResizeLimits {
+        min: size,
+        max: size,
+        smallest: None,
+        move_only: true,
+    });
+    let i = inv(vec![d]);
+    let info = &plan(&i, &[], RELEASE).previews[0].resize[2];
+    assert_eq!((info.min, info.max), (size, size));
+    assert_eq!(info.reason, None);
+    assert!(info
+        .size_reason
+        .as_deref()
+        .unwrap()
+        .contains("clusters are smaller"));
+    assert_eq!(info.size_action, Some(crate::supported::SizeAction::Move));
+    assert_eq!(info.size_title, Some("Move Partition"));
+    assert!(plan(
+        &i,
+        &[moved_to("disk5s3", size, 1_099_956_224 + 10 * MIB)],
+        RELEASE
+    )
+    .error
+    .is_none());
+    let grow = plan(&i, &[resize("disk5s3", size + 10 * MIB)], RELEASE);
+    assert!(err(&grow).contains("Keep the size at"), "{}", err(&grow));
 }

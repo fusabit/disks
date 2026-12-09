@@ -118,13 +118,22 @@ pub struct Partition {
 }
 
 /// What the OS says about resizing a partition, in bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResizeLimits {
     /// Smallest size the file system can shrink to (its used space).
     pub min: u64,
     /// Largest size the partition map allows (into following free space).
     pub max: u64,
+    /// The file system's own smallest size, read from the partition (FAT:
+    /// from its boot sector, `probe::fat_smallest`). `None`: the shared
+    /// smallest size of its file system (`ops::smallest_size`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smallest: Option<u64>,
+    /// Its size can't change, only where it is (FAT with clusters smaller
+    /// than fatresize supports): moved at its size, like exFAT.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub move_only: bool,
 }
 
 /// An APFS container and the volumes inside it.

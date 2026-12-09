@@ -223,6 +223,7 @@ mod tests {
             p.resize_limits = Some(ResizeLimits {
                 min: 1 << 28,
                 max: p.size,
+                ..Default::default()
             });
             p.details_need_admin = false;
         }

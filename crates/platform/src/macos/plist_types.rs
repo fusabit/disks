@@ -201,5 +201,6 @@ pub fn parse_resize_limits(bytes: &[u8]) -> Result<fusabit_core::ResizeLimits, E
     Ok(fusabit_core::ResizeLimits {
         min: p.minimum,
         max: p.maximum,
+        ..Default::default()
     })
 }
