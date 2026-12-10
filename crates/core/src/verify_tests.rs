@@ -309,6 +309,12 @@ fn partition_types_fit_their_file_systems() {
     assert!(type_fits(FsKind::Fat32, Some("Windows_FAT_32")));
     assert!(type_fits(FsKind::HfsPlus, Some("Apple_HFS")));
     assert!(type_fits(FsKind::Apfs, Some("Apple_APFS")));
+    // Windows' names (GPT and MBR 0xAF): a new HFS+ partition was refused
+    // as "Apple HFS does not fit HFS+".
+    assert!(type_fits(FsKind::HfsPlus, Some("Apple HFS")));
+    assert!(type_fits(FsKind::Apfs, Some("Apple APFS")));
+    assert!(!type_fits(FsKind::HfsPlus, Some("Apple APFS")));
+    assert!(!type_fits(FsKind::Apfs, Some("Apple HFS")));
     assert!(type_fits(FsKind::Ext4, Some("Linux Filesystem")));
     assert!(type_fits(FsKind::Ext4, Some("Linux")));
     assert!(type_fits(FsKind::Ext4, None));

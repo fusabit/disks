@@ -434,3 +434,29 @@ pub fn build_inventory(scan: &Scan) -> Inventory {
         details_pending: false,
     }
 }
+
+#[cfg(test)]
+mod type_name_tests {
+    use super::*;
+    use fusabit_core::verify::type_fits;
+
+    /// Every type name we give an Apple partition fits its file system in
+    /// core's verification (Apply checks a new HFS+ partition with it).
+    #[test]
+    fn apple_type_names_fit_their_file_systems() {
+        let name = |g: &str| GPT_TYPES.iter().find(|(id, _)| *id == g).unwrap().1;
+        assert!(type_fits(
+            FsKind::HfsPlus,
+            Some(name("48465300-0000-11aa-aa11-00306543ecac"))
+        ));
+        assert!(type_fits(
+            FsKind::Apfs,
+            Some(name("7c3457ef-0000-11aa-aa11-00306543ecac"))
+        ));
+        let mbr = MBR_TYPES.iter().find(|(t, _)| *t == 0xAF).unwrap().1;
+        assert!(type_fits(FsKind::HfsPlus, Some(mbr)));
+        for (_, n) in GPT_TYPES.iter().filter(|(_, n)| n.contains("Basic Data")) {
+            assert!(type_fits(FsKind::Ntfs, Some(n)) && type_fits(FsKind::Exfat, Some(n)));
+        }
+    }
+}

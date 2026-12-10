@@ -271,6 +271,27 @@ pub fn fsck_hfs_status(code: Option<i32>, output: &str) -> CheckStatus {
     }
 }
 
+/// The one-sentence message for `fsck_hfs -n`. Its banner ("** <device>
+/// (NO WRITE)", "Executing fsck_hfs (version …)") is never the reason:
+/// with nothing after it, fsck_hfs found no HFS+ volume at all.
+pub fn fsck_hfs_message(status: CheckStatus, output: &str) -> String {
+    match status {
+        CheckStatus::Ok => NO_PROBLEMS.into(),
+        CheckStatus::Problems => {
+            "Problems found: the HFS+ volume needs a repair. Queue a repair to fix it.".into()
+        }
+        CheckStatus::NotChecked => {
+            let last = output.lines().map(str::trim).rfind(|l| {
+                !l.is_empty() && !l.starts_with("** ") && !l.starts_with("Executing fsck_hfs")
+            });
+            match last {
+                Some(l) => format!("Not checked: {l}"),
+                None => "Not checked: there is no HFS+ volume on this partition.".into(),
+            }
+        }
+    }
+}
+
 /// The result words of `disk-io`'s Windows `scan`: `Repair-Volume`'s
 /// own (`NoErrorsFound`, `ScanNeeded`, `SpotFixNeeded`,
 /// `FullRepairNeeded`), or for chkdsk `ErrorsFound`.

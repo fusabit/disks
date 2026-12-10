@@ -172,14 +172,7 @@ fn scan_partition_windows(d: &Disk, p: &Partition, policy: Policy) -> check::Che
                 name: p.display_name.clone(),
                 partition: Some(p.id.clone()),
                 status,
-                message: match status {
-                    check::CheckStatus::Ok => check::NO_PROBLEMS.into(),
-                    check::CheckStatus::Problems => {
-                        "Problems found: the HFS+ volume needs a repair. Queue a repair to fix it."
-                            .into()
-                    }
-                    check::CheckStatus::NotChecked => check::scan_message(status, &text),
-                },
+                message: check::fsck_hfs_message(status, &text),
                 command: Some(cmd.display()),
                 output: text,
             };

@@ -28,15 +28,16 @@ fn scheme_text(s: SimScheme) -> &'static str {
     }
 }
 
-/// Whether a partition type, as macOS names it, fits the file system.
+/// Whether a partition type, as macOS or Windows (our own names in
+/// `platform::windows`, "Apple HFS") names it, fits the file system.
 /// Unknown types (`None`) are not held against it.
 pub fn type_fits(fs: FsKind, type_name: Option<&str>) -> bool {
     let Some(t) = type_name else { return true };
     let t = t.to_ascii_lowercase();
     let any = |names: &[&str]| names.iter().any(|n| t.contains(n));
     match fs {
-        FsKind::Apfs => any(&["apple_apfs", "7c3457ef"]),
-        FsKind::HfsPlus => any(&["apple_hfs", "48465300"]),
+        FsKind::Apfs => any(&["apple_apfs", "apple apfs", "7c3457ef"]),
+        FsKind::HfsPlus => any(&["apple_hfs", "apple hfs", "48465300"]),
         // "NTFS/exFAT", "FAT32", "FAT16": Windows' names of MBR types.
         FsKind::Exfat | FsKind::Ntfs => any(&[
             "microsoft basic data",

@@ -313,3 +313,26 @@ fn a_valid_gpt_has_no_problems_and_damage_is_named() {
     assert!(p[0].ends_with('.'));
     assert!(!gpt_problems(&mut read(&vec![0u8; 4096]), blocks, 512).is_empty());
 }
+
+/// What the bundled fsck_hfs printed on a partition without HFS+ (exit 8)
+/// was shown as the reason: "Not checked: Executing fsck_hfs (…)".
+#[test]
+fn fsck_hfs_banner_is_never_the_reason() {
+    let none = "** \\\\.\\PhysicalDrive4@16777216+524288000 (NO WRITE)\n   Executing fsck_hfs (version 540.1-Linux).\n";
+    let s = fsck_hfs_status(Some(8), none);
+    assert_eq!(s, CheckStatus::NotChecked);
+    assert_eq!(
+        fsck_hfs_message(s, none),
+        "Not checked: there is no HFS+ volume on this partition."
+    );
+    let ok = "** x (NO WRITE)\n   Executing fsck_hfs (version 540.1-Linux).\n** Checking HFS Plus volume.\n** The volume Mac HFS appears to be OK.\n";
+    assert_eq!(fsck_hfs_status(Some(0), ok), CheckStatus::Ok);
+    assert_eq!(fsck_hfs_message(CheckStatus::Ok, ok), NO_PROBLEMS);
+    let odd = "** x (NO WRITE)\n   Executing fsck_hfs (version 540.1-Linux).\nCan't open x: Permission denied\n";
+    assert_eq!(
+        fsck_hfs_message(fsck_hfs_status(Some(8), odd), odd),
+        "Not checked: Can't open x: Permission denied"
+    );
+    let bad = "** Checking HFS Plus volume.\n   Invalid volume free block count\n** The volume Mac HFS was found corrupt and needs to be repaired.\n";
+    assert_eq!(fsck_hfs_status(Some(8), bad), CheckStatus::Problems);
+}
