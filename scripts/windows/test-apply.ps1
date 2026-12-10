@@ -114,6 +114,24 @@ function Part([long]$Offset) { Parts | Where-Object { $_.Offset -eq $Offset } }
 function PartId($p) { if ($p) { "Harddisk${n}Partition$($p.PartitionNumber)" } else { '' } }
 function Vol($p) { $p | Get-Volume -ErrorAction SilentlyContinue }
 function FsOf($p) { [string](Vol $p).FileSystem }
+# The file system once Windows lists the volume again (up to 10 s).
+function FsSoon($p) {
+    for ($i = 0; $i -lt 20; $i++) {
+        $fs = FsOf $p
+        if ($fs) { return $fs }
+        Update-HostStorageCache
+        Start-Sleep -Milliseconds 500
+        $p = Part $p.Offset
+    }
+    return ''
+}
+# Every partition as "offset size type fs", for failure messages.
+function Describe([object[]]$ps) {
+    ($ps | ForEach-Object {
+        $t = if ($_.GptType) { $_.GptType } else { 'MBR 0x{0:X2}' -f [int]$_.MbrType }
+        "$($_.Offset) $($_.Size) $t $(FsOf $_)"
+    }) -join '; '
+}
 function LabelOf($p) { [string](Vol $p).FileSystemLabel }
 function ByLabel([string]$label) { Parts | Where-Object { (LabelOf $_) -eq $label } | Select-Object -First 1 }
 
@@ -199,7 +217,7 @@ Apply "5. New MBR table + NTFS 300 MiB, FAT32 300 MiB, FAT16 100 MiB" @(
     @{ kind = 'createPartition'; disk = $DiskId; offset = 601 * $MiB; size = 100 * $MiB; fs = 'fat16'; name = 'MBR FAT16' }
 )
 Expect ([string](Get-Disk -Number $n).PartitionStyle -eq 'MBR') "the disk is MBR"
-$ps = Parts
+$ps = @(Parts)
 Expect ($ps.Count -eq 3) "three partitions ($($ps.Count))"
 Expect ((FsOf (Part (1 * $MiB))) -eq 'NTFS') "NTFS at 1 MiB"
 Expect ((FsOf (Part (301 * $MiB))) -eq 'FAT32') "FAT32 at 301 MiB"
@@ -211,8 +229,14 @@ Apply "6. New GPT table + exFAT filling the disk" @(
     @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = 2 * $MiB * 1000; fs = 'exfat'; name = 'Whole' }
 )
 Expect ([string](Get-Disk -Number $n).PartitionStyle -eq 'GPT') "the disk is GPT"
-$ps = Parts
-Expect ($ps.Count -eq 1 -and (FsOf $ps[0]) -eq 'exFAT' -and $ps[0].Offset -eq $MiB) "one exFAT partition at 1 MiB (no MSR, no EFI)"
+Update-HostStorageCache
+$ps = @(Parts)
+$seen = Describe $ps
+Expect ($ps.Count -eq 1) "one partition, no MSR, no EFI ($($ps.Count): $seen)"
+$p = $ps | Select-Object -First 1
+Expect ($p -and $p.Offset -eq $MiB -and $p.GptType -eq '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}') "at 1 MiB, basic data type ($seen)"
+$fs = if ($p) { FsSoon $p } else { '' }
+Expect ($fs -eq 'exFAT') "it is exFAT ($fs)"
 
 # ---------------------------------------------------------------- end
 Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
