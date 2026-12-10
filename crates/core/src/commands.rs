@@ -50,7 +50,7 @@
 //! between FAT16 and FAT32 (that would need another partition type): the
 //! limits in `crate::probe::fat_limits` keep the type.
 
-use crate::model::Disk;
+use crate::model::{Disk, Partition};
 use crate::ops::{DiskPreview, NewFs, Operation, RegionContent, SimScheme, TableScheme};
 use crate::table::EntryKind;
 
@@ -1327,3 +1327,56 @@ pub fn ntfs_label(d: &Disk, partition: &str) -> ToolCommand {
 #[cfg(test)]
 #[path = "commands_tests.rs"]
 mod tests;
+
+/// Why `cmd` must not run on `d` because of a locked partition or table
+/// (`Partition::locked`, `Disk::table_locked`), or `None`. `disk-io`
+/// checks every writing command with it, after `ops::plan` refused the
+/// operation already: nothing names a locked partition, replaces a locked
+/// table, or writes a table entry that overlaps a locked partition.
+pub fn locked_conflict(cmd: &ToolCommand, d: &Disk) -> Option<String> {
+    if !cmd.writes {
+        return None;
+    }
+    let locked: Vec<&Partition> = d.partitions.iter().filter(|p| p.locked.is_some()).collect();
+    for a in &cmd.args {
+        let id = device_target(a).unwrap_or(a);
+        if let Some(p) = locked.iter().find(|p| p.id == id) {
+            return Some(format!("{} is locked", p.id));
+        }
+    }
+    if cmd.program != Program::PartitionTable {
+        return None;
+    }
+    let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+    let num = |s: &str| s.parse::<u64>().ok();
+    let extents: Vec<(u64, u64)> = match args[..] {
+        ["new", ..] => {
+            return d
+                .table_locked
+                .as_ref()
+                .map(|why| format!("the partition table of {} is locked: {why}", d.id))
+        }
+        ["add", _, _, start, size, ..] | ["edit", _, _, start, size, _] => {
+            let s = num(start)?;
+            vec![(s, num(size).unwrap_or(1).max(1))]
+        }
+        ["delete", _, _, start] => vec![(num(start)?, 1)],
+        ["move" | "resume", _, _, from, to, len, ..] => {
+            let len = num(len)?.max(1);
+            vec![(num(from)?, len), (num(to)?, len)]
+        }
+        _ => return Some(format!("unknown table command on a disk with locked partitions: {}", cmd.display()))
+            .filter(|_| !locked.is_empty()),
+    };
+    for (start, len) in extents {
+        for p in &locked {
+            let Some(ps) = p.offset else {
+                return Some(format!("{} is locked and its start is unknown", p.id));
+            };
+            if start < ps + p.size && ps < start.saturating_add(len) {
+                return Some(format!("the change at byte {start} overlaps {}, which is locked", p.id));
+            }
+        }
+    }
+    None
+}

@@ -52,6 +52,9 @@ pub fn assess(disk: &Disk) -> Protection {
     let mut reasons = Vec::new();
 
     match disk.location {
+        // On Windows only partitions are locked (`Partition::locked`,
+        // `Disk::table_locked`): internal disks can be changed.
+        Location::Internal if disk.is_windows() => {}
         Location::Internal => reasons.push(ProtectionReason::Internal),
         Location::Unknown => reasons.push(ProtectionReason::LocationUnknown),
         Location::External => {}
@@ -99,6 +102,7 @@ mod tests {
             resize_limits: None,
             details_need_admin: false,
             has_files: None,
+            locked: None,
         }
     }
 
@@ -118,6 +122,7 @@ mod tests {
             block_size: Some(512),
             partitions,
             protection: Protection::default(),
+            table_locked: None,
         }
     }
 
@@ -285,5 +290,19 @@ mod tests {
         d.ejectable = true;
         d.bus = Some("USB".into());
         assert!(assess(&d).is_protected);
+    }
+
+    #[test]
+    fn windows_locks_partitions_not_internal_disks() {
+        // Windows: only what Windows needs is locked, per partition
+        // (`Partition::locked`, set by the Windows platform layer).
+        let mut d = external_disk(vec![]);
+        d.id = "PhysicalDrive1".into();
+        d.device_node = r"\\.\PhysicalDrive1".into();
+        d.location = Location::Internal;
+        assert!(d.is_windows());
+        assert!(!assess(&d).is_protected);
+        d.location = Location::Unknown;
+        assert_eq!(assess(&d).reasons, vec![ProtectionReason::LocationUnknown]);
     }
 }

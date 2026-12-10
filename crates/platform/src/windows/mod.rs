@@ -5,7 +5,7 @@
 //! rights and opens no device.
 //!
 //! Parsing and assembly ([`build_inventory`]) and the protection rules
-//! ([`protection`]) are plain Rust and compile everywhere, so they are
+//! ([`protect`]) are plain Rust and compile everywhere, so they are
 //! unit-tested on every platform; only running PowerShell is Windows-only.
 //!
 //! Identifiers are Windows' own, never renumbered: a disk is
@@ -14,12 +14,12 @@
 //! `\Device\HarddiskN\PartitionM`, "Partition M" in diskpart).
 
 mod assemble;
-mod protect;
+pub mod protect;
 #[cfg(target_os = "windows")]
 mod run;
 
 pub use assemble::{build_inventory, parse_scan, Scan, WinDisk, WinPartition, WinVolume};
-pub use protect::protection;
+pub use protect::protect;
 #[cfg(target_os = "windows")]
 pub use run::discover;
 

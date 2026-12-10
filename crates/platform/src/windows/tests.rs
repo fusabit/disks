@@ -1,6 +1,7 @@
 use fusabit_core::{FsKind, Location, PartitionScheme, ProtectionReason};
 
 use super::*;
+use super::protect;
 
 const SCAN: &str = include_str!("../../tests/fixtures/windows-scan.json");
 
@@ -10,12 +11,6 @@ fn inventory() -> fusabit_core::Inventory {
 
 fn disk(id: &str) -> fusabit_core::Disk {
     inventory().disks.into_iter().find(|d| d.id == id).unwrap()
-}
-
-fn system(what: &str) -> ProtectionReason {
-    ProtectionReason::SystemVolumeMounted {
-        mount_point: what.into(),
-    }
 }
 
 #[test]
@@ -126,41 +121,52 @@ fn schemes_buses_and_images() {
     );
 }
 
+fn locks(d: &fusabit_core::Disk) -> Vec<Option<&str>> {
+    d.partitions.iter().map(|p| p.locked.as_deref()).collect()
+}
+
 #[test]
-fn the_windows_disk_is_protected_for_every_reason() {
+fn the_windows_disk_locks_only_what_windows_needs() {
     let d = disk("PhysicalDrive1");
-    assert!(d.protection.is_protected);
+    // Internal, and Windows runs from it: the disk itself is not locked.
+    assert!(!d.protection.is_protected, "{:?}", d.protection);
     assert_eq!(
-        d.protection.reasons,
-        vec![
-            ProtectionReason::BootDisk,
-            ProtectionReason::Internal,
-            system("System partition Windows starts from"),
-            system("Windows recovery partition"),
+        locks(&d),
+        [
+            Some(protect::NEEDED_TO_START), // Microsoft Reserved
+            Some(protect::RUNS_FROM_IT),    // C:
+            Some(protect::SYSTEM_PARTITION), // EFI it started from
+            Some(protect::NEEDED_TO_START), // recovery
         ]
     );
+    assert_eq!(d.table_locked.as_deref(), Some(protect::TABLE));
 }
 
 #[test]
-fn internal_and_page_file_disks_are_protected() {
+fn page_and_hibernation_files_lock_their_partition_only() {
     let d = disk("PhysicalDrive0");
-    assert_eq!(
-        d.protection.reasons,
-        vec![ProtectionReason::Internal, system("D:\\ (page file)")]
-    );
+    assert!(!d.protection.is_protected);
+    assert_eq!(locks(&d), [Some(protect::PAGE_FILE)]);
+    assert!(d.table_locked.is_some());
+
+    let inv = scan_with(|s| s.hibernation_files.push(r"h:\hiberfil.sys".into()));
+    assert_eq!(locks(usb(&inv)), [Some(protect::HIBERNATION)]);
+    let inv = scan_with(|s| s.page_files.push(r"H:\swapfile.sys".into()));
+    assert_eq!(locks(usb(&inv)), [Some(protect::PAGE_FILE)]);
 }
 
 #[test]
-fn external_disks_and_images_are_not_protected() {
-    for id in [
-        "PhysicalDrive3",
-        "PhysicalDrive4",
-        "PhysicalDrive5",
-        "PhysicalDrive6",
-    ] {
+fn every_other_disk_and_partition_is_free() {
+    for id in ["PhysicalDrive3", "PhysicalDrive4", "PhysicalDrive5", "PhysicalDrive6"] {
         let d = disk(id);
         assert!(!d.protection.is_protected, "{id}: {:?}", d.protection);
+        assert!(locks(&d).iter().all(Option::is_none), "{id}");
+        assert_eq!(d.table_locked, None, "{id}");
     }
+    // An internal data disk too.
+    let inv = scan_with(|s| s.disks[5].bus_type = Some(17.into()));
+    assert_eq!(usb(&inv).location, Location::Internal);
+    assert!(!usb(&inv).protection.is_protected);
 }
 
 fn scan_with(f: impl FnOnce(&mut Scan)) -> fusabit_core::Inventory {
@@ -174,60 +180,38 @@ fn usb(inv: &fusabit_core::Inventory) -> &fusabit_core::Disk {
 }
 
 #[test]
-fn an_external_disk_with_anything_windows_needs_is_protected() {
-    // Windows running from it.
-    let inv = scan_with(|s| s.system_root = Some("H:\\Windows".into()));
-    assert_eq!(
-        usb(&inv).protection.reasons,
-        vec![ProtectionReason::BootDisk]
-    );
-    let inv = scan_with(|s| s.disks[5].is_boot = Some(true));
-    assert_eq!(
-        usb(&inv).protection.reasons,
-        vec![ProtectionReason::BootDisk]
-    );
-    // Another Windows installation on it.
-    let inv = scan_with(|s| s.windows_installs.push("H:\\".into()));
-    assert_eq!(
-        usb(&inv).protection.reasons,
-        vec![system("H:\\ (a Windows installation)")]
-    );
-    // Windows was started from its system partition.
+fn windows_on_an_external_disk_locks_its_partitions() {
+    let inv = scan_with(|s| s.system_root = Some(r"H:\Windows".into()));
+    assert_eq!(locks(usb(&inv)), [Some(protect::RUNS_FROM_IT)]);
+    assert!(usb(&inv).table_locked.is_some());
+    // The system partition Windows started from, on any disk.
     let inv = scan_with(|s| s.partitions.last_mut().unwrap().is_system = Some(true));
-    assert_eq!(
-        usb(&inv).protection.reasons,
-        vec![system("System partition Windows starts from")]
-    );
-    let inv = scan_with(|s| s.disks[5].is_system = Some(true));
-    assert!(usb(&inv).protection.is_protected);
-    // A page file on it.
-    let inv = scan_with(|s| s.page_files.push("h:\\pagefile.sys".into()));
-    assert_eq!(
-        usb(&inv).protection.reasons,
-        vec![system("H:\\ (page file)")]
-    );
-    // A Windows recovery partition on it (MBR type 0x27).
+    assert_eq!(locks(usb(&inv)), [Some(protect::SYSTEM_PARTITION)]);
+}
+
+#[test]
+fn efi_msr_and_recovery_lock_only_on_the_windows_disk() {
+    // macOS puts an EFI partition on every GPT stick: free.
+    let d = disk("PhysicalDrive3");
+    assert_eq!(d.partitions[0].fs, FsKind::EfiSystem);
+    assert_eq!(d.partitions[0].locked, None);
+    // A recovery partition on another disk: free too.
     let inv = scan_with(|s| {
         let p = s.partitions.last_mut().unwrap();
         p.gpt_type = None;
         p.mbr_type = Some(0x27);
     });
-    assert_eq!(
-        usb(&inv).protection.reasons,
-        vec![system("Windows recovery partition")]
-    );
+    assert_eq!(locks(usb(&inv)), [None]);
 }
 
 #[test]
-fn an_efi_partition_alone_does_not_lock_a_usb_stick() {
-    // macOS puts one on every GPT disk it erases.
-    let d = disk("PhysicalDrive3");
-    assert_eq!(d.partitions[0].fs, FsKind::EfiSystem);
-    assert!(!d.protection.is_protected);
+fn a_boot_disk_without_a_known_windows_partition_is_locked_whole() {
+    let inv = scan_with(|s| s.disks[5].is_boot = Some(true));
+    assert_eq!(usb(&inv).protection.reasons, vec![ProtectionReason::BootDisk]);
 }
 
 #[test]
-fn unknown_or_virtual_buses_are_protected() {
+fn unknown_buses_are_locked_and_virtual_disks_are_internal() {
     let inv = scan_with(|s| s.disks[5].bus_type = None);
     assert_eq!(
         usb(&inv).protection.reasons,
@@ -238,7 +222,6 @@ fn unknown_or_virtual_buses_are_protected() {
     // A Hyper-V or Storage Spaces disk is not an image file.
     let inv = scan_with(|s| s.disks[5].bus_type = Some(14.into()));
     assert_eq!(usb(&inv).location, Location::Internal);
-    assert!(usb(&inv).protection.is_protected);
     assert_ne!(usb(&inv).bus.as_deref(), Some("Disk Image"));
 }
 
@@ -253,7 +236,7 @@ fn single_values_and_odd_drive_letters_are_accepted() {
     let inv = build_inventory(&scan);
     assert_eq!(inv.disks.len(), 1);
     assert_eq!(inv.disks[0].partitions[0].mount_point, None);
-    assert!(scan.windows_installs.is_empty());
+    assert!(scan.hibernation_files.is_empty());
 }
 
 #[test]

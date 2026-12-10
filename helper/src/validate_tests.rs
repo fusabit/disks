@@ -29,6 +29,7 @@ fn part(id: &str, offset: u64, size: u64) -> Partition {
         resize_limits: None,
         details_need_admin: false,
         has_files: None,
+        locked: None,
     }
 }
 
@@ -49,6 +50,7 @@ fn usb(id: &str) -> Disk {
         block_size: Some(512),
         partitions: vec![part(&format!("{id}s1"), 1_048_576, GB)],
         protection: Protection::default(),
+        table_locked: None,
     };
     d.protection = assess(&d);
     d

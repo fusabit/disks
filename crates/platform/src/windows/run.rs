@@ -13,7 +13,8 @@ use super::{build_inventory, parse_scan, Error};
 /// No console window flashes up while PowerShell runs.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Only `Get-CimInstance` (reading) and `Test-Path`; the output is one JSON
+/// Only `Get-CimInstance` (reading) and `Test-Path` (page, swap and
+/// hibernation files); the output is one JSON
 /// object (`assemble::Scan`).
 const SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
@@ -27,16 +28,21 @@ $vols = @(Get-CimInstance -Namespace $ns -ClassName MSFT_Volume |
   Select-Object @{n='DriveLetter';e={[string]$_.DriveLetter}},Path,FileSystem,FileSystemLabel,Size,SizeRemaining,AllocationUnitSize)
 $pf = @()
 try { $pf = @(Get-CimInstance -ClassName Win32_PageFileUsage | ForEach-Object { $_.Name }) } catch {}
-$win = @()
+$hib = @()
 foreach ($v in $vols) {
   $l = $v.DriveLetter
   if ($l -and $l -match '^[A-Za-z]$') {
-    try { if (Test-Path -LiteralPath ($l + ':\Windows\System32\ntoskrnl.exe')) { $win += ($l + ':\') } } catch {}
+    try {
+      if (Test-Path -LiteralPath ($l + ':\hiberfil.sys')) { $hib += ($l + ':\hiberfil.sys') }
+      foreach ($f in 'pagefile.sys', 'swapfile.sys') {
+        if (Test-Path -LiteralPath ($l + ':\' + $f)) { $pf += ($l + ':\' + $f) }
+      }
+    } catch {}
   }
 }
 [pscustomobject]@{
   disks = $disks; partitions = $parts; volumes = $vols
-  pageFiles = $pf; windowsInstalls = $win; systemRoot = $env:SystemRoot
+  pageFiles = $pf; hibernationFiles = $hib; systemRoot = $env:SystemRoot
 } | ConvertTo-Json -Depth 4 -Compress
 "#;
 

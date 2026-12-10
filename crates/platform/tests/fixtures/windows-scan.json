@@ -30,6 +30,6 @@
     {"DriveLetter": "H", "Path": "\\\\?\\Volume{77777777-2222-3333-4444-555555555555}\\", "FileSystem": "NTFS", "FileSystemLabel": "Portable", "Size": 500106809344, "SizeRemaining": 400000000000, "AllocationUnitSize": 4096}
   ],
   "pageFiles": "D:\\pagefile.sys",
-  "windowsInstalls": ["C:\\"],
+  "hibernationFiles": ["C:\\hiberfil.sys"],
   "systemRoot": "C:\\Windows"
 }

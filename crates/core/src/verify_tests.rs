@@ -25,6 +25,7 @@ fn part(id: &str, offset: u64, size: u64, ty: &str, fs: FsKind) -> Partition {
         resize_limits: None,
         details_need_admin: false,
         has_files: None,
+        locked: None,
     }
 }
 
@@ -44,6 +45,7 @@ fn disk(scheme: PartitionScheme, parts: Vec<Partition>) -> Disk {
         block_size: Some(512),
         partitions: parts,
         protection: Protection::default(),
+        table_locked: None,
     };
     d.protection = assess(&d);
     d

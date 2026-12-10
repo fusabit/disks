@@ -1433,6 +1433,7 @@ mod tests {
             block_size: block,
             partitions: vec![],
             protection: fusabit_core::Protection::default(),
+            table_locked: None,
         }
     }
 

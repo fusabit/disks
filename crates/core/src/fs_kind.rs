@@ -363,6 +363,7 @@ mod tests {
             resize_limits: None,
             details_need_admin: false,
             has_files: None,
+            locked: None,
         };
         assert_eq!(
             partition_display_name(&part(Exfat, Some("BACKUP"))),

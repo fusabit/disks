@@ -76,6 +76,8 @@ export interface Partition {
   /** Whether its file system holds files of its own (system folders such
    *  as .fseventsd don't count); null = unknown. */
   hasFiles: boolean | null;
+  /** Why it must never be changed (Windows: what Windows needs); absent otherwise. */
+  locked?: string;
 }
 
 export interface Disk {
@@ -94,6 +96,8 @@ export interface Disk {
   blockSize: number | null;
   partitions: Partition[];
   protection: Protection;
+  /** Why its partition table must never be replaced (Windows); absent otherwise. */
+  tableLocked?: string;
 }
 
 export interface Inventory {

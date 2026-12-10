@@ -28,6 +28,7 @@ fn part(id: &str, offset: u64, size: u64, fs: FsKind, name: &str) -> Partition {
         resize_limits: None,
         details_need_admin: false,
         has_files: None,
+        locked: None,
     }
 }
 
@@ -79,6 +80,7 @@ pub(crate) fn test_image() -> Disk {
             ),
         ],
         protection: Protection::default(),
+        table_locked: None,
     };
     d.protection = assess(&d);
     d
@@ -1379,6 +1381,7 @@ pub(crate) fn usb_stick() -> Disk {
         block_size: Some(512),
         partitions: vec![ntfs],
         protection: Protection::default(),
+        table_locked: None,
     };
     d.protection = assess(&d);
     d
@@ -2114,4 +2117,109 @@ fn a_partition_that_can_do_nothing_says_why() {
     let info = &plan(&inv(vec![d]), &[], RELEASE).previews[0].resize[2];
     let why = info.unavailable.as_deref().unwrap();
     assert!(why.contains("can't be smaller") && why.contains("no free space next to it"), "{why}");
+}
+
+/// The test image as Windows would lock it: the exFAT partition in the
+/// middle is one Windows needs, so the table is locked too.
+fn locked_image() -> Inventory {
+    let mut d = test_image();
+    d.partitions[1].locked = Some("Windows runs from it".into());
+    d.table_locked = Some("Windows runs from this disk".into());
+    inv(vec![d])
+}
+
+#[test]
+fn locked_partitions_are_never_changed() {
+    let i = locked_image();
+    let p = Policy::from_images_only(None);
+    for op in [
+        delete("disk5s2"),
+        format("disk5s2", NewFs::Exfat, "X"),
+        resize("disk5s2", 400 * MIB),
+        Operation::RenamePartition {
+            disk: "disk5".into(),
+            partition: "disk5s2".into(),
+            offset: None,
+            name: "X".into(),
+        },
+        Operation::Repair {
+            disk: "disk5".into(),
+            partition: Some("disk5s2".into()),
+            offset: None,
+        },
+    ] {
+        let plan = plan(&i, &[op.clone()], p);
+        assert_eq!(
+            err(&plan),
+            "This partition is locked: Windows runs from it.",
+            "{op:?}"
+        );
+    }
+    // No handles: nothing is possible, and it says why.
+    let plan = plan(&i, &[], p);
+    let info = plan.previews[0]
+        .resize
+        .iter()
+        .find(|r| r.partition == "disk5s2")
+        .unwrap();
+    assert!(info.unavailable.as_deref().unwrap().contains("locked"));
+}
+
+#[test]
+fn a_locked_table_is_never_replaced_or_repaired() {
+    let i = locked_image();
+    let p = Policy::from_images_only(None);
+    for op in [
+        new_table(TableScheme::Gpt),
+        new_table(TableScheme::Mbr),
+        Operation::Repair {
+            disk: "disk5".into(),
+            partition: None,
+            offset: None,
+        },
+    ] {
+        let plan = plan(&i, &[op], p);
+        assert!(
+            err(&plan).starts_with("The partition table of this disk can't be replaced or repaired: Windows runs from this disk."),
+            "{}",
+            err(&plan)
+        );
+    }
+}
+
+#[test]
+fn other_partitions_on_a_locked_disk_stay_editable_but_never_overlap() {
+    let i = locked_image();
+    let p = Policy::from_images_only(None);
+    // The FAT32 after it: format, delete, then a new one in the space.
+    let ok = plan(
+        &i,
+        &[
+            format("disk5s3", NewFs::Exfat, "DATA"),
+            delete("disk5s1"),
+            create(20_480, 500 * MIB, NewFs::Exfat, "NEW"),
+        ],
+        p,
+    );
+    assert!(ok.error.is_none(), "{:?}", ok.error);
+    // The freed space before the locked partition ends where it starts.
+    let too_big = plan(
+        &i,
+        &[delete("disk5s1"), create(20_480, 700 * MIB, NewFs::Exfat, "BIG")],
+        p,
+    );
+    assert!(err(&too_big).starts_with("At most"), "{}", err(&too_big));
+    // The partition after it can't move left into it.
+    let moved = plan(
+        &i,
+        &[Operation::ResizePartition {
+            disk: "disk5".into(),
+            partition: "disk5s3".into(),
+            offset: None,
+            size: 399_507_456,
+            new_start: Some(1_000 * MIB),
+        }],
+        p,
+    );
+    assert!(moved.error.is_some());
 }

@@ -247,6 +247,9 @@ pub fn check(cmd: &ToolCommand, disk: &Disk, policy: Policy) -> Result<(), ToolE
         if disk.protection.is_protected {
             return refuse(format!("{} is a protected disk", disk.id));
         }
+        if let Some(why) = fusabit_core::commands::locked_conflict(cmd, disk) {
+            return refuse(why);
+        }
         let image = disk.is_virtual && disk.bus.as_deref() == Some("Disk Image");
         if !image && !policy.allow_physical_writes {
             return refuse(format!(
@@ -410,6 +413,7 @@ mod tests {
             resize_limits: None,
             details_need_admin: false,
             has_files: None,
+            locked: None,
         };
         p.apfs_container = Some(ApfsContainer {
             id: "disk6".into(),
@@ -432,6 +436,7 @@ mod tests {
             block_size: Some(512),
             partitions: vec![p],
             protection: Protection::default(),
+            table_locked: None,
         };
         d.protection = assess(&d);
         d

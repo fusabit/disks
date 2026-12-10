@@ -128,6 +128,7 @@ fn new_partition(
         resize_limits: None,
         details_need_admin: false,
         has_files: None,
+        locked: None,
     };
     p.display_name = partition_display_name(&p);
     p
@@ -263,6 +264,7 @@ pub fn build_inventory(
             block_size: info.and_then(|i| i.device_block_size),
             partitions,
             protection: Protection::default(),
+            table_locked: None,
         };
         disk.protection = assess(&disk);
         disks.push(disk);

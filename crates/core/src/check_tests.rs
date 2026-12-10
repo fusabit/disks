@@ -177,9 +177,11 @@ fn disk(parts: &[(u64, u64)]) -> Disk {
                 resize_limits: None,
                 details_need_admin: false,
                 has_files: None,
+                locked: None,
             })
             .collect(),
         protection: Protection::default(),
+        table_locked: None,
     }
 }
 

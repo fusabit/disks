@@ -190,6 +190,7 @@ mod tests {
             resize_limits: None,
             details_need_admin: true,
             has_files: None,
+            locked: None,
         }
     }
 
@@ -209,6 +210,7 @@ mod tests {
             block_size: Some(512),
             partitions: parts,
             protection: Protection::default(),
+            table_locked: None,
         }
     }
 

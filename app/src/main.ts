@@ -313,6 +313,18 @@ function lockReason(d: Disk): string | null {
   return null;
 }
 
+/** Why `part` can't be changed: its disk's lock, or its own (Windows locks
+ *  the partitions it needs, `Partition.locked`). */
+function partLockReason(d: Disk, part: Partition | undefined): string | null {
+  return lockReason(d) ?? (part?.locked ? `This partition is locked: ${part.locked}.` : null);
+}
+
+/** Why the partition table of `d` can't be replaced (Windows: the disk
+ *  Windows runs from, `Disk.tableLocked`). */
+function tableLockReason(d: Disk): string | null {
+  return lockReason(d) ?? (d.tableLocked ? `The partition table can't be replaced: ${d.tableLocked}.` : null);
+}
+
 /** Checks are read-only, so only protection and loading stop them. */
 function checkLockReason(d: Disk): string | null {
   if (demo) return "Demo data: checks are turned off outside the app.";
@@ -522,20 +534,21 @@ function syncControls(): void {
   const info = live && d ? resizeInfoOf(d, row.key) : null;
   const sup = live && d ? supportsOf(d, row) : null;
   const mounted = !!row && live && mountPointsOf(row.part).length > 0;
+  const canChangePart = canChange && !(live && row.part?.locked);
   void api
     .setMenu({
       undo: !busy && queue.length > 0,
       refresh: !busy,
-      "disk.new-table": canChange,
+      "disk.new-table": !!d && !tableLockReason(d),
       "disk.check": canCheck,
       "disk.eject": !!d && canEject(d) && !ejectLockReason(d),
       "partition.new": canChange && row?.kind === "free" && !previewOf(d!).newPartitionBlocked,
-      "partition.delete": canChange && live,
-      "partition.format": canChange && live && !!sup?.format,
-      "partition.rename": canChange && live && canRename(d, row),
-      "partition.resize": canChange && live && (canOfferResize(info) || (!!info && !!d && !!row.part && !!recreateOf(d, row.part, info))),
+      "partition.delete": canChangePart && live,
+      "partition.format": canChangePart && live && !!sup?.format,
+      "partition.rename": canChangePart && live && canRename(d, row),
+      "partition.resize": canChangePart && live && (canOfferResize(info) || (!!info && !!d && !!row.part && !!recreateOf(d, row.part, info))),
       "partition.check": canCheck && row?.kind === "existing" && !isDeleted(d!, row.key),
-      "partition.mount": canChange && !!row && !!d && canMount(d, row),
+      "partition.mount": canChangePart && !!row && !!d && canMount(d, row),
     }, {
       "partition.mount": mounted ? "Unmount" : "Mount",
       "partition.resize": info?.sizeLabel ?? "Resize/Move…",
@@ -583,7 +596,7 @@ function mountEntry(d: Disk, row: Row, lock: string | null): MenuEntry[] {
 }
 
 function toggleMount(d: Disk, row: Row): void {
-  if (!row.part || lockReason(d)) return;
+  if (!row.part || partLockReason(d, row.part)) return;
   void mountNow({
     disk: d,
     partition: row.part.id,
@@ -667,7 +680,8 @@ function diskMenu(d: Disk): MenuEntry[] {
           "separator" as const,
         ]
       : []),
-    { label: "New Partition Table…", disabled: !!lock, onSelect: () => newTable(d) },
+    { label: "New Partition Table…", disabled: !!tableLockReason(d), onSelect: () => newTable(d) },
+    ...(!lock && tableLockReason(d) ? [{ note: tableLockReason(d)! }] : []),
     { label: "Check Disk for Errors", disabled: !!checkLock, onSelect: () => check(d, null) },
     ...(canEject(d)
       ? [
@@ -722,6 +736,7 @@ function rowMenu(d: Disk, row: Row): MenuEntry[] {
       const info = resizeInfoOf(d, row.key);
       const sup = supportsOf(d, row);
       const part = d.partitions.find((p) => p.id === row.key);
+      const lock = partLockReason(d, part);
       // Only what the file system supports is shown (core's `supported`);
       // what it supports but can't do now is shown disabled, with why.
       const sizeAction = info?.sizeAction ?? null;
@@ -765,7 +780,7 @@ function rowMenu(d: Disk, row: Row): MenuEntry[] {
   return [
     ...entries,
     "separator",
-    { label: "New Partition Table…", disabled: !!lock, onSelect: () => newTable(d) },
+    { label: "New Partition Table…", disabled: !!tableLockReason(d), onSelect: () => newTable(d) },
     { label: "Check Disk for Errors", disabled: !!checkLock, onSelect: () => check(d, null) },
   ];
 }
@@ -790,7 +805,7 @@ function isDoubleClick(e: Event): boolean {
  *  partitions, or on queued new or deleted ones. Only opens the dialog;
  *  nothing is queued until Add to Queue. */
 function onRowDoubleClick(d: Disk, row: Row): void {
-  if (lockReason(d)) return;
+  if (lockReason(d) || (row.kind === "existing" && row.part?.locked)) return;
   if (row.kind === "free") {
     if (!previewOf(d).newPartitionBlocked) newPartition(d, row);
   } else if (row.kind === "existing" && supportsOf(d, row)?.format) {
@@ -801,7 +816,7 @@ function onRowDoubleClick(d: Disk, row: Row): void {
 // ---------------------------------------------------------------- actions
 
 function newTable(d: Disk): void {
-  if (lockReason(d)) return;
+  if (tableLockReason(d)) return;
   const count = rowsOf(d).filter((r) => r.kind === "existing" || r.kind === "new").length;
   newTableDialog(d, count, (scheme) => enqueue({ kind: "newPartitionTable", disk: d.id, scheme }, firstFree(d.id)));
 }
@@ -818,7 +833,7 @@ function newPartition(d: Disk, row: Row): void {
 }
 
 function formatPartition(d: Disk, row: Row): void {
-  if (lockReason(d) || !row.part) return;
+  if (partLockReason(d, row.part) || !row.part) return;
   const part = row.part;
   formatDialog({
     disk: d,
@@ -834,7 +849,7 @@ function formatPartition(d: Disk, row: Row): void {
  *  not known yet) gets a name that suits ext and NTFS alike; the helper
  *  checks it against the real file system at Apply. */
 function renamePartition(d: Disk, row: Row): void {
-  if (lockReason(d) || !row.part || !canRename(d, row)) return;
+  if (partLockReason(d, row.part) || !row.part || !canRename(d, row)) return;
   const part = row.part;
   renameDialog({
     disk: d,
@@ -878,7 +893,7 @@ async function queueResize(d: Disk, part: Partition, size: number, start?: numbe
 }
 
 function resizePartition(d: Disk, row: Row): void {
-  if (lockReason(d) || !row.part) return;
+  if (partLockReason(d, row.part) || !row.part) return;
   const part = row.part;
   const info = resizeInfoOf(d, part.id);
   if (info && !info.reason && info.unavailable && !recreateOf(d, part, info)) {
@@ -937,7 +952,7 @@ function recreateOf(d: Disk, part: Partition, info: ResizeInfo) {
 }
 
 function deletePartition(d: Disk, id: string): void {
-  if (lockReason(d)) return;
+  if (partLockReason(d, d.partitions.find((p) => p.id === id))) return;
   const part = d.partitions.find((p) => p.id === id);
   void enqueue({ kind: "deletePartition", disk: d.id, partition: id, offset: part?.offset }, (p) => {
     const pv = p.previews.find((x) => x.disk === d.id);
@@ -1577,6 +1592,9 @@ function segment(d: Disk, row: Row, key: string | null): HTMLElement {
       row.renamed ? h("span", { class: "badge" }, "Rename") : null,
       row.resized ? h("span", { class: "badge" }, "Resize") : null,
       mountedBadge(row, "badge mounted"),
+      row.kind === "existing" && row.part?.locked
+        ? attachTooltip(h("span", { class: "badge locked" }, icon("lock", "icon lock"), "Locked"), `Locked: ${row.part.locked}.`)
+        : null,
     ),
     h("span", { class: "seg-size" }, ...sizeLine(row.size, row.kind === "free" ? "" : row.name)),
     mountedIcon(row),

@@ -962,6 +962,9 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
         .iter()
         .find(|p| p.id == id)
         .ok_or_else(|| format!("{id} is not on this disk."))?;
+    if let Some(why) = &p.locked {
+        return Err(locked_text(why));
+    }
     let idx = sim
         .existing(id)
         .ok_or("This partition is removed by an earlier change.")?;
@@ -1266,10 +1269,13 @@ pub fn max_new_partition_size(free_region_size: u64) -> u64 {
     (free_region_size.saturating_sub(MIB) / MIB) * MIB
 }
 
-fn protection_text(reasons: &[ProtectionReason]) -> String {
+fn protection_text(reasons: &[ProtectionReason], windows: bool) -> String {
     let why = match reasons.first() {
         Some(ProtectionReason::BootDisk) => "your Mac is running from it",
         Some(ProtectionReason::Internal) => "it is an internal disk",
+        Some(ProtectionReason::LocationUnknown) if windows => {
+            "Windows did not say how it is connected"
+        }
         Some(ProtectionReason::LocationUnknown) => {
             "macOS did not say whether it is internal or external"
         }
@@ -1311,12 +1317,48 @@ fn check_disk(d: &Disk, inv: &Inventory, policy: Policy) -> Result<(), String> {
         return Err("Disk details are still loading. Try again in a moment.".into());
     }
     if d.protection.is_protected {
-        return Err(protection_text(&d.protection.reasons));
+        return Err(protection_text(&d.protection.reasons, d.is_windows()));
     }
     if !d.is_virtual && !policy.allow_physical_writes {
         return Err("Only disk images can be changed while FUSABIT_IMAGES_ONLY=1 is set.".into());
     }
     Ok(())
+}
+
+/// Why a locked partition can't be changed, as the UI and the helper say it.
+pub fn locked_text(why: &str) -> String {
+    format!("This partition is locked: {why}.")
+}
+
+/// Locked partitions and tables (`Partition::locked`, `Disk::table_locked`):
+/// nothing may replace the table or change a locked partition. Nothing can
+/// overlap one either: it stays an existing region of the preview, so new,
+/// grown and moved partitions only ever use free space around it.
+fn check_locks(op: &Operation, d: &Disk) -> Result<(), String> {
+    let table = || {
+        d.table_locked
+            .as_deref()
+            .map_or(Ok(()), |why| Err(format!("The partition table of this disk can't be replaced or repaired: {why}.")))
+    };
+    let part = |id: &str| {
+        d.partitions
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.locked.as_deref())
+            .map_or(Ok(()), |why| Err(locked_text(why)))
+    };
+    match op {
+        Operation::NewPartitionTable { .. } | Operation::Repair { partition: None, .. } => table(),
+        Operation::CreatePartition { .. } => Ok(()),
+        Operation::DeletePartition { partition, .. }
+        | Operation::FormatPartition { partition, .. }
+        | Operation::RenamePartition { partition, .. }
+        | Operation::ResizePartition { partition, .. }
+        | Operation::Repair {
+            partition: Some(partition),
+            ..
+        } => part(partition),
+    }
 }
 
 /// Apply one operation to the simulated disk. Returns the plain-language
@@ -1808,7 +1850,7 @@ pub fn plan(inv: &Inventory, ops: &[Operation], policy: Policy) -> Plan {
             error = fail(format!("{} is no longer connected.", op.disk()));
             break;
         };
-        if let Err(m) = check_disk(d, inv, policy) {
+        if let Err(m) = check_disk(d, inv, policy).and_then(|()| check_locks(op, d)) {
             error = fail(m);
             break;
         }

@@ -7,7 +7,7 @@ use fusabit_core::{
     partition_display_name, Disk, FsKind, Inventory, Location, Partition, PartitionScheme,
 };
 
-use super::{protection, Error};
+use super::{protect::protect, Error};
 
 /// One scan as `run.rs` prints it (JSON, PowerShell's property names).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -22,9 +22,9 @@ pub struct Scan {
     /// Page files in use, e.g. `C:\pagefile.sys`.
     #[serde(default)]
     pub page_files: Vec<String>,
-    /// Mounted volumes holding a Windows installation (`D:\`).
+    /// Hibernation files found (`C:\hiberfil.sys`).
     #[serde(default)]
-    pub windows_installs: Vec<String>,
+    pub hibernation_files: Vec<String>,
     /// `%SystemRoot%`, e.g. `C:\Windows`.
     #[serde(default)]
     pub system_root: Option<String>,
@@ -109,7 +109,7 @@ pub fn parse_scan(json: &str) -> Result<Scan, Error> {
             "partitions",
             "volumes",
             "pageFiles",
-            "windowsInstalls",
+            "hibernationFiles",
         ] {
             if let Some(x) = map.get_mut(key) {
                 match x {
@@ -274,7 +274,7 @@ pub(crate) fn is_windows_recovery(p: &WinPartition) -> bool {
         || p.mbr_type == Some(MBR_WINDOWS_RECOVERY)
 }
 
-fn is_reserved(p: &WinPartition) -> bool {
+pub(crate) fn is_reserved(p: &WinPartition) -> bool {
     p.gpt_type.as_deref().map(guid).as_deref() == Some(GPT_MSR)
 }
 
@@ -349,6 +349,7 @@ fn partition(scan: &Scan, p: &WinPartition) -> Partition {
             && !matches!(fs, FsKind::EfiSystem | FsKind::Recovery)
             && !is_reserved(p),
         has_files: None,
+        locked: None,
     };
     part.display_name = partition_display_name(&part);
     part
@@ -408,8 +409,9 @@ fn disk(scan: &Scan, d: &WinDisk) -> Disk {
         block_size: d.logical_sector_size.filter(|&s| s > 0),
         partitions: parts.iter().map(|p| partition(scan, p)).collect(),
         protection: Default::default(),
+        table_locked: None,
     };
-    disk.protection = protection(&disk, d, &parts, scan);
+    protect(&mut disk, d, &parts, scan);
     disk
 }
 

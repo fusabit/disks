@@ -22,6 +22,7 @@ fn disk() -> Disk {
         resize_limits: None,
         details_need_admin: false,
         has_files: None,
+        locked: None,
     };
     let mut apfs = p("disk5s1", 20_480, 600_000_000, "APFS container");
     apfs.apfs_container = Some(ApfsContainer {
@@ -45,6 +46,7 @@ fn disk() -> Disk {
         block_size: Some(512),
         partitions: vec![apfs, p("disk5s2", 600_020_480, 500_000_000, "Test exFAT")],
         protection: Protection::default(),
+        table_locked: None,
     }
 }
 
@@ -725,4 +727,49 @@ fn eject_detaches_the_whole_disk_never_forced_never_internal() {
     let mut internal = d.clone();
     internal.location = crate::Location::Internal;
     assert!(eject_disk(&internal).is_err());
+}
+
+#[test]
+fn nothing_writes_to_a_locked_partition_or_table() {
+    let mut d = disk();
+    d.partitions[1].locked = Some("Windows runs from it".into());
+    d.table_locked = Some("Windows runs from this disk".into());
+    let cmd = |program, args: &[&str], writes| ToolCommand {
+        program,
+        args: args.iter().map(|s| s.to_string()).collect(),
+        stdin: None,
+        disk: "disk5".into(),
+        writes,
+        optional: false,
+        ok_exit: &[0],
+    };
+    let t = Program::PartitionTable;
+    let refused = [
+        cmd(Program::Diskutil, &["eraseVolume", "ExFAT", "X", "disk5s2"], true),
+        cmd(Program::Bundled(FsTool::Mkntfs), &["-Q", "/dev/disk5s2"], true),
+        cmd(t, &["new", "disk5", "GPT"], true),
+        cmd(t, &["delete", "disk5", "GPT", "600020480"], true),
+        cmd(t, &["edit", "disk5", "GPT", "600020480", "1000", "-"], true),
+        // Overlaps: an entry growing into it, a move onto it.
+        cmd(t, &["edit", "disk5", "GPT", "20480", "700000000", "-"], true),
+        cmd(t, &["add", "disk5", "GPT", "1000000000", "200000000", "exfat", "X"], true),
+        cmd(t, &["move", "disk5", "GPT", "20480", "500000000", "600000000", "-"], true),
+    ];
+    for c in &refused {
+        assert!(locked_conflict(c, &d).is_some(), "{}", c.display());
+    }
+    let allowed = [
+        // Reading it is fine; the APFS partition before it is not locked.
+        cmd(Program::Diskutil, &["verifyVolume", "disk5s2"], false),
+        cmd(Program::Diskutil, &["eraseVolume", "ExFAT", "X", "disk5s1"], true),
+        cmd(t, &["edit", "disk5", "GPT", "20480", "500000000", "-"], true),
+        cmd(t, &["delete", "disk5", "GPT", "20480"], true),
+        cmd(t, &["add", "disk5", "GPT", "1100020480", "200000000", "exfat", "X"], true),
+    ];
+    for c in &allowed {
+        assert_eq!(locked_conflict(c, &d), None, "{}", c.display());
+    }
+    // Without locks (every Mac disk), nothing changes.
+    assert_eq!(locked_conflict(&refused[2], &disk()), None);
+    assert_eq!(locked_conflict(&refused[0], &disk()), None);
 }

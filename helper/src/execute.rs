@@ -1219,6 +1219,7 @@ mod tests {
             block_size: Some(512),
             partitions: vec![],
             protection: Protection::default(),
+            table_locked: None,
         }
     }
 

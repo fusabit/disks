@@ -74,6 +74,12 @@ pub struct Disk {
     pub partitions: Vec<Partition>,
     /// Whether this disk must be refused for changes, and why.
     pub protection: Protection,
+    /// Why its partition table must never be replaced (and the partition
+    /// map not repaired), when the disk itself is not protected but holds
+    /// locked partitions (Windows: the disk Windows runs from). Always
+    /// `None` on macOS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_locked: Option<String>,
 }
 
 /// One entry of a partition table.
@@ -122,6 +128,13 @@ pub struct Partition {
     /// not count). `None`: unknown. Only a partition known to have none is
     /// offered "Recreate empty".
     pub has_files: Option<bool>,
+    /// Why this partition must never be changed, when it must not (Windows:
+    /// the partition Windows runs from and those it needs to start, see
+    /// `platform::windows::protection`). Nothing may delete, format,
+    /// rename, repair, resize or move it, and nothing may overlap it.
+    /// Always `None` on macOS, where whole disks are protected instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<String>,
 }
 
 /// What the OS says about resizing a partition, in bytes.
@@ -217,6 +230,12 @@ impl ApfsContainer {
 }
 
 impl Disk {
+    /// A disk Windows reports (`\\.\PhysicalDriveN`). Windows protects
+    /// partitions, not whole internal disks (`safety::assess`).
+    pub fn is_windows(&self) -> bool {
+        self.device_node.starts_with(r"\\.\")
+    }
+
     /// All mount points on this disk, including volumes inside APFS
     /// containers stored on its partitions.
     pub fn mount_points(&self) -> impl Iterator<Item = &str> {
@@ -260,6 +279,7 @@ mod tests {
             resize_limits: None,
             details_need_admin: false,
             has_files: None,
+            locked: None,
         }
     }
 
@@ -279,6 +299,7 @@ mod tests {
             block_size: Some(512),
             partitions,
             protection: Protection::default(),
+            table_locked: None,
         }
     }
 
