@@ -17,6 +17,16 @@
 // the file checks differ (`files.rs`: modes and owners; `files_windows.rs`:
 // the folder's ACL and owner, no reparse points), and mounting and
 // ejecting (`release.rs`) is macOS only so far.
+/// "0.1.0 (build 2ae6822abcde)": the helper's version and the commit it
+/// was built from (`build.rs`), printed and logged at the start of every
+/// run.
+pub const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (build ",
+    env!("FUSABIT_BUILD"),
+    ")"
+);
+
 pub mod execute;
 #[cfg(unix)]
 pub mod files;

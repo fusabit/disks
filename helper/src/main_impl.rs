@@ -63,9 +63,16 @@ fn elevated() -> bool {
 
 static ROOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-const USAGE: &str = "usage: fusabit-helper --request <file> --events <file>";
+const USAGE: &str = "usage: fusabit-helper --request <file> --events <file> | --version";
 
 pub fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let version = fusabit_helper::VERSION;
+    // Before anything else (no log, no checks): which helper this is.
+    if args == ["--version"] {
+        println!("fusabit-helper {version}");
+        return ExitCode::SUCCESS;
+    }
     // Authorization Services starts tools with only the effective user id
     // set to root; make the real one root too, so every tool we start
     // (diskutil, mke2fs, ...) sees a plain root process.
@@ -86,9 +93,10 @@ pub fn main() -> ExitCode {
     let (uid, euid) = (u32::from(!root), u32::from(!root));
     ROOT.store(root, std::sync::atomic::Ordering::Relaxed);
     let mut log = Log::open(log::path(root, std::env::var("HOME").ok().as_deref()));
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // First on stdout and in the log: which helper this run is.
+    println!("fusabit-helper {version}");
     log.line(&format!(
-        "start: uid {uid}, euid {euid}, arguments {args:?}"
+        "start: fusabit-helper {version}, uid {uid}, euid {euid}, arguments {args:?}"
     ));
 
     let code = run(&args, uid, &mut log);

@@ -36,3 +36,67 @@ fn windows_scripts_are_plain_ascii() {
         }
     }
 }
+
+/// Every Windows script is valid Windows PowerShell (parsed by the real
+/// parser; nothing runs). Windows only.
+#[test]
+#[cfg(windows)]
+fn windows_scripts_parse() {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let ps = Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/windows");
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        if !e.file_name().to_string_lossy().ends_with(".ps1") {
+            continue;
+        }
+        let check = r#"
+$t = $null; $e = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile($env:FUSABIT_SCRIPT, [ref]$t, [ref]$e)
+if ($e.Count) { $e | ForEach-Object { "$($_.Extent.StartLineNumber): $($_.Message)" }; exit 1 }
+"#;
+        let out = std::process::Command::new(&ps)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                check,
+            ])
+            .env("FUSABIT_SCRIPT", e.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            e.path().display(),
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+/// The test VHD's setup opens no Explorer window: automount is off while
+/// it partitions, no partition gets a letter before it is formatted, and
+/// test-apply asks for none at all.
+#[test]
+fn test_vhd_setup_gives_no_letter_before_formatting() {
+    let make = script("make-test-vhd.ps1").replace("\r\n", "\n");
+    assert!(make.contains("Set-Automount $false"));
+    assert!(make.contains("finally {\n    if ($automount) { Set-Automount $true }"));
+    for line in make.lines().filter(|l| l.contains("New-Partition")) {
+        assert!(line.contains("-AssignDriveLetter:$false"), "{line}");
+    }
+    assert!(
+        !make.contains("| Format-Volume"),
+        "formats only through Format-Quietly"
+    );
+    let letters = make
+        .find("Add-PartitionAccessPath -AssignDriveLetter")
+        .unwrap();
+    assert!(letters > make.find("Set-Automount $true").unwrap());
+    let common = script("test-vhd-common.ps1");
+    assert!(common.contains("[IO.Directory]::Delete($dir, $false)"));
+    assert!(!common.contains("-Recurse"));
+    let apply = script("test-apply.ps1");
+    assert!(apply.contains("make-test-vhd.ps1') -NoLetters"));
+    assert!(apply.contains("& $Helper --version"));
+}

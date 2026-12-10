@@ -13,6 +13,15 @@
 //! - `release` is done here, in-process: its volume is locked and
 //!   dismounted (`win::lock_volumes`), which fails while an app has files
 //!   open on it; nothing is ever forced.
+//! - **Commands that need the volume mount it at a private folder**
+//!   (`Mounted`: format, label, scan, resize). The helper's guard turns
+//!   automount off for the run (`winguard`), and with automount off
+//!   Windows does not mount a volume that appears during the run (a
+//!   partition just made, or moved): `Format-Volume` then fails with
+//!   "Invalid Parameter" or "Failed". A mount folder (never a drive
+//!   letter, so Explorer opens nothing) mounts it for the command:
+//!   `%ProgramData%\Fusabit Disks\Mount\<new GUID>`, removed again at
+//!   the end; the guard removes a folder a crash left from the volume.
 
 use std::process::{Command, Stdio};
 
@@ -33,6 +42,29 @@ function Part {
   $p = @(Get-Partition -DiskNumber $n | Where-Object { $_.Offset -eq $at })
   if ($p.Count -ne 1) { throw "No partition starts at byte $at on disk $n." }
   $p[0]
+}
+# Runs $body with the partition's volume mounted at a new, empty private
+# folder (never a drive letter), then removes that mount point again.
+function Mounted([scriptblock]$body) {
+  if (-not $env:ProgramData) { throw 'ProgramData is not set.' }
+  $top = Join-Path $env:ProgramData 'Fusabit Disks'
+  $base = Join-Path $top 'Mount'
+  [void][IO.Directory]::CreateDirectory($base)
+  foreach ($d in @($top, $base)) {
+    if (([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "$d is a link; refusing to mount a volume there." }
+  }
+  $dir = Join-Path $base ([guid]::NewGuid().ToString())
+  if (Test-Path -LiteralPath $dir) { throw "$dir exists already." }
+  [void][IO.Directory]::CreateDirectory($dir)
+  $mp = "$dir\"
+  try {
+    Add-PartitionAccessPath -InputObject (Part) -AccessPath $mp
+    & $body
+  } finally {
+    try { Remove-PartitionAccessPath -InputObject (Part) -AccessPath $mp -Confirm:$false } catch { [Console]::Error.WriteLine("could not remove the mount folder ${mp}: $_") }
+    # Never recursive: once the mount point is gone the folder is empty.
+    try { [IO.Directory]::Delete($dir, $false) } catch { }
+  }
 }
 function SetType($p, [string]$t) {
   if ($t.StartsWith('{')) {
@@ -57,11 +89,13 @@ else { $p = New-Partition -DiskNumber $n -Offset $at -Size $size -MbrType ([uint
         "format" => {
             r#"
 SetType (Part) (A 5)
-$a = @{ Partition = (Part); FileSystem = (A 3); Confirm = $false }
-$label = A 4
-if ($label -ne '') { $a.NewFileSystemLabel = $label }
-$v = Format-Volume @a
-"formatted: $($v.FileSystem) $($v.FileSystemLabel)"
+$fs = A 3; $label = A 4
+Mounted {
+  $a = @{ Partition = (Part); FileSystem = $fs; Confirm = $false }
+  if ($label -ne '') { $a.NewFileSystemLabel = $label }
+  $v = Format-Volume @a
+  "formatted: $($v.FileSystem) $($v.FileSystemLabel)"
+}
 "#
         }
         "delete" => {
@@ -72,19 +106,21 @@ Remove-Partition -InputObject (Part) -Confirm:$false
         }
         "label" => {
             r#"
-Set-Volume -InputObject (Get-Volume -Partition (Part)) -NewFileSystemLabel (A 3)
+$label = A 3
+Mounted { Set-Volume -InputObject (Get-Volume -Partition (Part)) -NewFileSystemLabel $label }
 "renamed"
 "#
         }
         "resize" => {
             r#"
-Resize-Partition -InputObject (Part) -Size ([uint64](A 3))
+$size = [uint64](A 3)
+Mounted { Resize-Partition -InputObject (Part) -Size $size }
 "resized: $((Part).Size)"
 "#
         }
         "scan" => {
             r#"
-$r = Repair-Volume -InputObject (Get-Volume -Partition (Part)) -Scan
+$r = Mounted { Repair-Volume -InputObject (Get-Volume -Partition (Part)) -Scan }
 "$r"
 if ("$r" -ne 'NoErrorsFound') { exit 1 }
 "#
@@ -250,6 +286,11 @@ mod tests {
             }
         }
         assert!(script("Remove-Item").is_none());
+        // Never a drive letter during Apply (Explorer would open it).
+        for (verb, _) in fusabit_core::commands::windows::VERBS {
+            let s = format!("{PRELUDE}{}", script(verb).unwrap_or(""));
+            assert!(!s.contains("DriveLetter"), "{verb}");
+        }
         // Values only through A <i>: no "$env:" of anything else.
         for (verb, _) in fusabit_core::commands::windows::VERBS {
             let s = format!("{PRELUDE}{}", script(verb).unwrap_or(""));
@@ -257,6 +298,66 @@ mod tests {
             assert!(
                 !s.contains("Invoke-Expression") && !s.contains("iex "),
                 "{verb}"
+            );
+        }
+    }
+
+    /// With automount off (the guard), a volume made during the run is not
+    /// mounted, and Format-Volume fails on it: every verb that works on
+    /// the volume mounts it at a private folder first.
+    #[test]
+    fn verbs_that_use_the_volume_mount_it_at_a_folder_first() {
+        for verb in ["format", "label", "scan", "resize"] {
+            let s = script(verb).unwrap();
+            assert!(s.contains("Mounted {"), "{verb}");
+        }
+        for verb in ["add", "delete"] {
+            assert!(!script(verb).unwrap().contains("Mounted"), "{verb}");
+        }
+        // The format itself and the label run inside the mount.
+        let f = script("format").unwrap();
+        let inside = &f[f.find("Mounted {").unwrap()..];
+        assert!(inside.contains("Format-Volume"));
+        assert!(PRELUDE.contains("Add-PartitionAccessPath -InputObject (Part) -AccessPath $mp"));
+        assert!(PRELUDE.contains("Remove-PartitionAccessPath"));
+        assert!(
+            PRELUDE.contains("[IO.Directory]::Delete($dir, $false)"),
+            "the folder is never removed recursively"
+        );
+        assert!(!PRELUDE.contains("-Recurse"));
+    }
+
+    /// Every script is valid Windows PowerShell (parsed by the real
+    /// parser, nothing run).
+    #[test]
+    fn every_script_parses() {
+        let ps = system_root().join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if !ps.exists() {
+            return;
+        }
+        for (verb, _) in fusabit_core::commands::windows::VERBS {
+            let Some(body) = script(verb) else { continue };
+            let check = r#"
+$t = $null; $e = $null
+[void][System.Management.Automation.Language.Parser]::ParseInput($env:FUSABIT_SCRIPT, [ref]$t, [ref]$e)
+if ($e.Count) { $e | ForEach-Object { "$($_.Extent.StartLineNumber): $($_.Message)" }; exit 1 }
+"#;
+            let out = Command::new(&ps)
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    check,
+                ])
+                .env("FUSABIT_SCRIPT", format!("{PRELUDE}{body}"))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{verb}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
             );
         }
     }

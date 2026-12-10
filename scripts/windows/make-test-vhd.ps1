@@ -21,8 +21,10 @@ With -Mbr (an MBR disk):
   the rest is left unallocated.
 
 The image is scratch\fusabit-test.vhdx (git-ignored). Every step checks
-that the disk it changes is attached from exactly that file. The partitions
-get drive letters unless -NoLetters is given. The VHD stays attached until
+that the disk it changes is attached from exactly that file. Automount is
+off while it partitions, and every partition is formatted before it gets a
+drive letter (so Explorer opens no "format the disk" window); the formatted
+partitions get letters unless -NoLetters is given. The VHD stays attached until
 remove-test-vhd.ps1 (or a restart of Windows).
 
 .EXAMPLE
@@ -64,28 +66,46 @@ $n = [int]$disk.Number
 Assert-TestDisk $n
 
 $style = if ($Mbr) { 'MBR' } else { 'GPT' }
-Write-Host "Partitioning disk $n (the test VHD only, $style)..."
-Initialize-Disk -Number $n -PartitionStyle $style
 
-function Add-Volume([long]$Size, [string]$Fs, [string]$Label, [hashtable]$Type = @{}) {
-    Assert-TestDisk $n
-    $letter = [bool]$Fs -and -not $NoLetters
-    $p = New-Partition -DiskNumber $n -Size $Size -AssignDriveLetter:$letter @Type
-    if ($Fs) {
-        $p | Format-Volume -FileSystem $Fs -NewFileSystemLabel $Label -Confirm:$false | Out-Null
+# No drive letter on anything unformatted, so Explorer opens no window
+# (test-vhd-common.ps1): automount off while partitioning, put back after.
+$automount = Get-AutomountOn
+if ($automount) { Set-Automount $false }
+$made = @()
+try {
+    Write-Host "Partitioning disk $n (the test VHD only, $style)..."
+    Initialize-Disk -Number $n -PartitionStyle $style
+
+    function Add-Volume([long]$Size, [string]$Fs, [string]$Label, [hashtable]$Type = @{}) {
+        Assert-TestDisk $n
+        $p = New-Partition -DiskNumber $n -Size $Size -AssignDriveLetter:$false @Type
+        if ($Fs) {
+            Format-Quietly $p $Fs $Label
+            $script:made += $p
+        }
+        Write-Host ("  partition {0}: {1} {2}" -f $p.PartitionNumber, ($(if ($Fs) { $Fs } else { 'unformatted' })), $Label)
     }
-    Write-Host ("  partition {0}: {1} {2}" -f $p.PartitionNumber, ($(if ($Fs) { $Fs } else { 'unformatted' })), $Label)
+
+    if ($Mbr) {
+        Add-Volume 400MB 'FAT32' 'MBR FAT32'
+        Add-Volume 400MB 'exFAT' 'MBR exFAT'
+        Add-Volume 300MB 'NTFS' 'MBR NTFS'
+    } else {
+        Add-Volume 500MB 'exFAT' 'Test exFAT'
+        Add-Volume 400MB 'FAT32' 'TEST FAT32'
+        Add-Volume 300MB 'NTFS' 'Test NTFS'
+        Add-Volume 300MB '' 'Linux' @{ GptType = '{0fc63daf-8483-4772-8e79-3d69d8477de4}' }
+    }
+} finally {
+    if ($automount) { Set-Automount $true }
 }
 
-if ($Mbr) {
-    Add-Volume 400MB 'FAT32' 'MBR FAT32'
-    Add-Volume 400MB 'exFAT' 'MBR exFAT'
-    Add-Volume 300MB 'NTFS' 'MBR NTFS'
-} else {
-    Add-Volume 500MB 'exFAT' 'Test exFAT'
-    Add-Volume 400MB 'FAT32' 'TEST FAT32'
-    Add-Volume 300MB 'NTFS' 'Test NTFS'
-    Add-Volume 300MB '' 'Linux' @{ GptType = '{0fc63daf-8483-4772-8e79-3d69d8477de4}' }
+# Letters only now, on formatted partitions.
+if (-not $NoLetters) {
+    foreach ($p in $made) {
+        Assert-TestDisk $n
+        Get-Partition -DiskNumber $n -PartitionNumber $p.PartitionNumber | Add-PartitionAccessPath -AssignDriveLetter
+    }
 }
 
 Write-Host ""

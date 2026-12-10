@@ -46,3 +46,42 @@ function Assert-TestDisk([int]$Number) {
         Stop-WithError "disk $Number is a boot or system disk; refusing."
     }
 }
+
+# Explorer opens a window ("You need to format the disk in drive X: before
+# you can use it") for every new partition that gets a drive letter before
+# it is formatted. So the setup turns automount off while it partitions,
+# makes every partition without a letter, formats it through a private
+# mount folder (with automount off a new volume is not mounted, and
+# Format-Volume fails on it), and gives a letter only once it is formatted.
+
+$MountMgrKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\mountmgr'
+
+# Whether Windows gives new volumes drive letters by itself.
+function Get-AutomountOn {
+    $v = (Get-ItemProperty -LiteralPath $MountMgrKey -Name NoAutoMount -ErrorAction SilentlyContinue).NoAutoMount
+    return ($v -ne 1)
+}
+
+function Set-Automount([bool]$On) {
+    $flag = if ($On) { '/E' } else { '/N' }
+    & (Join-Path $env:SystemRoot 'System32\mountvol.exe') $flag | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Host "warning: mountvol $flag failed (exit $LASTEXITCODE)" -ForegroundColor Yellow }
+}
+
+# Formats a partition of the test disk without ever giving it a letter:
+# mounted at a new empty folder in scratch\ for the format, then unmounted.
+function Format-Quietly($Partition, [string]$Fs, [string]$Label) {
+    Assert-TestDisk ([int]$Partition.DiskNumber)
+    $dir = Join-Path $ScratchDir ('mnt-' + [guid]::NewGuid())
+    [void][IO.Directory]::CreateDirectory($dir)
+    $mp = "$dir\"
+    $part = { Get-Partition -DiskNumber $Partition.DiskNumber -PartitionNumber $Partition.PartitionNumber }
+    try {
+        Add-PartitionAccessPath -InputObject (& $part) -AccessPath $mp
+        & $part | Format-Volume -FileSystem $Fs -NewFileSystemLabel $Label -Confirm:$false | Out-Null
+    } finally {
+        Remove-PartitionAccessPath -InputObject (& $part) -AccessPath $mp -Confirm:$false -ErrorAction SilentlyContinue
+        # Never recursive: once the mount point is gone the folder is empty.
+        try { [IO.Directory]::Delete($dir, $false) } catch { }
+    }
+}

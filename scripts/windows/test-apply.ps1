@@ -49,7 +49,10 @@ if (-not (Test-Path -LiteralPath $Helper)) {
 if (Get-TestDisk) {
     Stop-WithError "the test VHD is already attached; run scripts\windows\remove-test-vhd.ps1 first."
 }
-& (Join-Path $PSScriptRoot 'make-test-vhd.ps1')
+# Which helper this run tests (it also says so at the start of every run).
+Write-Host "Helper: $(& $Helper --version)"
+# No letters: nothing for Explorer to open; step 4 gives NTFS one itself.
+& (Join-Path $PSScriptRoot 'make-test-vhd.ps1') -NoLetters
 if ($LASTEXITCODE -ne 0) { exit 1 }
 $n = [int](Get-TestDisk).Number
 Assert-TestDisk $n
