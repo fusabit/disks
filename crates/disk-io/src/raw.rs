@@ -251,11 +251,9 @@ pub fn write_table(
             .ok_or_else(|| ToolError::Refused(format!("{} is not a Windows disk", disk.id)))?;
         let start = match parsed.op {
             TableOp::New => None,
-            TableOp::Move {
-                from,
-                resume: false,
-                ..
-            } => Some(from),
+            // A resumed move: the entry still names `from`, whatever
+            // Windows mounted there meanwhile is held off too.
+            TableOp::Move { from, .. } => Some(from),
             _ => {
                 return Err(ToolError::Refused(format!(
                     "not a table change made this way on Windows: {}",
@@ -445,7 +443,9 @@ pub fn write_table(
                         command,
                         output: format!(
                             "{output}\nThe partition table was not changed: it still points to the old start (byte {from}).{}",
-                            if wrote {
+                            if wrote && cfg!(windows) {
+                                " Data in the area the old and new places share may already be overwritten. The move's progress is recorded on this computer: when the disk is connected again, Resume interrupted move finishes it."
+                            } else if wrote {
                                 " Data in the area the old and new places share may already be overwritten. The move's progress is recorded on this Mac: when the disk is connected again, Resume interrupted move finishes it."
                             } else {
                                 " Nothing was written to the disk."
@@ -1199,6 +1199,11 @@ pub fn has_files(disk: &Disk, partition: &str, size: u64) -> Option<bool> {
 /// Reads the first block of a whole disk (where the MBR lives), read-only,
 /// for the partition-table structure check. Never writes.
 pub fn read_first_block(disk: &Disk) -> std::io::Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        return read_blocks(disk, 0, block(disk).max(512));
+    }
+    #[allow(unreachable_code)]
     let id = disk.id.as_str();
     let whole_disk = id
         .strip_prefix("disk")
@@ -1212,6 +1217,26 @@ pub fn read_first_block(disk: &Disk) -> std::io::Result<Vec<u8>> {
     let f = File::open(format!("/dev/r{id}"))?;
     let mut buf = vec![0u8; block(disk).max(512) as usize];
     f.read_exact_at(&mut buf, 0)?;
+    Ok(buf)
+}
+
+/// Windows: reads `len` bytes at block `lba` of a whole disk, read-only
+/// (whole blocks), for the partition-table structure check. Never writes.
+#[cfg(windows)]
+pub fn read_blocks(disk: &Disk, lba: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    let b = block(disk);
+    let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, why.to_string());
+    if len == 0 || len % b != 0 || len > MAX_AREA_READ {
+        return Err(bad("not whole blocks"));
+    }
+    let at = lba
+        .checked_mul(b)
+        .filter(|&o| o.checked_add(len).is_some_and(|e| e <= disk.size))
+        .ok_or_else(|| bad("beyond the disk"))?;
+    let f = crate::win::open_disk_read(disk)?;
+    same_device(device_geometry(&f), disk).map_err(|e| bad(&e))?;
+    let mut buf = vec![0u8; len as usize];
+    f.read_exact_at(&mut buf, at)?;
     Ok(buf)
 }
 

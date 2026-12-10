@@ -1212,6 +1212,9 @@ pub fn resume_move(
     size: u64,
     fs: crate::FsKind,
 ) -> Result<Vec<ToolCommand>, String> {
+    if d.is_windows() {
+        return windows::resume_move(d, from, to, len, size, fs);
+    }
     let id = d.id.as_str();
     let block = block_of(d);
     let scheme = disk_scheme(d)?;
@@ -1303,6 +1306,9 @@ pub fn mount_partition(disk: &str, partition: &str) -> ToolCommand {
 /// Never forced: an unmount that apps prevent fails, and the caller says
 /// which app.
 pub fn mount_toggle(d: &Disk, partition: &str, mount: bool) -> Result<ToolCommand, String> {
+    if d.is_windows() {
+        return windows::mount_toggle(d, partition, mount);
+    }
     let p = d
         .partitions
         .iter()
@@ -1332,6 +1338,9 @@ pub fn mount_toggle(d: &Disk, partition: &str, mount: bool) -> Result<ToolComman
 /// Never forced: apps that keep a volume busy make it fail, and the caller
 /// says which. Refused for the internal disk.
 pub fn eject_disk(d: &Disk) -> Result<ToolCommand, String> {
+    if d.is_windows() {
+        return windows::eject_disk(d);
+    }
     if d.location == crate::Location::Internal {
         return Err("The internal disk can't be ejected.".into());
     }

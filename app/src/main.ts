@@ -346,14 +346,10 @@ function tableLockReason(d: Disk): string | null {
   return lockReason(d) ?? (d.tableLocked ? `The partition table can't be replaced: ${d.tableLocked}.` : null);
 }
 
-/** What Windows can't do yet (check, mount, eject, resume a move). */
-const NOT_YET_ON_WINDOWS = "Not available in Fusabit Disks for Windows yet.";
-
 /** Checks are read-only, so only protection and loading stop them. */
 function checkLockReason(d: Disk): string | null {
   if (demo) return "Demo data: checks are turned off outside the app.";
   if (readOnly) return READ_ONLY;
-  if (onWindows()) return NOT_YET_ON_WINDOWS;
   if (applying) return "Changes are being applied.";
   if (!inventory || inventory.detailsPending) return "Disk details are still loading.";
   if (d.protection.isProtected) return lockReason(d);
@@ -602,9 +598,9 @@ function supportsOf(d: Disk, row: Row | null): Supported | null {
 
 /** Mount and Unmount apply to partitions as they are now (not to queued
  *  new ones or free space): Unmount whenever it is mounted, Mount for
- *  every file system macOS can mount. */
+ *  every file system the OS can mount (core's `supports.mount`). */
 function canMount(d: Disk, row: Row): boolean {
-  if (onWindows() || row.kind !== "existing" || !row.part) return false;
+  if (row.kind !== "existing" || !row.part) return false;
   return mountPointsOf(row.part).length > 0 || !!supportsOf(d, row)?.mount;
 }
 
@@ -728,9 +724,10 @@ function canEject(d: Disk): boolean {
 function ejectLockReason(d: Disk): string | null {
   if (demo) return "Demo data: changes are turned off outside the app.";
   if (readOnly) return READ_ONLY;
-  if (onWindows()) return NOT_YET_ON_WINDOWS;
   if (applying) return "Changes are being applied.";
   if (d.protection.isProtected) return lockReason(d);
+  const locked = d.partitions.find((p) => p.locked);
+  if (locked) return `This disk can't be ejected: ${locked.locked}.`;
   const n = pendingCount(d.id);
   if (n > 0) return `This disk has ${n} pending change${n === 1 ? "" : "s"}. Apply or discard ${n === 1 ? "it" : "them"} before ejecting.`;
   return null;

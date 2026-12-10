@@ -144,6 +144,94 @@ fn check_each_partition(
     items
 }
 
+/// Windows: one partition's read-only scan (`Repair-Volume -Scan` for
+/// NTFS, chkdsk without changes for FAT and exFAT).
+fn scan_partition_windows(d: &Disk, p: &Partition, policy: Policy) -> check::CheckItem {
+    let cmd = match commands::windows::verify(d, &p.id) {
+        Ok(Some(cmd)) => cmd,
+        Ok(None) => {
+            return check::CheckItem {
+                message: check::NOT_CHECKED_FS_WINDOWS.into(),
+                ..not_checked(p)
+            }
+        }
+        Err(e) => {
+            return check::CheckItem {
+                message: format!("Not checked: {e}"),
+                ..not_checked(p)
+            }
+        }
+    };
+    let (success, output) = match diskio::run(&cmd, d, policy) {
+        Ok(out) => (out.success, out.text()),
+        Err(ToolError::Failed { output, .. }) => (false, output),
+        Err(ToolError::Busy { output, .. }) => {
+            return check::CheckItem {
+                message: check::NOT_CHECKED_BUSY.into(),
+                command: Some(cmd.display()),
+                output,
+                ..not_checked(p)
+            }
+        }
+        Err(ToolError::NeedsAdmin { output, .. }) => {
+            return check::CheckItem {
+                message: check::NOT_CHECKED_PERMISSION.into(),
+                command: Some(cmd.display()),
+                output,
+                ..not_checked(p)
+            }
+        }
+        Err(e) => (false, e.to_string()),
+    };
+    let status = check::scan_status(success, &output);
+    check::CheckItem {
+        name: p.display_name.clone(),
+        partition: Some(p.id.clone()),
+        status,
+        message: check::scan_message(status, &output),
+        command: Some(cmd.display()),
+        output,
+    }
+}
+
+/// Windows has no tool that checks a partition table: our own read-only
+/// structure check (layout; MBR records, or both GPT headers and entry
+/// arrays with their checksums), then every partition Windows can check.
+/// A table can't be repaired on Windows, so none is offered.
+fn check_windows(d: &Disk, policy: Policy) -> Vec<check::CheckItem> {
+    let mut problems = check::layout_problems(d);
+    let block = d.block_size.filter(|&b| b >= 512).unwrap_or(512);
+    let checked = match d.scheme {
+        fusabit_core::PartitionScheme::Mbr => match fusabit_disk_io::raw::read_first_block(d) {
+            Ok(sector0) => {
+                problems.extend(check::mbr_problems(&sector0, d.size / block));
+                "MBR structure and layout"
+            }
+            Err(_) => "layout",
+        },
+        #[cfg(windows)]
+        fusabit_core::PartitionScheme::Gpt => {
+            let mut read = |lba: u64, len: u64| {
+                fusabit_disk_io::raw::read_blocks(d, lba, len).map_err(|e| e.to_string())
+            };
+            problems.extend(check::gpt_problems(&mut read, d.size / block, block));
+            "both GPT headers, entry arrays and layout"
+        }
+        _ => "layout",
+    };
+    let mut items = vec![check::table_item(
+        &problems,
+        &format!("checked by Fusabit Disks: {checked}"),
+    )];
+    items.extend(
+        d.partitions
+            .iter()
+            .filter(|p| p.fs != FsKind::Unallocated)
+            .map(|p| scan_partition_windows(d, p, policy)),
+    );
+    items
+}
+
 /// Checks `d`, or its partition `partition`, for errors (read-only).
 /// Returns the lines to show and whether a repair of the partition map can
 /// be queued.
@@ -152,6 +240,17 @@ pub fn check(
     partition: Option<&str>,
     policy: Policy,
 ) -> Result<(Vec<check::CheckItem>, bool), String> {
+    if d.is_windows() {
+        if let Some(id) = partition {
+            let p = d
+                .partitions
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| format!("{id} is no longer there. Refresh and try again."))?;
+            return Ok((vec![scan_partition_windows(d, p, policy)], false));
+        }
+        return Ok((check_windows(d, policy), false));
+    }
     if let Some(id) = partition {
         let p = d
             .partitions

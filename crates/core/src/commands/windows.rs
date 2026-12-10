@@ -25,6 +25,17 @@
 //!   volume locked and dismounted for the whole copy), then grow if
 //!   larger.
 //!
+//! - repair: the volume released, then `Repair-Volume -OfflineScanAndFix`
+//!   (NTFS) or `chkdsk /f` (FAT, exFAT);
+//! - check (`verify`, read-only, at once): `Repair-Volume -Scan` (NTFS)
+//!   or `chkdsk` without changes (FAT, exFAT); the partition table is
+//!   checked by the helper itself (`check::gpt_problems`, `mbr_problems`);
+//! - mount / unmount (at once): a free drive letter given, or its letters
+//!   and mount folders removed after a lock; eject: every volume released,
+//!   then a disk image detached or a removable disk ejected;
+//! - resume an interrupted move: `fusabit-write-table resume`, a scan,
+//!   and the grow if the move grew it.
+//!
 //! "release" locks the volume (`FSCTL_LOCK_VOLUME`, which fails while any
 //! app has a file open on it: never forced) and dismounts it, inside
 //! `disk-io`.
@@ -41,7 +52,7 @@ pub const GPT_BASIC_DATA: &str = "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}";
 /// arguments each takes after the verb. The first two arguments are
 /// always the disk number and the partition's start in bytes ("all" for
 /// `release` of every volume on the disk).
-pub const VERBS: [(&str, usize); 7] = [
+pub const VERBS: [(&str, usize); 11] = [
     // add <disk> <start> <size> <GPT type|MBR type>
     ("add", 4),
     // format <disk> <start> <NTFS|FAT32|exFAT|FAT> <label> <type>
@@ -56,6 +67,14 @@ pub const VERBS: [(&str, usize); 7] = [
     ("release", 2),
     // scan <disk> <start> (read-only)
     ("scan", 2),
+    // repair <disk> <start> (chkdsk /f, Repair-Volume -OfflineScanAndFix)
+    ("repair", 2),
+    // mount <disk> <start>: a free drive letter (no data changes)
+    ("mount", 2),
+    // unmount <disk> <start>: its drive letters and mount folders removed
+    ("unmount", 2),
+    // eject <disk> all: every volume released, then the disk detached
+    ("eject", 2),
 ];
 
 /// The disk number in `PhysicalDriveN`.
@@ -289,8 +308,165 @@ pub fn for_operation(
             Ok(cmds)
         }
 
-        Operation::Repair { .. } => Err("Repairing is not available on Windows yet.".into()),
+        Operation::Repair {
+            partition: Some(partition),
+            ..
+        } => {
+            let p = d
+                .partitions
+                .iter()
+                .find(|p| p.id == *partition)
+                .ok_or_else(|| format!("{partition} is not on this disk."))?;
+            if !crate::check::can_verify_on_windows(p.fs) {
+                return Err(format!(
+                    "{} partitions can't be repaired on Windows.",
+                    p.fs.label()
+                ));
+            }
+            let s = start_of(d, partition)?.to_string();
+            Ok(vec![
+                storage(id, true, &["release", n, &s]),
+                storage(id, true, &["repair", n, &s]),
+            ])
+        }
+        Operation::Repair {
+            partition: None, ..
+        } => Err(REPAIR_TABLE.into()),
     }
+}
+
+/// Windows has no tool that repairs a partition table.
+pub const REPAIR_TABLE: &str = "Repairing the partition table is not available on Windows.";
+
+fn number_of(d: &Disk) -> Result<String, String> {
+    disk_number(&d.id)
+        .map(|n| n.to_string())
+        .ok_or_else(|| format!("{} is not a Windows disk.", d.id))
+}
+
+/// Read-only check of a partition's file system (`scan`: `Repair-Volume
+/// -Scan` for NTFS, `chkdsk` without changes for FAT and exFAT). Runs at
+/// once; never queued. `None` for file systems Windows can't check.
+pub fn verify(d: &Disk, partition: &str) -> Result<Option<ToolCommand>, String> {
+    let p = d
+        .partitions
+        .iter()
+        .find(|p| p.id == partition)
+        .ok_or_else(|| format!("{partition} is not on this disk."))?;
+    if !crate::check::can_verify_on_windows(p.fs) {
+        return Ok(None);
+    }
+    let n = number_of(d)?;
+    let s = start_of(d, partition)?.to_string();
+    Ok(Some(storage(&d.id, false, &["scan", &n, &s])))
+}
+
+/// Mount (a free drive letter) or unmount (its drive letters and mount
+/// folders removed, after a lock that fails while an app has a file open
+/// on it: never forced) a partition now, outside the queue.
+pub fn mount_toggle(d: &Disk, partition: &str, mount: bool) -> Result<ToolCommand, String> {
+    let p = d
+        .partitions
+        .iter()
+        .find(|p| p.id == partition)
+        .ok_or_else(|| format!("{partition} is not on {}.", d.id))?;
+    if p.fs == FsKind::Unallocated {
+        return Err("Free space can't be mounted.".into());
+    }
+    if mount && p.mount_point.is_none() && !mountable_on_windows(p.fs) {
+        return Err(format!("Windows can't mount {} partitions.", p.fs.label()));
+    }
+    let n = number_of(d)?;
+    let s = start_of(d, partition)?.to_string();
+    let verb = if mount { "mount" } else { "unmount" };
+    Ok(storage(&d.id, true, &[verb, &n, &s]))
+}
+
+/// What Windows mounts itself: NTFS, exFAT and FAT.
+pub fn mountable_on_windows(fs: FsKind) -> bool {
+    matches!(
+        fs,
+        FsKind::Ntfs | FsKind::Exfat | FsKind::Fat32 | FsKind::Fat16 | FsKind::Fat12
+    )
+}
+
+/// Eject a whole disk now, outside the queue: every volume locked and
+/// dismounted (fails while an app has a file open: never forced), then a
+/// disk image detached from its file, or a removable disk ejected like
+/// "Safely remove". Refused for internal disks.
+pub fn eject_disk(d: &Disk) -> Result<ToolCommand, String> {
+    if d.location == crate::Location::Internal && !d.is_virtual && d.image_path.is_none() {
+        return Err("An internal disk can't be ejected.".into());
+    }
+    let n = number_of(d)?;
+    Ok(storage(&d.id, true, &["eject", &n, "all"]))
+}
+
+/// Finishes a move a disconnection interrupted (Windows): the partition
+/// is still listed at `from` (its table entry is moved last). The copy
+/// goes on from its progress record (`fusabit-write-table resume`, the
+/// volume at `from` locked for the whole copy), then the copy is scanned
+/// and, when the move also grew the partition, grown. Only NTFS moves on
+/// Windows.
+pub fn resume_move(
+    d: &Disk,
+    from: u64,
+    to: u64,
+    len: u64,
+    size: u64,
+    fs: FsKind,
+) -> Result<Vec<ToolCommand>, String> {
+    let id = d.id.as_str();
+    let n = number_of(d)?;
+    let block = super::block_of(d);
+    if fs != FsKind::Ntfs {
+        return Err(format!(
+            "A move of {} can't be finished on Windows.",
+            fs.label()
+        ));
+    }
+    if len == 0 || len % block != 0 || size < len {
+        return Err("The interrupted move's record is not valid.".into());
+    }
+    if !d
+        .partitions
+        .iter()
+        .any(|p| p.offset == Some(from) && p.size >= len)
+    {
+        return Err(format!(
+            "{id} has no partition at byte {from} any more: this is not the disk the move was interrupted on, or it was changed since."
+        ));
+    }
+    let scheme = match d.scheme {
+        crate::PartitionScheme::Gpt => "GPT",
+        crate::PartitionScheme::Mbr => "MBR",
+        _ => return Err("This disk has no GPT or MBR partition table.".into()),
+    };
+    let mut cmds = vec![ToolCommand {
+        program: Program::PartitionTable,
+        ..ToolCommand::new(
+            id,
+            true,
+            &[
+                "resume",
+                id,
+                scheme,
+                &from.to_string(),
+                &to.to_string(),
+                &len.to_string(),
+                "ntfs",
+            ],
+        )
+    }];
+    cmds.push(storage(id, false, &["scan", &n, &to.to_string()]));
+    if size > len {
+        cmds.push(storage(
+            id,
+            true,
+            &["resize", &n, &to.to_string(), &size.to_string()],
+        ));
+    }
+    Ok(cmds)
 }
 
 /// The start of the existing partition a Windows command names (every
@@ -303,7 +479,7 @@ pub fn named_start(cmd: &ToolCommand) -> Option<u64> {
         return None;
     }
     match cmd.args.first().map(String::as_str) {
-        Some("add") | None => None,
+        Some("add" | "eject") | None => None,
         Some(_) => cmd.args.get(2).and_then(|a| a.parse().ok()),
     }
 }
@@ -327,6 +503,10 @@ pub fn change(cmd: &ToolCommand, d_label: impl Fn(&str) -> String) -> Option<Str
         ["label", _, s, ""] => format!("removed the name of {}", at(s)),
         ["label", _, s, name] => format!("renamed {} to “{name}”", at(s)),
         ["resize", _, s, len] => format!("resized {} to {}", at(s), size(len)),
+        ["repair", _, s] => format!("repaired the file system of {}", at(s)),
+        ["mount", _, s] => format!("gave {} a drive letter", at(s)),
+        ["unmount", _, s] => format!("removed the drive letter of {}", at(s)),
+        ["eject", n, "all"] => format!("ejected disk {n}"),
         _ => return None,
     })
 }

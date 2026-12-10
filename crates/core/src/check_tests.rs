@@ -253,3 +253,63 @@ fn a_busy_device_is_never_reported_as_damage() {
     );
     assert!(!says_busy(VERIFY_BROKEN));
 }
+
+#[test]
+fn windows_scan_results_are_read_like_chkdsk_means_them() {
+    assert_eq!(scan_status(true, "NoErrorsFound\n"), CheckStatus::Ok);
+    for bad in [
+        "SpotFixNeeded",
+        "FullRepairNeeded",
+        "ScanNeeded",
+        "ErrorsFound",
+    ] {
+        assert_eq!(scan_status(false, bad), CheckStatus::Problems, "{bad}");
+    }
+    assert!(scan_message(CheckStatus::Problems, "FullRepairNeeded").contains("full repair"));
+    // Could not run: never shown as damage.
+    let busy = "Repair-Volume : The process cannot access the file because it is being used by another process.";
+    assert_eq!(scan_status(false, busy), CheckStatus::NotChecked);
+    assert!(scan_message(CheckStatus::NotChecked, busy).contains("in use"));
+    assert_eq!(
+        scan_message(CheckStatus::NotChecked, "Access is denied."),
+        NOT_CHECKED_PERMISSION
+    );
+    assert!(can_verify_on_windows(FsKind::Exfat) && !can_verify_on_windows(FsKind::Ext4));
+}
+
+/// A small, valid GPT on a disk of `blocks` 512-byte blocks.
+fn gpt_disk(blocks: u64) -> Vec<u8> {
+    let t = crate::table::new_table(crate::table::NewScheme::Gpt, blocks, 512, [7; 16]).unwrap();
+    let mut disk = vec![0u8; (blocks * 512) as usize];
+    for (lba, data) in t {
+        let at = (lba * 512) as usize;
+        disk[at..at + data.len()].copy_from_slice(&data);
+    }
+    disk
+}
+
+#[test]
+fn a_valid_gpt_has_no_problems_and_damage_is_named() {
+    let blocks = 8192;
+    let mut disk = gpt_disk(blocks);
+    let read = |d: &Vec<u8>| {
+        let d = d.clone();
+        move |lba: u64, len: u64| -> Result<Vec<u8>, String> {
+            let at = (lba * 512) as usize;
+            d.get(at..at + len as usize)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| "beyond the disk".to_string())
+        }
+    };
+    assert!(gpt_problems(&mut read(&disk), blocks, 512).is_empty());
+    // The primary entry array changed behind the header's back.
+    disk[2 * 512 + 100] ^= 0xFF;
+    let p = gpt_problems(&mut read(&disk), blocks, 512);
+    assert_eq!(p, vec!["The primary GPT entry array's checksum is wrong."]);
+    // A broken header.
+    disk[512 + 20] ^= 0xFF;
+    let p = gpt_problems(&mut read(&disk), blocks, 512);
+    assert!(p[0].starts_with("The GPT header"), "{p:?}");
+    assert!(p[0].ends_with('.'));
+    assert!(!gpt_problems(&mut read(&vec![0u8; 4096]), blocks, 512).is_empty());
+}

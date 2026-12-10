@@ -54,6 +54,25 @@ pub enum Task {
     /// Forget the interrupted move on the one disk in `disks`: its record
     /// is deleted and the move can't be finished any more.
     DiscardMove,
+    /// Mount (`mount`) or unmount one partition of the one disk in
+    /// `disks` now (no data changes; Windows needs administrator rights
+    /// for drive letters). Never forced: in use → [`Event::InUse`].
+    Mount { partition: String, mount: bool },
+    /// Eject the one disk in `disks` now: every volume released, then
+    /// detached (a disk image) or ejected (Windows needs administrator
+    /// rights). Never forced: in use → [`Event::InUse`].
+    Eject,
+}
+
+impl Task {
+    /// A task that changes one disk without operations (mount, eject,
+    /// an interrupted move): checked by `validate_one_disk_change`.
+    pub fn changes_one_disk(&self) -> bool {
+        matches!(
+            self,
+            Task::ResumeMove | Task::DiscardMove | Task::Mount { .. } | Task::Eject
+        )
+    }
 }
 
 /// One request: Apply (the queue, in order, and the whole disks it

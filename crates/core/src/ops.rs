@@ -1452,7 +1452,21 @@ fn check_windows(op: &Operation, d: &Disk) -> Result<(), String> {
     let (fs, size) = match op {
         Operation::CreatePartition { fs, size, .. } => (Some(*fs), Some(*size)),
         Operation::FormatPartition { fs, partition, .. } => (Some(*fs), size_of(partition)),
-        Operation::Repair { .. } => return Err("Repairing is not available on Windows yet.".into()),
+        Operation::Repair {
+            partition: None, ..
+        } => return Err(crate::commands::windows::REPAIR_TABLE.into()),
+        Operation::Repair {
+            partition: Some(p), ..
+        } => {
+            let fs = d.partitions.iter().find(|q| q.id == *p).map(|q| q.fs);
+            if !fs.is_some_and(crate::check::can_verify_on_windows) {
+                return Err(format!(
+                    "{} partitions can't be repaired on Windows.",
+                    fs.unwrap_or(FsKind::Unknown).label()
+                ));
+            }
+            return Ok(());
+        }
         _ => (None, None),
     };
     if let Some(fs) = fs {

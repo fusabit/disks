@@ -103,8 +103,9 @@ pub fn supported(fs: FsKind, unread: bool) -> Supported {
 
 /// What a partition on a Windows disk supports so far: Format (to exFAT,
 /// FAT32, FAT16 or NTFS: `NewFs::WINDOWS`), Rename (what `Set-Volume`
-/// names: NTFS, FAT, exFAT), Resize and Move (NTFS only). Mount, Check
-/// and partitions only administrators can read: not yet.
+/// names: NTFS, FAT, exFAT), Resize and Move (NTFS only), Mount (what
+/// Windows mounts: `commands::windows::mountable_on_windows`) and Check
+/// (`check::can_verify_on_windows`).
 pub fn supported_on_windows(fs: FsKind) -> Supported {
     use FsKind::*;
     Supported {
@@ -112,8 +113,8 @@ pub fn supported_on_windows(fs: FsKind) -> Supported {
         rename: matches!(fs, Ntfs | Exfat | Fat32 | Fat16 | Fat12),
         resize: fs == Ntfs,
         move_: fs == Ntfs,
-        mount: false,
-        check: false,
+        mount: crate::commands::windows::mountable_on_windows(fs),
+        check: crate::check::can_verify_on_windows(fs),
     }
 }
 

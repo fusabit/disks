@@ -43,8 +43,9 @@ function Part {
   if ($p.Count -ne 1) { throw "No partition starts at byte $at on disk $n." }
   $p[0]
 }
-# Runs $body with the partition's volume mounted at a new, empty private
-# folder (never a drive letter), then removes that mount point again.
+# Runs $body (given the folder) with the partition's volume mounted at a
+# new, empty private folder (never a drive letter), then removes that
+# mount point again.
 function Mounted([scriptblock]$body) {
   if (-not $env:ProgramData) { throw 'ProgramData is not set.' }
   $top = Join-Path $env:ProgramData 'Fusabit Disks'
@@ -59,11 +60,33 @@ function Mounted([scriptblock]$body) {
   $mp = "$dir\"
   try {
     Add-PartitionAccessPath -InputObject (Part) -AccessPath $mp
-    & $body
+    & $body $mp
   } finally {
     try { Remove-PartitionAccessPath -InputObject (Part) -AccessPath $mp -Confirm:$false } catch { [Console]::Error.WriteLine("could not remove the mount folder ${mp}: $_") }
     # Never recursive: once the mount point is gone the folder is empty.
     try { [IO.Directory]::Delete($dir, $false) } catch { }
+  }
+}
+# chkdsk.exe of this Windows on the volume mounted at $mp, read-only
+# unless $fix; "NoErrorsFound", "ErrorsFound", or why it could not check.
+function Chkdsk([string]$mp, [bool]$fix) {
+  $exe = Join-Path $env:SystemRoot 'System32\chkdsk.exe'
+  # The volume's own name (\\?\Volume{...}); the mount folder otherwise.
+  $v = @((Part).AccessPaths | Where-Object { $_ -like '\\?\Volume{*' })
+  $target = if ($v.Count) { $v[0] } else { $mp }
+  $a = @($target.TrimEnd('\'))
+  if ($fix) { $a += @('/f', '/x') }
+  # Any question chkdsk asks is answered "no".
+  $out = @('N', 'N', 'N') | & $exe @a 2>&1
+  $code = $LASTEXITCODE
+  $out | ForEach-Object { [Console]::Error.WriteLine("$_") }
+  switch ($code) {
+    0 { 'NoErrorsFound' }
+    1 { if ($fix) { 'NoErrorsFound' } else { 'ErrorsFound' } }
+    # 2: only clean-up (not errors) was done, or left for /f.
+    2 { 'NoErrorsFound' }
+    3 { 'ErrorsFound' }
+    default { "CheckFailed (chkdsk exit $code)" }
   }
 }
 function SetType($p, [string]$t) {
@@ -119,10 +142,40 @@ Mounted { Resize-Partition -InputObject (Part) -Size $size }
 "#
         }
         "scan" => {
+            // NTFS: Windows' online scan; FAT and exFAT: chkdsk without
+            // changes (Repair-Volume -Scan is NTFS only).
             r#"
-$r = Mounted { Repair-Volume -InputObject (Get-Volume -Partition (Part)) -Scan }
+$r = Mounted { param($mp)
+  if ((Get-Volume -Partition (Part)).FileSystem -eq 'NTFS') {
+    Repair-Volume -InputObject (Get-Volume -Partition (Part)) -Scan
+  } else { Chkdsk $mp $false }
+}
 "$r"
 if ("$r" -ne 'NoErrorsFound') { exit 1 }
+"#
+        }
+        "repair" => {
+            // The volume was released (locked, so no app has it open);
+            // NTFS: Repair-Volume -OfflineScanAndFix (chkdsk /f); FAT and
+            // exFAT: chkdsk /f /x.
+            r#"
+$r = Mounted { param($mp)
+  if ((Get-Volume -Partition (Part)).FileSystem -eq 'NTFS') {
+    Repair-Volume -InputObject (Get-Volume -Partition (Part)) -OfflineScanAndFix
+  } else { Chkdsk $mp $true }
+}
+"$r"
+if ("$r" -ne 'NoErrorsFound') { exit 1 }
+"#
+        }
+        "eject-image" => {
+            // Only reached from `eject` for a disk image: detached from
+            // its file, which Windows itself names (never an argument).
+            r#"
+$d = Get-Disk -Number $n
+if ([string]$d.BusType -ne 'File Backed Virtual' -or -not $d.Location) { throw "disk $n is not a disk image" }
+Dismount-DiskImage -ImagePath $d.Location | Out-Null
+"ejected"
 "#
         }
         _ => return None,
@@ -144,9 +197,23 @@ fn needs_admin(text: &str) -> bool {
 /// Runs one checked WinStorage command.
 pub fn run(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolError> {
     let verb = cmd.args.first().map(String::as_str).unwrap_or("");
-    if verb == "release" {
-        return release(cmd, disk);
+    match verb {
+        "release" => return release(cmd, disk),
+        "mount" | "unmount" => return mount(cmd, disk, verb == "mount"),
+        "eject" => return eject(cmd, disk),
+        "eject-image" => {
+            return Err(ToolError::Refused(format!(
+                "unknown command: {}",
+                cmd.display()
+            )))
+        }
+        _ => {}
     }
+    powershell(cmd, verb)
+}
+
+/// Runs the fixed script of `verb` with the command's arguments.
+fn powershell(cmd: &ToolCommand, verb: &str) -> Result<ToolOutput, ToolError> {
     let body = script(verb)
         .ok_or_else(|| ToolError::Refused(format!("unknown command: {}", cmd.display())))?;
     let root = system_root();
@@ -274,14 +341,116 @@ fn release(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolError> {
     }
 }
 
+fn done(text: &str) -> ToolOutput {
+    ToolOutput {
+        success: true,
+        code: Some(0),
+        stdout: text.into(),
+        stderr: String::new(),
+    }
+}
+
+fn in_use(cmd: &ToolCommand, v: &str) -> ToolError {
+    ToolError::Busy {
+        command: cmd.display(),
+        output: format!("{v} is in use: an app has files open on it. Close them and try again."),
+    }
+}
+
+fn lock_error(cmd: &ToolCommand, e: crate::win::LockError) -> ToolError {
+    match e {
+        crate::win::LockError::InUse(v) => in_use(cmd, &v),
+        crate::win::LockError::Other(why) => ToolError::Failed {
+            command: cmd.display(),
+            output: why,
+        },
+    }
+}
+
+/// Mount: the volume gets the first free drive letter (if it has none).
+/// Unmount: it is locked (fails while an app has a file open on it: never
+/// forced) and dismounted, and loses its drive letters and mount folders.
+fn mount(cmd: &ToolCommand, disk: &Disk, on: bool) -> Result<ToolOutput, ToolError> {
+    let n = crate::win::disk_number(disk)
+        .ok_or_else(|| ToolError::Refused(format!("{} is not a Windows disk", disk.id)))?;
+    let start: u64 = cmd
+        .args
+        .get(2)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| ToolError::Refused(format!("bad start: {}", cmd.display())))?;
+    let failed = |why: String| ToolError::Failed {
+        command: cmd.display(),
+        output: why,
+    };
+    let volume = crate::win::volume_at(n, start)
+        .ok_or_else(|| failed("Windows has no volume for this partition.".into()))?;
+    let with_slash = format!("{volume}\\");
+    let paths = crate::winguard::paths_of(&with_slash);
+    if on {
+        if !paths.is_empty() {
+            return Ok(done("already mounted"));
+        }
+        let letter = crate::winguard::free_letter(crate::winguard::letters_in_use())
+            .ok_or_else(|| failed("No drive letter is free.".into()))?;
+        if !crate::winguard::set_path(&letter, &with_slash) {
+            return Err(failed(format!(
+                "Windows did not give it {letter}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        return Ok(done(&format!("mounted at {letter}")));
+    }
+    let held = crate::win::lock_volumes(n, Some(start)).map_err(|e| lock_error(cmd, e))?;
+    let mut left = Vec::new();
+    for p in &paths {
+        if !crate::winguard::remove_path(p) {
+            left.push(p.clone());
+        }
+    }
+    drop(held);
+    if left.is_empty() {
+        Ok(done("unmounted"))
+    } else {
+        Err(failed(format!("Windows kept {}", left.join(", "))))
+    }
+}
+
+/// Every volume of the disk locked and dismounted (fails while an app has
+/// a file open on one: never forced), then let go and the disk ejected at
+/// once: a disk image detached from its file, any other disk through Plug
+/// and Play (which asks every app again and refuses while one uses it).
+fn eject(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolError> {
+    let n = crate::win::disk_number(disk)
+        .ok_or_else(|| ToolError::Refused(format!("{} is not a Windows disk", disk.id)))?;
+    if cmd.args.get(2).map(String::as_str) != Some("all") {
+        return Err(ToolError::Refused(format!("bad eject: {}", cmd.display())));
+    }
+    let held = crate::win::lock_volumes(n, None).map_err(|e| lock_error(cmd, e))?;
+    drop(held);
+    if disk.image_path.is_some() || disk.is_virtual {
+        let mut image = cmd.clone();
+        image.args[0] = "eject-image".into();
+        return powershell(&image, "eject-image");
+    }
+    crate::win::eject_device(n)
+        .map(|()| done("ejected"))
+        .map_err(|why| ToolError::Busy {
+            command: cmd.display(),
+            output: why,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Verbs done here, not by a script.
+    const IN_PROCESS: [&str; 4] = ["release", "mount", "unmount", "eject"];
+
     #[test]
     fn every_verb_has_its_script_and_no_value_is_in_one() {
         for (verb, _) in fusabit_core::commands::windows::VERBS {
-            if verb != "release" {
+            if !IN_PROCESS.contains(&verb) {
                 assert!(script(verb).is_some(), "{verb}");
             }
         }
@@ -307,7 +476,7 @@ mod tests {
     /// the volume mounts it at a private folder first.
     #[test]
     fn verbs_that_use_the_volume_mount_it_at_a_folder_first() {
-        for verb in ["format", "label", "scan", "resize"] {
+        for verb in ["format", "label", "scan", "resize", "repair"] {
             let s = script(verb).unwrap();
             assert!(s.contains("Mounted {"), "{verb}");
         }

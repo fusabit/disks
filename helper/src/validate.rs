@@ -186,8 +186,10 @@ pub fn validate_read<'a>(
 }
 
 /// Checks a request that changes one disk without operations
-/// ([`Task::ResumeMove`], [`Task::DiscardMove`]): one connected disk that
-/// is not protected and, with `FUSABIT_IMAGES_ONLY=1`, a disk image.
+/// ([`Task::ResumeMove`], [`Task::DiscardMove`], [`Task::Mount`],
+/// [`Task::Eject`]): one connected disk that is not protected and, with
+/// `FUSABIT_IMAGES_ONLY=1`, a disk image. Mount: the partition is on it
+/// and not locked; eject: no partition of it is locked.
 pub fn validate_one_disk_change<'a>(
     req: &Request,
     inv: &'a Inventory,
@@ -199,8 +201,8 @@ pub fn validate_one_disk_change<'a>(
             req.version
         ));
     }
-    if !matches!(req.task, Task::ResumeMove | Task::DiscardMove) {
-        return Err("This request is not about an interrupted move.".into());
+    if !req.task.changes_one_disk() {
+        return Err("This request is not a change of one disk without operations.".into());
     }
     if !req.operations.is_empty() {
         return Err("This request has no operations.".into());
@@ -226,6 +228,33 @@ pub fn validate_one_disk_change<'a>(
         return Err(format!(
             "{id} is not a disk image, and FUSABIT_IMAGES_ONLY=1 allows only disk images."
         ));
+    }
+    match &req.task {
+        Task::Mount { partition, .. } => {
+            let p = d
+                .partitions
+                .iter()
+                .find(|p| p.id == *partition)
+                .ok_or_else(|| format!("{partition} is not on {id}."))?;
+            if let Some(why) = &p.locked {
+                return Err(format!(
+                    "{partition} is locked: {why}. Nothing was changed."
+                ));
+            }
+        }
+        Task::Eject => {
+            if let Some(p) = d.partitions.iter().find(|p| p.locked.is_some()) {
+                return Err(format!(
+                    "{id} can't be ejected: {} is locked ({}).",
+                    p.id,
+                    p.locked.as_deref().unwrap_or("")
+                ));
+            }
+            if let Some(why) = &d.table_locked {
+                return Err(format!("{id} can't be ejected: {why}."));
+            }
+        }
+        _ => {}
     }
     Ok(d)
 }

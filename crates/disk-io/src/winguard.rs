@@ -139,7 +139,7 @@ pub fn split_multi(buf: &[u16]) -> Vec<String> {
 }
 
 /// A volume's drive letters and mount folders (`volume` ends with `\`).
-fn paths_of(volume: &str) -> Vec<String> {
+pub(crate) fn paths_of(volume: &str) -> Vec<String> {
     let w = wide(volume);
     let mut buf = vec![0u16; 1024];
     let mut len = 0u32;
@@ -154,20 +154,20 @@ fn paths_of(volume: &str) -> Vec<String> {
     }
 }
 
-fn remove_path(path: &str) -> bool {
+pub(crate) fn remove_path(path: &str) -> bool {
     let w = wide(path);
     // SAFETY: a valid wide string.
     unsafe { DeleteVolumeMountPointW(w.as_ptr()) != 0 }
 }
 
-fn set_path(path: &str, volume: &str) -> bool {
+pub(crate) fn set_path(path: &str, volume: &str) -> bool {
     let (p, v) = (wide(path), wide(volume));
     // SAFETY: valid wide strings.
     unsafe { SetVolumeMountPointW(p.as_ptr(), v.as_ptr()) != 0 }
 }
 
 /// Drive letters in use now, as a bit mask (A = bit 0).
-fn letters_in_use() -> u32 {
+pub(crate) fn letters_in_use() -> u32 {
     // SAFETY: no arguments.
     unsafe { GetLogicalDrives() }
 }

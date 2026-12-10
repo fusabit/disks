@@ -318,7 +318,9 @@ fn check_win_storage(cmd: &ToolCommand, disk: &Disk) -> Result<(), ToolError> {
     };
     let types = |t: &str| t == GPT_BASIC_DATA || ["6", "7", "12"].contains(&t);
     let ok = match a[..] {
-        ["release", _, "all"] => true,
+        ["release" | "eject", _, "all"] => true,
+        // Eject is always of the whole disk.
+        ["eject", ..] => false,
         ["add", _, start, size, t] => {
             let (Ok(s), Ok(l)) = (start.parse::<u64>(), size.parse::<u64>()) else {
                 return refuse(format!("bad numbers: {}", cmd.display()));
@@ -573,6 +575,42 @@ mod tests {
         )
         .unwrap();
         check(&cmd(false, &["verifyDisk", "disk5"]), &d, DEV).unwrap();
+    }
+
+    #[test]
+    fn windows_check_mount_eject_and_repair_name_this_disk_only() {
+        let mut d = image();
+        d.id = "PhysicalDrive7".into();
+        d.device_node = r"\\.\PhysicalDrive7".into();
+        d.size = 1 << 30;
+        d.partitions[0].id = "Harddisk7Partition1".into();
+        d.partitions[0].offset = Some(1 << 20);
+        d.partitions[0].size = 1 << 28;
+        d.partitions[0].fs = fusabit_core::FsKind::Ntfs;
+        d.partitions[0].apfs_container = None;
+        let win = |writes: bool, args: &[&str]| ToolCommand {
+            program: Program::WinStorage,
+            disk: "PhysicalDrive7".into(),
+            ..cmd(writes, args)
+        };
+        let at = (1u64 << 20).to_string();
+        for (writes, args) in [
+            (false, vec!["scan", "7", at.as_str()]),
+            (true, vec!["repair", "7", at.as_str()]),
+            (true, vec!["mount", "7", at.as_str()]),
+            (true, vec!["unmount", "7", at.as_str()]),
+            (true, vec!["eject", "7", "all"]),
+        ] {
+            check(&win(writes, &args), &d, DEV).unwrap();
+        }
+        // A check never writes; a mount is a change like any other.
+        assert!(check(&win(true, &["scan", "7", &at]), &d, DEV).is_err());
+        assert!(check(&win(false, &["mount", "7", &at]), &d, DEV).is_err());
+        // Another disk, a start with no partition, the image-only verb.
+        assert!(check(&win(true, &["eject", "4", "all"]), &d, DEV).is_err());
+        assert!(check(&win(true, &["mount", "7", "4096"]), &d, DEV).is_err());
+        assert!(check(&win(true, &["eject-image", "7", "all"]), &d, DEV).is_err());
+        assert!(check(&win(true, &["eject", "7", &at]), &d, DEV).is_err());
     }
 
     #[test]

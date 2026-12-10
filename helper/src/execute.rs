@@ -769,9 +769,10 @@ fn is_gone(disk: &str) -> bool {
 
 /// What the user learns when the disk went away during a step.
 pub fn disconnected_text(disk: &str, resumable: bool) -> String {
+    let computer = if cfg!(windows) { "computer" } else { "Mac" };
     if resumable {
         format!(
-            "{disk} was disconnected during this step, in the middle of moving the partition's data. The progress of the move is saved on this Mac. Connect the same disk again (directly to the Mac, not through a hub or dock) and choose Resume interrupted move; until then no other change to that disk is possible. Don't open the partition in the meantime."
+            "{disk} was disconnected during this step, in the middle of moving the partition's data. The progress of the move is saved on this {computer}. Connect the same disk again (directly to the {computer}, not through a hub or dock) and choose Resume interrupted move; until then no other change to that disk is possible. Don't open the partition in the meantime."
         )
     } else {
         format!(
@@ -1132,8 +1133,20 @@ pub fn resume(
             (0, Some(disconnected_text(&d, resumable)))
         }
     };
-    drop(holds);
     let failed_at = error.as_ref().map(|_| (disk_id.to_string(), rec.from));
+    // Windows: drive letters back, at the new start once moved.
+    let moves = if error.is_none() {
+        vec![(disk_id.to_string(), rec.from, rec.to)]
+    } else {
+        Vec::new()
+    };
+    for (disk, h) in &holds {
+        let plan = restore_plan(disk, &h.saved(), &moves, &[], failed_at.as_ref());
+        for message in h.restore(&plan) {
+            emit(Event::Note { message });
+        }
+    }
+    drop(holds);
     remount(
         &allowed,
         policy,

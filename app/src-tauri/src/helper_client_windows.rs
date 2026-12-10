@@ -50,6 +50,9 @@ pub enum Outcome {
     Refused(String),
     Cancelled,
     Failed(String),
+    /// Stop pressed during a check (read-only): the app stopped waiting;
+    /// the helper ends on its own.
+    Stopped,
 }
 
 /// `fusabit-helper.exe` next to the app's executable (the install
@@ -304,6 +307,12 @@ pub fn run(
         // SAFETY: the process handle from ShellExecuteExW.
         if unsafe { WaitForSingleObject(process, 100) } != WAIT_TIMEOUT {
             break;
+        }
+        if stopping() && matches!(req.task, fusabit_helper::protocol::Task::Check { .. }) {
+            // SAFETY: the process handle; the helper only reads and ends
+            // on its own.
+            unsafe { CloseHandle(process) };
+            return Outcome::Stopped;
         }
         if stopping() && !told {
             told = true;

@@ -95,3 +95,51 @@ pub fn eject(inv: &Inventory, disk: &str, policy: Policy) -> Result<Vec<InUse>, 
     }
     Ok(in_use)
 }
+
+/// Mounts or unmounts `partition` of `disk` now (`commands::mount_toggle`,
+/// through `disk-io`, never forced). `Ok(empty)`: done. `Ok(in_use)`:
+/// apps keep it busy (macOS names them). `Err`: refused or failed (on
+/// Windows also "in use": Windows can't say which app).
+pub fn set_mounted(
+    inv: &Inventory,
+    disk: &str,
+    partition: &str,
+    mount: bool,
+    policy: Policy,
+) -> Result<Vec<InUse>, String> {
+    let mut d = inv
+        .disks
+        .iter()
+        .find(|d| d.id == disk)
+        .cloned()
+        .ok_or_else(|| format!("{disk} is no longer connected."))?;
+    d.protection = fusabit_core::assess(&d);
+    if d.protection.is_protected {
+        return Err(format!(
+            "{disk} is locked; its partitions are not mounted or unmounted here."
+        ));
+    }
+    let p = d
+        .partitions
+        .iter()
+        .find(|p| p.id == partition)
+        .cloned()
+        .ok_or_else(|| format!("{partition} is no longer there. Refresh and try again."))?;
+    let cmd = fusabit_core::commands::mount_toggle(&d, partition, mount)?;
+    match fusabit_disk_io::tool::run(&cmd, &d, policy) {
+        Ok(_) => Ok(Vec::new()),
+        Err(e) if !mount => {
+            let text = e.to_string();
+            let apps = apps_using(&mount_points(&p), &text);
+            if apps.is_empty() {
+                return Err(text);
+            }
+            Ok(vec![InUse {
+                partition: p.id.clone(),
+                name: p.display_name.clone(),
+                apps,
+            }])
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}

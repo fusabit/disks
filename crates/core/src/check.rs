@@ -240,3 +240,140 @@ fn last_error_line(output: &str) -> Option<String> {
 #[cfg(test)]
 #[path = "check_tests.rs"]
 mod tests;
+
+// ------------------------------------------------------------- Windows
+
+/// Windows: a file system nothing on Windows can check.
+pub const NOT_CHECKED_FS_WINDOWS: &str = "Not checked: Windows can't verify this file system";
+
+/// Windows: what `Repair-Volume -Scan` (NTFS) and `chkdsk` (FAT, exFAT)
+/// check; the bundled `fsck_hfs` checks HFS+.
+pub fn can_verify_on_windows(fs: FsKind) -> bool {
+    matches!(
+        fs,
+        FsKind::Ntfs | FsKind::Exfat | FsKind::Fat32 | FsKind::Fat16 | FsKind::Fat12
+    )
+}
+
+/// The result words of `disk-io`'s Windows `scan`: `Repair-Volume`'s
+/// own (`NoErrorsFound`, `ScanNeeded`, `SpotFixNeeded`,
+/// `FullRepairNeeded`), or for chkdsk `ErrorsFound`.
+const SCAN_PROBLEMS: [&str; 4] = [
+    "ScanNeeded",
+    "SpotFixNeeded",
+    "FullRepairNeeded",
+    "ErrorsFound",
+];
+
+/// The volume is in use or locked by someone else (not damage).
+fn says_in_use_windows(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    lower.contains("in use by another process")
+        || lower.contains("being used by another process")
+        || lower.contains("is in use")
+}
+
+/// Reads the result of a Windows `scan` (read-only).
+pub fn scan_status(success: bool, output: &str) -> CheckStatus {
+    let words: Vec<&str> = output.split_whitespace().collect();
+    if success && words.contains(&"NoErrorsFound") {
+        CheckStatus::Ok
+    } else if SCAN_PROBLEMS.iter().any(|p| words.contains(p)) {
+        CheckStatus::Problems
+    } else {
+        CheckStatus::NotChecked
+    }
+}
+
+/// The one-sentence message for a Windows `scan`.
+pub fn scan_message(status: CheckStatus, output: &str) -> String {
+    match status {
+        CheckStatus::Ok => NO_PROBLEMS.into(),
+        CheckStatus::Problems => {
+            let fix = if output.contains("FullRepairNeeded") {
+                "it needs a full repair"
+            } else if output.contains("SpotFixNeeded") {
+                "it needs a quick repair"
+            } else {
+                "it needs a repair"
+            };
+            format!("Problems found: Windows says {fix}. Queue a repair to fix it.")
+        }
+        CheckStatus::NotChecked if says_in_use_windows(output) => {
+            "Not checked: the partition was in use. This is not a sign of damage; try again.".into()
+        }
+        CheckStatus::NotChecked if output.to_lowercase().contains("access is denied") => {
+            NOT_CHECKED_PERMISSION.into()
+        }
+        CheckStatus::NotChecked => {
+            let last = output
+                .lines()
+                .map(str::trim)
+                .rfind(|l| !l.is_empty())
+                .unwrap_or("the check could not run");
+            format!("Not checked: {last}")
+        }
+    }
+}
+
+fn first_upper(s: &str) -> String {
+    let mut c = s.chars();
+    let mut out: String = c
+        .next()
+        .map(|f| f.to_uppercase().collect())
+        .unwrap_or_default();
+    out.push_str(c.as_str());
+    if !out.ends_with('.') {
+        out.push('.');
+    }
+    out
+}
+
+/// Structure check of a GPT, read-only, for disks where no OS tool checks
+/// the partition map (Windows): both headers (checksums, where they are,
+/// where they point: `table::gpt_check_layout`) and both entry arrays'
+/// checksums. `read(lba, bytes)` reads whole blocks of the disk.
+pub fn gpt_problems(
+    read: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>, String>,
+    disk_blocks: u64,
+    block: u64,
+) -> Vec<String> {
+    use crate::table::{crc32, gpt_check_layout, gpt_locate};
+    let primary = match read(1, block) {
+        Ok(b) => b,
+        Err(e) => return vec![format!("The GPT header could not be read: {e}.")],
+    };
+    let loc = match gpt_locate(&primary, block) {
+        Ok(l) => l,
+        Err(e) => return vec![first_upper(&e)],
+    };
+    if loc.backup_lba >= disk_blocks {
+        return vec!["The backup GPT header is beyond the end of the disk.".into()];
+    }
+    let backup = match read(loc.backup_lba, block) {
+        Ok(b) => b,
+        Err(e) => return vec![format!("The backup GPT header could not be read: {e}.")],
+    };
+    let mut out = Vec::new();
+    if let Err(e) = gpt_check_layout(&primary, &backup, disk_blocks, block) {
+        out.push(first_upper(&e));
+        return out;
+    }
+    let array_len = u32_at(&primary, 80) * u32_at(&primary, 84);
+    for (header, which) in [(&primary, "primary"), (&backup, "backup")] {
+        let lba = u64_at(header, 72);
+        match read(lba, loc.entries_len) {
+            Ok(e) if e.len() as u64 >= array_len => {
+                if crc32(&e[..array_len as usize]) as u64 != u32_at(header, 88) {
+                    out.push(format!("The {which} GPT entry array's checksum is wrong."));
+                }
+            }
+            Ok(_) | Err(_) => out.push(format!("The {which} GPT entry array could not be read.")),
+        }
+    }
+    out
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}

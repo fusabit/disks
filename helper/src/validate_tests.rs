@@ -521,3 +521,61 @@ fn a_stale_partition_identifier_is_found_again_by_its_start() {
     ))
     .contains("not on this disk"));
 }
+
+#[test]
+fn mount_and_eject_change_one_unprotected_disk_and_no_locked_partition() {
+    let mut internal = usb("disk0");
+    internal.location = Location::Internal;
+    let mut locked = usb("disk5");
+    locked.partitions[0].locked = Some("Windows runs from it".into());
+    let i = inv(vec![internal, usb("disk4"), locked, image("disk7")]);
+    let first = |d: &Inventory, id: &str| {
+        d.disks.iter().find(|x| x.id == id).unwrap().partitions[0]
+            .id
+            .clone()
+    };
+    let mount = |p: String| Task::Mount {
+        partition: p,
+        mount: true,
+    };
+    let r = |d: &str, t: Task| read_request(&[d], t);
+    for task in [mount(first(&i, "disk4")), Task::Eject] {
+        assert!(validate_one_disk_change(&r("disk4", task.clone()), &i, RELEASE).is_ok());
+        assert!(validate_one_disk_change(&r("disk0", task.clone()), &i, RELEASE).is_err());
+        assert!(
+            validate_one_disk_change(&r("disk4", task.clone()), &i, IMAGES_ONLY)
+                .unwrap_err()
+                .contains("disk image")
+        );
+        assert!(validate(&r("disk4", task.clone()), &i, RELEASE).is_err());
+        assert!(validate_read(&r("disk4", task), &i, true).is_err());
+    }
+    // A partition that is not on the disk, or locked.
+    assert!(
+        validate_one_disk_change(&r("disk4", mount("disk9s1".into())), &i, RELEASE)
+            .unwrap_err()
+            .contains("is not on disk4")
+    );
+    assert!(
+        validate_one_disk_change(&r("disk5", mount(first(&i, "disk5"))), &i, RELEASE)
+            .unwrap_err()
+            .contains("locked")
+    );
+    assert!(
+        validate_one_disk_change(&r("disk5", Task::Eject), &i, RELEASE)
+            .unwrap_err()
+            .contains("can't be ejected")
+    );
+    // On the wire.
+    let t: Request = serde_json::from_str(
+        r#"{"version":1,"task":{"kind":"mount","partition":"disk4s1","mount":false},"disks":["disk4"],"operations":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        t.task,
+        Task::Mount {
+            partition: "disk4s1".into(),
+            mount: false
+        }
+    );
+}

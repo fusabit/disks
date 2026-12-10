@@ -37,7 +37,6 @@ pub mod inspect;
 pub mod log;
 pub mod moves;
 pub mod protocol;
-#[cfg(unix)]
 pub mod release;
 pub mod validate;
 

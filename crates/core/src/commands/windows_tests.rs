@@ -234,7 +234,7 @@ fn windows_offers_only_what_it_can_do() {
         partition: None,
         offset: None
     })
-    .contains("not available on Windows"));
+    .contains("partition table is not available on Windows"));
     // exFAT neither resizes nor moves on Windows yet; NTFS does both.
     let p = run(disk(PartitionScheme::Gpt), &[]);
     let info = |id: &str| {
@@ -248,7 +248,7 @@ fn windows_offers_only_what_it_can_do() {
     let exfat = info("Harddisk7Partition2");
     assert!(!exfat.supports.resize && !exfat.supports.move_);
     assert_eq!(exfat.size_action, None);
-    assert!(!exfat.supports.check && !exfat.supports.mount);
+    assert!(exfat.supports.check && exfat.supports.mount);
     let ntfs = info("Harddisk7Partition1");
     assert!(ntfs.supports.resize && ntfs.supports.move_ && ntfs.supports.rename);
     assert_eq!(NewFs::available(true), NewFs::WINDOWS);
@@ -335,4 +335,129 @@ fn a_command_names_the_partition_it_changes_by_its_start() {
         ..all
     };
     assert_eq!(super::named_start(&all), None);
+}
+
+#[test]
+fn repair_releases_the_volume_then_fixes_it() {
+    let repair = |n: u32| Operation::Repair {
+        disk: DISK.into(),
+        partition: Some(format!("Harddisk7Partition{n}")),
+        offset: None,
+    };
+    let c = commands(disk(PartitionScheme::Gpt), repair(2));
+    let at = EXFAT_AT.to_string();
+    assert_eq!(
+        c,
+        vec![
+            format!("windows-storage release 7 {at}"),
+            format!("windows-storage repair 7 {at}"),
+        ]
+    );
+    // Nothing on Windows repairs ext4.
+    let mut d = disk(PartitionScheme::Gpt);
+    d.partitions[1].fs = FsKind::Ext4;
+    let p = run(d, &[repair(2)]);
+    assert!(p
+        .error
+        .unwrap()
+        .message
+        .contains("ext4 partitions can't be repaired on Windows"));
+}
+
+#[test]
+fn checks_are_read_only_and_only_for_what_windows_can_check() {
+    let d = disk(PartitionScheme::Gpt);
+    let c = verify(&d, "Harddisk7Partition1").unwrap().unwrap();
+    assert!(!c.writes);
+    assert_eq!(c.program, Program::WinStorage);
+    assert_eq!(c.args, ["scan", "7", &NTFS_AT.to_string()]);
+    let mut d = disk(PartitionScheme::Gpt);
+    d.partitions[1].fs = FsKind::Ext4;
+    assert_eq!(verify(&d, "Harddisk7Partition2").unwrap(), None);
+    assert!(verify(&d, "Harddisk7Partition9").is_err());
+}
+
+#[test]
+fn mount_unmount_and_eject_are_storage_commands() {
+    let d = disk(PartitionScheme::Gpt);
+    let m = crate::commands::mount_toggle(&d, "Harddisk7Partition2", true).unwrap();
+    assert_eq!(m.program, Program::WinStorage);
+    assert_eq!(m.args, ["mount", "7", &EXFAT_AT.to_string()]);
+    let u = crate::commands::mount_toggle(&d, "Harddisk7Partition1", false).unwrap();
+    assert_eq!(u.args, ["unmount", "7", &NTFS_AT.to_string()]);
+    assert!(u.writes && m.writes);
+    let mut ext = disk(PartitionScheme::Gpt);
+    ext.partitions[1].fs = FsKind::Ext4;
+    assert!(
+        crate::commands::mount_toggle(&ext, "Harddisk7Partition2", true)
+            .unwrap_err()
+            .contains("Windows can't mount ext4")
+    );
+    let e = crate::commands::eject_disk(&d).unwrap();
+    assert_eq!(e.args, ["eject", "7", "all"]);
+    assert_eq!(super::named_start(&e), None);
+    let mut internal = disk(PartitionScheme::Gpt);
+    internal.location = Location::Internal;
+    internal.is_virtual = false;
+    assert!(crate::commands::eject_disk(&internal).is_err());
+}
+
+#[test]
+fn an_interrupted_ntfs_move_resumes_scans_and_grows() {
+    let d = disk(PartitionScheme::Gpt);
+    let to = FREE_AT;
+    let cmds = crate::commands::resume_move(
+        &d,
+        &crate::ops::current_layout(&d),
+        NTFS_AT,
+        to,
+        500 * MIB,
+        600 * MIB,
+        FsKind::Ntfs,
+    )
+    .unwrap();
+    let shown: Vec<String> = cmds.iter().map(ToolCommand::display).collect();
+    assert_eq!(
+        shown,
+        vec![
+            format!(
+                "fusabit-write-table resume {DISK} GPT {NTFS_AT} {to} {} ntfs",
+                500 * MIB
+            ),
+            format!("windows-storage scan 7 {to}"),
+            format!("windows-storage resize 7 {to} {}", 600 * MIB),
+        ]
+    );
+    // Not the disk of the record: nothing at `from`.
+    assert!(crate::commands::resume_move(
+        &d,
+        &crate::ops::current_layout(&d),
+        7 * MIB,
+        to,
+        MIB,
+        MIB,
+        FsKind::Ntfs
+    )
+    .is_err());
+}
+
+#[test]
+fn the_report_names_the_new_changes() {
+    let c = |args: &[&str]| {
+        ToolCommand {
+            program: Program::WinStorage,
+            ..ToolCommand::new(DISK, true, args)
+        }
+        .change()
+        .unwrap()
+    };
+    assert_eq!(
+        c(&["repair", "7", "1048576"]),
+        "repaired the file system of the partition at 1.0 MB from the start of the disk"
+    );
+    assert_eq!(
+        c(&["mount", "7", "1048576"]),
+        "gave the partition at 1.0 MB from the start of the disk a drive letter"
+    );
+    assert_eq!(c(&["eject", "7", "all"]), "ejected disk 7");
 }

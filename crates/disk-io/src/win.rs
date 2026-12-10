@@ -383,3 +383,185 @@ pub fn lock_volumes_best_effort(n: u32, only: Option<&[String]>) -> (Held, Vec<(
     }
     (Held(held), skipped)
 }
+
+/// Opens the whole disk read-only (administrator rights needed), for the
+/// partition-table structure check. Nothing is written.
+pub fn open_disk_read(disk: &Disk) -> std::io::Result<File> {
+    let n = disk_number(disk).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a Windows disk", disk.id),
+        )
+    })?;
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(format!(r"\\.\PhysicalDrive{n}"))
+}
+
+/// The volume (`\\?\Volume{…}`, no trailing `\`) of the partition that
+/// starts at `start` on disk `n`, if Windows has one for it.
+pub fn volume_at(n: u32, start: u64) -> Option<String> {
+    volumes()
+        .into_iter()
+        .find(|(_, ex)| matches!(ex[..], [(d, s, _)] if d == n && s == start))
+        .map(|(path, _)| path)
+}
+
+/// Ejects disk `n` like "Safely remove hardware": Plug and Play is asked
+/// to eject its device (`CM_Request_Device_EjectW`), or the device it is
+/// part of (a USB enclosure) when the disk itself can't be. Windows asks
+/// every driver and app first and refuses (a "veto") while something uses
+/// it: never forced.
+pub fn eject_device(n: u32) -> Result<(), String> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Get_Parent, CM_Request_Device_EjectW, SetupDiDestroyDeviceInfoList,
+        SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+        CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
+    };
+    use windows_sys::Win32::System::Ioctl::{
+        GUID_DEVINTERFACE_DISK, IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER,
+    };
+    /// FILE_DEVICE_DISK.
+    const DEVICE_DISK: u32 = 7;
+    // SAFETY: a class GUID we own; no enumerator, no window.
+    let set = unsafe {
+        SetupDiGetClassDevsW(
+            &GUID_DEVINTERFACE_DISK,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    };
+    if set == -1 {
+        return Err(format!(
+            "could not list the disks: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut devinst = None;
+    for i in 0.. {
+        let mut iface = SP_DEVICE_INTERFACE_DATA {
+            cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        // SAFETY: our set and structure, its size set.
+        if unsafe {
+            SetupDiEnumDeviceInterfaces(
+                set,
+                std::ptr::null(),
+                &GUID_DEVINTERFACE_DISK,
+                i,
+                &mut iface,
+            )
+        } == 0
+        {
+            break;
+        }
+        let mut need = 0u32;
+        // SAFETY: asks only for the size needed.
+        unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                set,
+                &iface,
+                std::ptr::null_mut(),
+                0,
+                &mut need,
+                std::ptr::null_mut(),
+            )
+        };
+        if (need as usize) < size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() {
+            continue;
+        }
+        let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+        let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+        // SAFETY: the buffer is at least the structure's size and 8-aligned.
+        unsafe { (*detail).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32 };
+        let mut info = SP_DEVINFO_DATA {
+            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        // SAFETY: the buffer has `need` bytes, as asked.
+        if unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                set,
+                &iface,
+                detail,
+                need,
+                std::ptr::null_mut(),
+                &mut info,
+            )
+        } == 0
+        {
+            continue;
+        }
+        // The NUL-terminated path after cbSize.
+        // SAFETY: inside the buffer; the string ends within `need` bytes.
+        let path_ptr = unsafe { std::ptr::addr_of!((*detail).DevicePath) } as *const u16;
+        let max = (need as usize - 4) / 2;
+        // SAFETY: as above.
+        let wide_path = unsafe { std::slice::from_raw_parts(path_ptr, max) };
+        let end = wide_path.iter().position(|&c| c == 0).unwrap_or(max);
+        let path = String::from_utf16_lossy(&wide_path[..end]);
+        // No access rights: nothing is read; the number is a query.
+        let Ok(h) = open_volume(&path, 0) else {
+            continue;
+        };
+        let mut num = STORAGE_DEVICE_NUMBER {
+            DeviceType: 0,
+            DeviceNumber: 0,
+            PartitionNumber: 0,
+        };
+        let got = ioctl(
+            h.as_raw_handle() as HANDLE,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            &mut num as *mut _ as *mut c_void,
+            size_of::<STORAGE_DEVICE_NUMBER>() as u32,
+        );
+        if got.is_ok() && num.DeviceType == DEVICE_DISK && num.DeviceNumber == n {
+            devinst = Some(info.DevInst);
+            break;
+        }
+    }
+    // SAFETY: the set from SetupDiGetClassDevsW.
+    unsafe { SetupDiDestroyDeviceInfoList(set) };
+    let devinst = devinst.ok_or_else(|| format!("disk {n} is not connected"))?;
+    let try_eject = |inst: u32| -> Result<(), String> {
+        let mut veto = 0i32;
+        let mut name = [0u16; 260];
+        // SAFETY: our buffers with their lengths.
+        let r = unsafe {
+            CM_Request_Device_EjectW(inst, &mut veto, name.as_mut_ptr(), name.len() as u32, 0)
+        };
+        if r == CR_SUCCESS && veto == 0 {
+            return Ok(());
+        }
+        let end = name.iter().position(|&c| c == 0).unwrap_or(0);
+        let who = String::from_utf16_lossy(&name[..end]);
+        Err(if veto != 0 {
+            format!(
+                "Windows refused to eject it (in use{})",
+                if who.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {who}")
+                }
+            )
+        } else {
+            format!("Windows could not eject it (error {r})")
+        })
+    };
+    match try_eject(devinst) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            let mut parent = 0u32;
+            // SAFETY: a device instance from the set above.
+            if unsafe { CM_Get_Parent(&mut parent, devinst, 0) } == CR_SUCCESS {
+                try_eject(parent).map_err(|_| first)
+            } else {
+                Err(first)
+            }
+        }
+    }
+}

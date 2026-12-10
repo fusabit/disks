@@ -256,6 +256,41 @@ fn run(args: &[String], invoker: u32, log: &mut Log) -> u8 {
     fusabit_disk_io::journal::set_dir(moves_dir.clone());
     let records = moves::load_all(&moves_dir);
 
+    // Mount, unmount or eject now (Windows: drive letters and ejecting
+    // need administrator rights). One disk, nothing queued.
+    if matches!(req.task, Task::Mount { .. } | Task::Eject) {
+        let d = match validate::validate_one_disk_change(&req, &inv, policy) {
+            Ok(d) => d,
+            Err(e) => return refuse(log, e),
+        };
+        let id = d.id.clone();
+        emit(log, Event::Started { steps: 1 });
+        let result = match &req.task {
+            Task::Mount { partition, mount } => {
+                fusabit_helper::release::set_mounted(&inv, &id, partition, *mount, policy)
+            }
+            _ => fusabit_helper::release::eject(&inv, &id, policy),
+        };
+        let error = match result {
+            Ok(in_use) if in_use.is_empty() => None,
+            Ok(in_use) => {
+                emit(log, Event::InUse { items: in_use });
+                Some("Nothing was changed: a partition is in use.".to_string())
+            }
+            Err(e) => Some(e),
+        };
+        let failed = error.is_some();
+        emit(
+            log,
+            Event::Finished {
+                completed: usize::from(!failed),
+                error,
+                needs_admin: false,
+            },
+        );
+        return u8::from(failed);
+    }
+
     // Finish or forget an interrupted move: one disk, which must match
     // the record.
     if matches!(req.task, Task::ResumeMove | Task::DiscardMove) {
@@ -329,7 +364,11 @@ fn run(args: &[String], invoker: u32, log: &mut Log) -> u8 {
                 }
                 Err(e) => Some(e),
             },
-            Task::Apply | Task::ResumeMove | Task::DiscardMove => unreachable!(),
+            Task::Apply
+            | Task::ResumeMove
+            | Task::DiscardMove
+            | Task::Mount { .. }
+            | Task::Eject => unreachable!(),
         };
         let failed = error.is_some();
         emit(

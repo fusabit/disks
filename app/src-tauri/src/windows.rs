@@ -6,7 +6,9 @@
 //! `fusabit-helper.exe`, started elevated through UAC once per Apply
 //! (`helper_client_windows.rs`); the helper checks and plans everything
 //! again itself. The app never writes to a disk. Check for errors, mount,
-//! eject and resuming a move are not available on Windows yet.
+//! unmount, eject and resuming or discarding an interrupted move run in
+//! the helper too (drive letters, chkdsk and the disk itself need
+//! administrator rights on Windows), each through one UAC prompt.
 //! No native menu: the UI draws its own menu bar inside the window
 //! (`app/src/menubar.ts`).
 //!
@@ -31,9 +33,6 @@ use crate::helper_client_windows as helper_client;
 struct AppState {
     inventory: Mutex<Option<Inventory>>,
 }
-
-/// What the commands Windows can't do yet answer (the UI offers none).
-const NOT_YET: &str = "Not available in Fusabit Disks for Windows yet.";
 
 /// With FUSABIT_DRY_RUN set, Apply prints the exact commands instead of
 /// running them.
@@ -72,35 +71,213 @@ async fn list_disks(state: State<'_, AppState>) -> Result<Inventory, String> {
     Ok(inv)
 }
 
-/// Interrupted moves are not offered for resuming on Windows yet (the
-/// helper still refuses other changes to a disk with one).
-#[tauri::command]
-fn interrupted_moves() -> Vec<()> {
-    Vec::new()
+/// A move a disconnection interrupted, on a disk that is connected now.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct PendingMove {
+    disk: String,
+    name: String,
+    fs: String,
+    from: u64,
+    to: u64,
+    len: u64,
+    size: u64,
 }
 
-/// What Windows can't do yet: refused with a clear message (the UI offers
-/// none of them).
-macro_rules! not_yet {
-    ($($name:ident),* $(,)?) => {$(
-        #[tauri::command]
-        fn $name() -> Result<(), String> {
-            Err(NOT_YET.into())
+/// The helper's move records (`%ProgramData%\Fusabit Disks\Moves`; it
+/// always runs elevated on Windows).
+fn move_records() -> Vec<fusabit_helper::moves::MoveRecord> {
+    fusabit_helper::moves::load_all(&fusabit_helper::moves::dir(true, None))
+}
+
+/// Interrupted moves on the disks connected now (from the last scan).
+#[tauri::command]
+fn interrupted_moves(state: State<'_, AppState>) -> Vec<PendingMove> {
+    let Some(inv) = state.inventory.lock().unwrap().clone() else {
+        return Vec::new();
+    };
+    let records = move_records();
+    inv.disks
+        .iter()
+        .filter_map(|d| {
+            let r = fusabit_helper::moves::pending_for(&records, d)?;
+            Some(PendingMove {
+                disk: d.id.clone(),
+                name: r.name.clone(),
+                fs: r.fs_kind().label().to_string(),
+                from: r.from,
+                to: r.to,
+                len: r.len,
+                size: r.size,
+            })
+        })
+        .collect()
+}
+
+fn find_disk(inv: &Inventory, disk: &str) -> Result<fusabit_core::Disk, String> {
+    inv.disks
+        .iter()
+        .find(|d| d.id == disk)
+        .cloned()
+        .ok_or_else(|| format!("{disk} is no longer connected."))
+}
+
+fn one_disk_request(disk: &str, task: Task) -> Request {
+    Request {
+        version: PROTOCOL_VERSION,
+        task,
+        disks: vec![disk.to_string()],
+        operations: vec![],
+        images_only: !policy().allow_physical_writes,
+    }
+}
+
+/// Runs a one-disk task with no report beyond success or an error.
+fn run_simple(request: &Request, cancelled: &str) -> Result<Vec<Event>, String> {
+    let mut events = Vec::new();
+    match helper_client::run(request, None, &mut |ev| events.push(ev.clone())) {
+        helper_client::Outcome::Finished { error: None, .. } => Ok(events),
+        helper_client::Outcome::Finished { error: Some(e), .. } => Err(e),
+        helper_client::Outcome::Cancelled => Err(cancelled.into()),
+        helper_client::Outcome::Stopped => Ok(events),
+        helper_client::Outcome::Refused(m) | helper_client::Outcome::Failed(m) => Err(m),
+    }
+}
+
+/// Finishes the interrupted move on `disk` (the user confirmed).
+#[tauri::command]
+async fn resume_move(app: AppHandle, disk: String) -> Result<ApplyReport, String> {
+    blocking(move || {
+        let d = find_disk(&discover()?, &disk)?;
+        let name = move_records()
+            .into_iter()
+            .find(|r| r.matches(&d))
+            .map(|r| r.name)
+            .ok_or_else(|| format!("{disk} has no interrupted move."))?;
+        let request = one_disk_request(&disk, Task::ResumeMove);
+        STOP_APPLY.store(false, Ordering::SeqCst);
+        run_change(
+            &app,
+            &request,
+            &[format!("{disk}: finish moving {name}")],
+            ApplyReport::default(),
+        )
+    })
+    .await
+}
+
+/// Forgets the interrupted move on `disk` (the user confirmed the
+/// warning): its record is deleted; the move can't be finished any more.
+#[tauri::command]
+async fn discard_move(disk: String) -> Result<(), String> {
+    blocking(move || {
+        find_disk(&discover()?, &disk)?;
+        run_simple(
+            &one_disk_request(&disk, Task::DiscardMove),
+            "Cancelled. The interrupted move was kept.",
+        )
+        .map(|_| ())
+    })
+    .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckResult {
+    items: Vec<fusabit_core::check::CheckItem>,
+    disk_repairable: bool,
+}
+
+static STOP_CHECK: AtomicBool = AtomicBool::new(false);
+
+/// Check a disk or partition for errors. Read-only, so it runs at once,
+/// in the helper, elevated (chkdsk and reading the disk need it).
+#[tauri::command]
+async fn check_for_errors(disk: String, partition: Option<String>) -> Result<CheckResult, String> {
+    blocking(move || {
+        find_disk(&discover()?, &disk)?;
+        let request = one_disk_request(&disk, Task::Check { partition });
+        STOP_CHECK.store(false, Ordering::SeqCst);
+        let mut events = Vec::new();
+        let outcome = helper_client::run(&request, Some(&STOP_CHECK), &mut |ev| {
+            events.push(ev.clone())
+        });
+        match outcome {
+            helper_client::Outcome::Finished { error: None, .. } => {}
+            helper_client::Outcome::Finished { error: Some(e), .. } => return Err(e),
+            helper_client::Outcome::Cancelled => return Err("Cancelled. Nothing was read.".into()),
+            helper_client::Outcome::Stopped => {
+                return Err("Stopped. The check only reads the disk; nothing was changed.".into())
+            }
+            helper_client::Outcome::Refused(m) | helper_client::Outcome::Failed(m) => {
+                return Err(m)
+            }
         }
-    )*};
+        events
+            .into_iter()
+            .find_map(|ev| match ev {
+                Event::Checked {
+                    items,
+                    disk_repairable,
+                } => Some(CheckResult {
+                    items,
+                    disk_repairable,
+                }),
+                _ => None,
+            })
+            .ok_or_else(|| "The helper did not report the check.".into())
+    })
+    .await
 }
 
-not_yet!(
-    check_for_errors,
-    resume_move,
-    discard_move,
-    set_mounted,
-    eject_disk
-);
-
-/// Nothing to stop: checks don't run on Windows yet.
+/// Stop a running check for errors (read-only: at once).
 #[tauri::command]
-fn stop_check() {}
+fn stop_check() {
+    STOP_CHECK.store(true, Ordering::SeqCst);
+}
+
+/// What Mount, Unmount or Eject did.
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MountResult {
+    in_use: Vec<fusabit_helper::protocol::InUse>,
+}
+
+/// Mount, unmount and eject: done or an error. Windows can't say which
+/// app keeps a volume busy, so "in use" is the error's own text.
+fn mount_result(request: &Request) -> Result<MountResult, String> {
+    run_simple(request, "Cancelled. Nothing was changed.").map(|_| MountResult::default())
+}
+
+/// Ejects a whole external disk or disk image now, outside the queue
+/// (the helper: every volume released, then the disk image detached or
+/// the disk ejected like "Safely remove"). Never forced.
+#[tauri::command]
+async fn eject_disk(state: State<'_, AppState>, disk: String) -> Result<MountResult, String> {
+    let result = blocking(move || mount_result(&one_disk_request(&disk, Task::Eject))).await;
+    if let Ok(inv) = blocking(discover).await {
+        *state.inventory.lock().unwrap() = Some(inv);
+    }
+    result
+}
+
+/// Mounts (a free drive letter) or unmounts (letters and mount folders
+/// removed, never forced) a partition now, outside the queue.
+#[tauri::command]
+async fn set_mounted(
+    state: State<'_, AppState>,
+    disk: String,
+    partition: String,
+    mount: bool,
+) -> Result<MountResult, String> {
+    let result =
+        blocking(move || mount_result(&one_disk_request(&disk, Task::Mount { partition, mount })))
+            .await;
+    if let Ok(inv) = blocking(discover).await {
+        *state.inventory.lock().unwrap() = Some(inv);
+    }
+    result
+}
 
 fn last_scan<T>(state: &State<'_, AppState>, f: impl FnOnce(&Inventory) -> T) -> Result<T, String> {
     let guard = state.inventory.lock().unwrap();
@@ -310,9 +487,21 @@ fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
         images_only: !policy.allow_physical_writes,
     };
     let summaries: Vec<String> = plan.steps.iter().map(|s| s.summary.clone()).collect();
+    STOP_APPLY.store(false, Ordering::SeqCst);
+    run_change(app, &request, &summaries, report)
+}
+
+/// Runs a change request (Apply, Resume interrupted move) through the
+/// helper and collects what it reports; progress goes to the UI as
+/// `apply-progress` events.
+fn run_change(
+    app: &AppHandle,
+    request: &Request,
+    summaries: &[String],
+    mut report: ApplyReport,
+) -> Result<ApplyReport, String> {
     let total = summaries.len();
     let summary_of = |step: usize| summaries.get(step).cloned().unwrap_or_default();
-    STOP_APPLY.store(false, Ordering::SeqCst);
     let progress = |step: usize, state: &'static str, done: Option<u64>, bytes: Option<u64>| {
         let _ = app.emit(
             "apply-progress",
@@ -364,7 +553,7 @@ fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
         }
         _ => {}
     };
-    match helper_client::run(&request, Some(&STOP_APPLY), &mut on_event) {
+    match helper_client::run(request, Some(&STOP_APPLY), &mut on_event) {
         helper_client::Outcome::Finished {
             completed,
             error,
@@ -382,6 +571,7 @@ fn apply(app: &AppHandle, ops: &[Operation]) -> Result<ApplyReport, String> {
             report.cancelled = true;
             Ok(report)
         }
+        helper_client::Outcome::Stopped => Ok(report),
         helper_client::Outcome::Refused(m) | helper_client::Outcome::Failed(m)
             if report.changes.is_empty() =>
         {
