@@ -867,6 +867,7 @@ dependencies = [
  "fusabit-platform",
  "serde",
  "serde_json",
+ "static_vcruntime",
  "windows-sys 0.61.2",
 ]
 

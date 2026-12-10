@@ -1,0 +1,130 @@
+<#
+.SYNOPSIS
+Builds the Windows setup (.exe, NSIS) and checks it.
+
+.DESCRIPTION
+Runs `npm run tauri build` in app\ (which first builds the helper in
+release), then checks:
+  - the app and the helper import only Windows' own DLLs (no Visual C++
+    runtime or other DLL a clean Windows may not have);
+  - the app, copied with its helper into an empty folder outside the
+    repository and started with an empty environment, finds its helper
+    next to itself (`fusabit-disks.exe --self-check`; touches no disk).
+Then prints the setup's path and SHA-256. Needs no administrator rights;
+nothing is installed.
+
+.EXAMPLE
+powershell -ExecutionPolicy Bypass -File scripts\windows\build-windows.ps1
+#>
+param([switch]$NoBuild)
+
+$ErrorActionPreference = 'Stop'
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$Release = Join-Path $RepoRoot 'target\release'
+$App = Join-Path $Release 'fusabit-disks.exe'
+$Helper = Join-Path $Release 'fusabit-helper.exe'
+
+function Stop-WithError([string]$Message) {
+    Write-Host "error: $Message" -ForegroundColor Red
+    exit 1
+}
+
+if (-not $NoBuild) {
+    Push-Location (Join-Path $RepoRoot 'app')
+    try {
+        npm run tauri build
+        if ($LASTEXITCODE -ne 0) { Stop-WithError "the build failed (exit $LASTEXITCODE)." }
+    } finally { Pop-Location }
+}
+
+# DLL names a PE file imports (import table and delay-load table).
+function Get-PeImports([string]$Path) {
+    $b = [IO.File]::ReadAllBytes($Path)
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    if ([BitConverter]::ToUInt32($b, $pe) -ne 0x4550) { throw "$Path is not a PE file" }
+    $sections = [BitConverter]::ToUInt16($b, $pe + 6)
+    $optSize = [BitConverter]::ToUInt16($b, $pe + 20)
+    $opt = $pe + 24
+    $dirs = if ([BitConverter]::ToUInt16($b, $opt) -eq 0x20B) { $opt + 112 } else { $opt + 96 }
+    $secTable = $opt + $optSize
+    $toOffset = {
+        param([uint32]$rva)
+        for ($i = 0; $i -lt $sections; $i++) {
+            $s = $secTable + 40 * $i
+            $va = [BitConverter]::ToUInt32($b, $s + 12)
+            $size = [Math]::Max([BitConverter]::ToUInt32($b, $s + 8), [BitConverter]::ToUInt32($b, $s + 16))
+            if ($rva -ge $va -and $rva -lt $va + $size) {
+                return $rva - $va + [BitConverter]::ToUInt32($b, $s + 20)
+            }
+        }
+        return -1
+    }
+    $readName = {
+        param([uint32]$rva)
+        $o = & $toOffset $rva
+        $e = $o
+        while ($b[$e] -ne 0) { $e++ }
+        [Text.Encoding]::ASCII.GetString($b, $o, $e - $o)
+    }
+    $names = @()
+    # Data directory 1: imports (20-byte descriptors, name at +12).
+    # Data directory 13: delay imports (32-byte descriptors, name at +4).
+    foreach ($d in @(@{ Index = 1; Size = 20; Name = 12 }, @{ Index = 13; Size = 32; Name = 4 })) {
+        $rva = [BitConverter]::ToUInt32($b, $dirs + 8 * $d.Index)
+        if ($rva -eq 0) { continue }
+        $o = & $toOffset $rva
+        while ($true) {
+            $nameRva = [BitConverter]::ToUInt32($b, $o + $d.Name)
+            if ($nameRva -eq 0) { break }
+            $names += & $readName $nameRva
+            $o += $d.Size
+        }
+    }
+    $names | Sort-Object -Unique
+}
+
+$System32 = Join-Path $env:SystemRoot 'System32'
+$failed = $false
+foreach ($exe in @($App, $Helper)) {
+    if (-not (Test-Path -LiteralPath $exe)) { Stop-WithError "$exe is missing." }
+    $bad = @()
+    foreach ($dll in (Get-PeImports $exe)) {
+        $apiSet = $dll -like 'api-ms-win-*' -or $dll -like 'ext-ms-*'
+        # A DLL Windows ships, not one a runtime installer adds.
+        $redist = $dll -match '^(vcruntime|msvcp|concrt|vccorlib|ucrtbased)'
+        if ($redist -or -not ($apiSet -or (Test-Path -LiteralPath (Join-Path $System32 $dll)))) { $bad += $dll }
+    }
+    if ($bad) {
+        Write-Host "  FAIL  $(Split-Path -Leaf $exe) imports: $($bad -join ', ')" -ForegroundColor Red
+        $failed = $true
+    } else {
+        Write-Host "  ok    $(Split-Path -Leaf $exe) imports only Windows' own DLLs" -ForegroundColor Green
+    }
+}
+
+# Copied outside the repository, empty environment: finds its own helper.
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("fusabit-selfcheck-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $tmp | Out-Null
+try {
+    Copy-Item -LiteralPath $App, $Helper -Destination $tmp
+    $psi = New-Object Diagnostics.ProcessStartInfo (Join-Path $tmp 'fusabit-disks.exe'), '--self-check'
+    $psi.UseShellExecute = $false
+    $psi.EnvironmentVariables.Clear()
+    $psi.EnvironmentVariables['SystemRoot'] = $env:SystemRoot
+    $p = [Diagnostics.Process]::Start($psi)
+    $p.WaitForExit()
+    if ($p.ExitCode -eq 0) {
+        Write-Host "  ok    the app finds its helper next to itself (self-check)" -ForegroundColor Green
+    } else {
+        Write-Host "  FAIL  self-check exit $($p.ExitCode)" -ForegroundColor Red
+        $failed = $true
+    }
+} finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+$setup = Get-ChildItem (Join-Path $Release 'bundle\nsis') -Filter '*-setup.exe' |
+    Sort-Object LastWriteTime | Select-Object -Last 1
+if (-not $setup) { Stop-WithError "no setup .exe in $Release\bundle\nsis." }
+if ($failed) { Stop-WithError "the checks above failed." }
+Write-Host ""
+Write-Host "Setup:   $($setup.FullName)"
+Write-Host "SHA-256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $setup.FullName).Hash.ToLower())"
