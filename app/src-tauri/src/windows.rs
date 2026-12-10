@@ -161,6 +161,17 @@ pub fn self_check() -> i32 {
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
+        .setup(|app| {
+            // Disks plugged in or removed, partitions added or removed,
+            // volumes mounted or dismounted, drive letters changed: the UI
+            // scans again (debounced there, as on the Mac).
+            use tauri::Emitter;
+            let handle = app.handle().clone();
+            let _ = fusabit_platform::windows::disk_events::watch(move || {
+                let _ = handle.emit("disks-changed", ());
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             list_disks_quick,
             list_disks,

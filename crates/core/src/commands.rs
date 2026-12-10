@@ -1365,8 +1365,11 @@ pub fn locked_conflict(cmd: &ToolCommand, d: &Disk) -> Option<String> {
             let len = num(len)?.max(1);
             vec![(num(from)?, len), (num(to)?, len)]
         }
-        _ => return Some(format!("unknown table command on a disk with locked partitions: {}", cmd.display()))
-            .filter(|_| !locked.is_empty()),
+        _ => {
+            return (!locked.is_empty()).then(|| {
+                format!("unknown table command on a disk with locked partitions: {}", cmd.display())
+            })
+        }
     };
     for (start, len) in extents {
         for p in &locked {

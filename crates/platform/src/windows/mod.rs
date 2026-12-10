@@ -16,6 +16,8 @@
 mod assemble;
 pub mod protect;
 #[cfg(target_os = "windows")]
+pub mod disk_events;
+#[cfg(target_os = "windows")]
 mod run;
 
 pub use assemble::{build_inventory, parse_scan, Scan, WinDisk, WinPartition, WinVolume};

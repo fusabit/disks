@@ -2148,7 +2148,7 @@ fn locked_partitions_are_never_changed() {
             offset: None,
         },
     ] {
-        let plan = plan(&i, &[op.clone()], p);
+        let plan = plan(&i, std::slice::from_ref(&op), p);
         assert_eq!(
             err(&plan),
             "This partition is locked: Windows runs from it.",
