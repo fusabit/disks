@@ -304,6 +304,13 @@ pub(crate) fn volumes() -> Vec<(String, Extents)> {
 /// handles close), after which Windows may mount them again.
 pub struct Held(#[allow(dead_code)] Vec<OwnedHandle>);
 
+impl Held {
+    /// Adds the volumes `other` holds.
+    pub fn extend(&mut self, other: Held) {
+        self.0.extend(other.0);
+    }
+}
+
 /// Why a volume could not be locked.
 #[derive(Debug)]
 pub enum LockError {
@@ -349,11 +356,14 @@ pub fn lock_volumes(n: u32, start: Option<u64>) -> Result<Held, LockError> {
 /// Locks and dismounts every volume of disk `n` that can be locked now;
 /// returns them held, and the ones left alone with why (an app keeps one
 /// open: never forced).
-pub fn lock_volumes_best_effort(n: u32) -> (Held, Vec<(String, String)>) {
+pub fn lock_volumes_best_effort(n: u32, only: Option<&[String]>) -> (Held, Vec<(String, String)>) {
     let mut held = Vec::new();
     let mut skipped = Vec::new();
     for (path, extents) in volumes() {
         if !extents.iter().any(|&(d, _, _)| d == n) || extents.iter().any(|&(d, _, _)| d != n) {
+            continue;
+        }
+        if only.is_some_and(|o| !o.contains(&path)) {
             continue;
         }
         let h = match open_volume(&path, GENERIC_READ | GENERIC_WRITE) {

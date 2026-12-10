@@ -200,12 +200,64 @@ fn disk_volumes(n: u32) -> Vec<(String, u64)> {
 }
 
 /// Locks and dismounts what can be locked (never forced).
+///
+/// Right after a partition is deleted, Windows still lists its volume
+/// for a moment while it tears it down, and opening it is refused
+/// ("Access is denied"). So a volume that could not be locked is tried
+/// again for up to about a second; one that is no longer listed was
+/// being removed and is not reported. Only a volume still there and
+/// still refused is named (an app keeps it open; the step that changes
+/// it then stops with "in use" when its own `release` can't lock it).
 fn lock_all(n: u32) -> Option<win::Held> {
-    let (held, skipped) = win::lock_volumes_best_effort(n);
-    for s in skipped {
-        eprintln!("fusabit-helper: left {} unlocked: {}", s.0, s.1);
+    let (mut held, mut skipped) = win::lock_volumes_best_effort(n, None);
+    for _ in 0..5 {
+        if skipped.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let listed: Vec<String> = disk_volumes(n)
+            .into_iter()
+            .map(|(v, _)| v.trim_end_matches('\\').to_string())
+            .collect();
+        let retry: Vec<String> = skipped
+            .into_iter()
+            .map(|(v, _)| v)
+            .filter(|v| listed.contains(v))
+            .collect();
+        if retry.is_empty() {
+            skipped = Vec::new();
+            break;
+        }
+        let (more, still) = win::lock_volumes_best_effort(n, Some(&retry));
+        held.extend(more);
+        skipped = still;
+    }
+    for (v, why) in still_listed(n, skipped) {
+        eprintln!("fusabit-helper: could not hold {v} unmounted ({why}); an app may have files open on it");
     }
     Some(held)
+}
+
+/// The skipped volumes Windows still lists on disk `n`.
+fn still_listed(n: u32, skipped: Vec<(String, String)>) -> Vec<(String, String)> {
+    if skipped.is_empty() {
+        return skipped;
+    }
+    let listed: Vec<String> = disk_volumes(n).into_iter().map(|(v, _)| v).collect();
+    only_listed(skipped, &listed)
+}
+
+/// The volumes of `skipped` that `listed` still has (with or without the
+/// trailing `\`).
+fn only_listed(skipped: Vec<(String, String)>, listed: &[String]) -> Vec<(String, String)> {
+    skipped
+        .into_iter()
+        .filter(|(v, _)| {
+            listed
+                .iter()
+                .any(|l| l.trim_end_matches('\\') == v.trim_end_matches('\\'))
+        })
+        .collect()
 }
 
 fn write_marker(path: &Path, saved: &Saved) -> std::io::Result<()> {
@@ -461,6 +513,25 @@ mod tests {
             "recovered records are removed"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_volume_that_went_away_is_not_reported() {
+        let skipped = vec![
+            (
+                r"\\?\Volume{a}".to_string(),
+                "Access is denied.".to_string(),
+            ),
+            (
+                r"\\?\Volume{b}".to_string(),
+                "Access is denied.".to_string(),
+            ),
+        ];
+        // {a} was the deleted partition's volume: no longer listed.
+        let left = only_listed(skipped, &[r"\\?\Volume{b}\".to_string()]);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].0, r"\\?\Volume{b}");
+        assert!(only_listed(Vec::new(), &[]).is_empty());
     }
 
     #[test]
