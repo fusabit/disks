@@ -1469,13 +1469,20 @@ fn check_windows(op: &Operation, d: &Disk) -> Result<(), String> {
     let (fs, size) = match op {
         Operation::CreatePartition { fs, size, .. } => (Some(*fs), Some(*size)),
         Operation::FormatPartition { fs, partition, .. } => {
-            if d.partitions.iter().any(|p| p.id == *partition && p.fs == FsKind::Apfs) {
+            if d.partitions
+                .iter()
+                .any(|p| p.id == *partition && p.fs == FsKind::Apfs)
+            {
                 return Err(APFS_ON_WINDOWS.into());
             }
             (Some(*fs), size_of(partition))
         }
         Operation::RenamePartition { partition, .. } => {
-            let fs = d.partitions.iter().find(|p| p.id == *partition).map(|p| p.fs);
+            let fs = d
+                .partitions
+                .iter()
+                .find(|p| p.id == *partition)
+                .map(|p| p.fs);
             if fs == Some(FsKind::Apfs) {
                 return Err(APFS_ON_WINDOWS.into());
             }

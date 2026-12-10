@@ -21,9 +21,9 @@ pub mod win;
 #[cfg(windows)]
 pub mod winguard;
 #[cfg(windows)]
-mod winstorage;
-#[cfg(windows)]
 pub mod winprobe;
+#[cfg(windows)]
+mod winstorage;
 
 use std::fmt;
 

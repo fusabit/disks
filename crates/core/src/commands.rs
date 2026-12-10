@@ -302,7 +302,10 @@ impl ToolCommand {
                 .map_or(s.to_string(), crate::units::format_bytes)
         };
         let windows_bundled = matches!(self.program, Program::Bundled(_))
-            && self.args.iter().any(|a| windows::parse_device_arg(a).is_some());
+            && self
+                .args
+                .iter()
+                .any(|a| windows::parse_device_arg(a).is_some());
         if self.program == Program::WinStorage || windows_bundled {
             return windows::change(self, |s| match s.parse::<u64>() {
                 Ok(b) => format!(

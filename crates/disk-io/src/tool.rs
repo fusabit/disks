@@ -322,20 +322,18 @@ fn run_windows_bundled(
     let n = crate::win::disk_number(disk)
         .ok_or_else(|| ToolError::Refused(format!("{} is not a Windows disk", disk.id)))?;
     let _held = if cmd.writes {
-        Some(
-            crate::win::lock_volumes(n, start).map_err(|e| match e {
-                crate::win::LockError::InUse(v) => ToolError::Busy {
-                    command: cmd.display(),
-                    output: format!(
-                        "{v} is in use: an app has files open on it. Close them and try again."
-                    ),
-                },
-                crate::win::LockError::Other(why) => ToolError::Failed {
-                    command: cmd.display(),
-                    output: why,
-                },
-            })?,
-        )
+        Some(crate::win::lock_volumes(n, start).map_err(|e| match e {
+            crate::win::LockError::InUse(v) => ToolError::Busy {
+                command: cmd.display(),
+                output: format!(
+                    "{v} is in use: an app has files open on it. Close them and try again."
+                ),
+            },
+            crate::win::LockError::Other(why) => ToolError::Failed {
+                command: cmd.display(),
+                output: why,
+            },
+        })?)
     } else {
         None
     };
@@ -402,7 +400,11 @@ fn check_windows_bundled(tool: FsTool, cmd: &ToolCommand, disk: &Disk) -> Result
     {
         return refuse("unexpected argument".into());
     }
-    let devices: Vec<(u32, u64, u64)> = cmd.args.iter().filter_map(|a| parse_device_arg(a)).collect();
+    let devices: Vec<(u32, u64, u64)> = cmd
+        .args
+        .iter()
+        .filter_map(|a| parse_device_arg(a))
+        .collect();
     let mentions = cmd
         .args
         .iter()
@@ -414,11 +416,9 @@ fn check_windows_bundled(tool: FsTool, cmd: &ToolCommand, disk: &Disk) -> Result
     if Some(n) != disk_number(&disk.id) {
         return refuse(format!("{} is not for {}", cmd.display(), disk.id));
     }
-    if !disk
-        .partitions
-        .iter()
-        .any(|p| p.offset == Some(start) && p.size == len && p.fs != fusabit_core::FsKind::Unallocated)
-    {
+    if !disk.partitions.iter().any(|p| {
+        p.offset == Some(start) && p.size == len && p.fs != fusabit_core::FsKind::Unallocated
+    }) {
         return refuse(format!(
             "{} does not name a partition of {}",
             cmd.display(),
@@ -767,19 +767,27 @@ mod tests {
         let dev = format!(r"\\.\PhysicalDrive7@{}+{}", 1u64 << 20, 1u64 << 28);
         check(&tool(FsTool::FsckHfs, false, &["-n", "-f", &dev]), &d, DEV).unwrap();
         check(&tool(FsTool::FsckHfs, true, &["-y", "-f", &dev]), &d, DEV).unwrap();
-        check(&tool(FsTool::NewfsHfs, true, &["-J", "-v", "x", &dev]), &d, DEV).unwrap();
+        check(
+            &tool(FsTool::NewfsHfs, true, &["-J", "-v", "x", &dev]),
+            &d,
+            DEV,
+        )
+        .unwrap();
         // A check that would write, a size that is not the partition's,
         // the whole disk, another disk, two devices, a Mac-only tool.
         assert!(check(&tool(FsTool::FsckHfs, false, &["-y", "-f", &dev]), &d, DEV).is_err());
         let longer = format!(r"\\.\PhysicalDrive7@{}+{}", 1u64 << 20, 1u64 << 29);
-        assert!(check(&tool(FsTool::NewfsHfs, true, &["-v", "x", &longer]), &d, DEV).is_err());
+        assert!(check(
+            &tool(FsTool::NewfsHfs, true, &["-v", "x", &longer]),
+            &d,
+            DEV
+        )
+        .is_err());
         let whole = r"\\.\PhysicalDrive7".to_string();
         assert!(check(&tool(FsTool::NewfsHfs, true, &["-v", "x", &whole]), &d, DEV).is_err());
         let other = format!(r"\\.\PhysicalDrive3@{}+{}", 1u64 << 20, 1u64 << 28);
         assert!(check(&tool(FsTool::NewfsHfs, true, &["-v", "x", &other]), &d, DEV).is_err());
-        assert!(
-            check(&tool(FsTool::NewfsHfs, true, &["-v", &dev, &dev]), &d, DEV).is_err()
-        );
+        assert!(check(&tool(FsTool::NewfsHfs, true, &["-v", &dev, &dev]), &d, DEV).is_err());
         assert!(check(&tool(FsTool::Mkntfs, true, &[&dev]), &d, DEV).is_err());
         assert!(check(&tool(FsTool::NewfsHfs, true, &["-N", &dev]), &d, DEV).is_err());
     }

@@ -79,7 +79,12 @@ fn bundled(disk: &str, tool: super::FsTool, writes: bool, args: &[&str]) -> Tool
 /// `newfs_hfs`: journaled HFS+ ("Mac OS Extended (Journaled)", as
 /// macOS makes it), named `name`.
 fn newfs_hfs(disk: &str, dev: &str, name: &str) -> ToolCommand {
-    bundled(disk, super::FsTool::NewfsHfs, true, &["-J", "-v", name, dev])
+    bundled(
+        disk,
+        super::FsTool::NewfsHfs,
+        true,
+        &["-J", "-v", name, dev],
+    )
 }
 
 /// `fsck_hfs -f`: read-only with `-n`, repairing with `-y`.
@@ -467,7 +472,11 @@ pub fn verify(d: &Disk, partition: &str) -> Result<Option<ToolCommand>, String> 
     if p.fs == FsKind::HfsPlus {
         return Ok(Some(fsck_hfs(&d.id, &device_arg(&n, start, p.size), false)));
     }
-    Ok(Some(storage(&d.id, false, &["scan", &n, &start.to_string()])))
+    Ok(Some(storage(
+        &d.id,
+        false,
+        &["scan", &n, &start.to_string()],
+    )))
 }
 
 /// Mount (a free drive letter) or unmount (its drive letters and mount

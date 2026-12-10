@@ -127,7 +127,11 @@ pub fn read(read: &mut dyn FnMut(u64, u64) -> Option<Vec<u8>>) -> Option<Contain
             let is_sb = b.get(32..36) == Some(NXSB)
                 && u32_at(&b, 24) & 0xFFFF == OBJ_TYPE_NX_SUPERBLOCK
                 && valid(&b);
-            if is_sb && !best.as_ref().is_some_and(|x| u64_at(&b, 16) <= u64_at(x, 16)) {
+            if is_sb
+                && !best
+                    .as_ref()
+                    .is_some_and(|x| u64_at(&b, 16) <= u64_at(x, 16))
+            {
                 best = Some(b);
             }
         }

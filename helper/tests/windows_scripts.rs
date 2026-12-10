@@ -100,3 +100,56 @@ fn test_vhd_setup_gives_no_letter_before_formatting() {
     assert!(apply.contains("make-test-vhd.ps1') -NoLetters"));
     assert!(apply.contains("& $Helper --version"));
 }
+
+/// The tasks test-apply.ps1 sends are requests the helper accepts, and the
+/// script covers every task and the HFS+/APFS steps.
+#[test]
+fn test_apply_sends_tasks_the_helper_understands() {
+    use fusabit_helper::protocol::{Request, Task};
+    let script = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/windows/test-apply.ps1"),
+    )
+    .unwrap();
+    for (task, json) in [
+        (
+            Task::Check { partition: None },
+            r#"{"kind":"check","partition":null}"#,
+        ),
+        (
+            Task::Check {
+                partition: Some("Harddisk4Partition2".into()),
+            },
+            r#"{"kind":"check","partition":"Harddisk4Partition2"}"#,
+        ),
+        (
+            Task::Mount {
+                partition: "Harddisk4Partition2".into(),
+                mount: false,
+            },
+            r#"{"kind":"mount","partition":"Harddisk4Partition2","mount":false}"#,
+        ),
+        (Task::ResumeMove, r#"{"kind":"resumeMove"}"#),
+        (Task::DiscardMove, r#"{"kind":"discardMove"}"#),
+        (Task::Eject, r#"{"kind":"eject"}"#),
+    ] {
+        let req = format!(
+            r#"{{"version":1,"disks":["PhysicalDrive4"],"imagesOnly":true,"operations":[],"task":{json}}}"#
+        );
+        let parsed: Request = serde_json::from_str(&req).unwrap();
+        assert_eq!(parsed.task, task);
+        let kind = json.split('"').nth(3).unwrap();
+        assert!(
+            script.contains(&format!("kind = '{kind}'")),
+            "{kind} not tested"
+        );
+    }
+    for needed in [
+        "fs = 'hfsPlus'",
+        "7c3457ef",
+        "FUSABIT_TEST_MOVE_DELAY_MS",
+        "Mount-DiskImage",
+        "kind = 'repair'",
+    ] {
+        assert!(script.contains(needed), "{needed}");
+    }
+}

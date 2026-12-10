@@ -39,7 +39,8 @@ pub fn enrich_windows(inv: &mut Inventory) {
                 if !matches!(h.get(1024..1026), Some(b"H+" | b"HX")) {
                     continue;
                 }
-                let be = |at: usize| u64::from(u32::from_be_bytes(h[at..at + 4].try_into().unwrap()));
+                let be =
+                    |at: usize| u64::from(u32::from_be_bytes(h[at..at + 4].try_into().unwrap()));
                 let (bs, total, free) = (be(1064), be(1068), be(1072));
                 (None, total.saturating_sub(free) * bs)
             };

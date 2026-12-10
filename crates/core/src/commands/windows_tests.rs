@@ -475,7 +475,10 @@ fn hfs_is_made_and_checked_by_the_bundled_tools_on_one_partition_only() {
     let dev = |start: u64, len: u64| format!(r"\\.\PhysicalDrive7@{start}+{len}");
     // Create: our table entry with the HFS+ type, then newfs_hfs on
     // exactly its bytes.
-    let c = commands(disk(PartitionScheme::Gpt), create(NewFs::HfsPlus, "Mac Data"));
+    let c = commands(
+        disk(PartitionScheme::Gpt),
+        create(NewFs::HfsPlus, "Mac Data"),
+    );
     assert_eq!(
         c,
         vec![
@@ -510,7 +513,10 @@ fn hfs_is_made_and_checked_by_the_bundled_tools_on_one_partition_only() {
     let d = hfs_disk();
     let check = verify(&d, "Harddisk7Partition2").unwrap().unwrap();
     assert!(!check.writes);
-    assert_eq!(check.program, Program::Bundled(crate::commands::FsTool::FsckHfs));
+    assert_eq!(
+        check.program,
+        Program::Bundled(crate::commands::FsTool::FsckHfs)
+    );
     assert_eq!(check.args, ["-n", "-f", &dev(EXFAT_AT, 300 * MIB)]);
     let c = commands(
         hfs_disk(),
@@ -520,13 +526,13 @@ fn hfs_is_made_and_checked_by_the_bundled_tools_on_one_partition_only() {
             offset: None,
         },
     );
-    assert_eq!(c[1], format!("fsck_hfs -y -f '{}'", dev(EXFAT_AT, 300 * MIB)));
+    assert_eq!(
+        c[1],
+        format!("fsck_hfs -y -f '{}'", dev(EXFAT_AT, 300 * MIB))
+    );
     // The command names its partition by start, for the rescan.
     assert_eq!(super::named_start(&check), Some(EXFAT_AT));
-    assert_eq!(
-        parse_device_arg(&dev(EXFAT_AT, 1)),
-        Some((7, EXFAT_AT, 1))
-    );
+    assert_eq!(parse_device_arg(&dev(EXFAT_AT, 1)), Some((7, EXFAT_AT, 1)));
     assert_eq!(parse_device_arg(r"\\.\PhysicalDrive7"), None);
     assert_eq!(parse_device_arg(r"\\.\PhysicalDrive7@1+x"), None);
 }
@@ -538,7 +544,10 @@ fn hfs_moves_at_its_size_and_is_checked_before_and_after() {
     assert_eq!(
         c,
         vec![
-            format!(r"fsck_hfs -n -f '\\.\PhysicalDrive7@{EXFAT_AT}+{}'", 300 * MIB),
+            format!(
+                r"fsck_hfs -n -f '\\.\PhysicalDrive7@{EXFAT_AT}+{}'",
+                300 * MIB
+            ),
             format!(
                 "fusabit-write-table move {DISK} GPT {EXFAT_AT} {to} {} -",
                 300 * MIB
@@ -547,7 +556,11 @@ fn hfs_moves_at_its_size_and_is_checked_before_and_after() {
         ]
     );
     let p = run(hfs_disk(), &[resize(2, 200 * MIB, Some(to))]);
-    assert!(p.error.unwrap().message.contains("can't be resized on Windows"));
+    assert!(p
+        .error
+        .unwrap()
+        .message
+        .contains("can't be resized on Windows"));
     let p = run(hfs_disk(), &[]);
     let info = p.previews[0]
         .resize

@@ -94,19 +94,28 @@ fn container() -> Vec<Vec<u8>> {
     put64(&mut omap, 48, 4);
     seal(&mut omap);
     blocks[3] = omap;
-    blocks[4] = node(BTNODE_ROOT, 1, &[
-        ((1026, 1), 5u64.to_le_bytes().to_vec()),
-        ((1027, 1), 6u64.to_le_bytes().to_vec()),
-    ]);
-    blocks[5] = node(BTNODE_LEAF, 0, &[
-        ((1026, 2), leaf_val(7)),
-        ((1026, 8), leaf_val(8)),
-        ((1026, 12), leaf_val(11)), // newer than the checkpoint: ignored
-    ]);
-    blocks[6] = node(BTNODE_LEAF, 0, &[
-        ((1027, 4), leaf_val(9)),
-        ((1028, 4), leaf_val(10)),
-    ]);
+    blocks[4] = node(
+        BTNODE_ROOT,
+        1,
+        &[
+            ((1026, 1), 5u64.to_le_bytes().to_vec()),
+            ((1027, 1), 6u64.to_le_bytes().to_vec()),
+        ],
+    );
+    blocks[5] = node(
+        BTNODE_LEAF,
+        0,
+        &[
+            ((1026, 2), leaf_val(7)),
+            ((1026, 8), leaf_val(8)),
+            ((1026, 12), leaf_val(11)), // newer than the checkpoint: ignored
+        ],
+    );
+    blocks[6] = node(
+        BTNODE_LEAF,
+        0,
+        &[((1027, 4), leaf_val(9)), ((1028, 4), leaf_val(10))],
+    );
     blocks[7] = apsb("Old Preboot", 0x10, 1);
     blocks[8] = apsb("Preboot", 0x10, 100);
     blocks[9] = apsb("Fotos", 0, 2000);
@@ -117,7 +126,10 @@ fn container() -> Vec<Vec<u8>> {
 
 fn reader(blocks: Vec<Vec<u8>>) -> impl FnMut(u64, u64) -> Option<Vec<u8>> {
     let disk: Vec<u8> = blocks.concat();
-    move |at, len| disk.get(at as usize..(at + len) as usize).map(<[u8]>::to_vec)
+    move |at, len| {
+        disk.get(at as usize..(at + len) as usize)
+            .map(<[u8]>::to_vec)
+    }
 }
 
 #[test]
@@ -164,8 +176,16 @@ fn only_macos_volumes_still_give_a_name() {
         block_size: 4096,
         block_count: 1,
         volumes: vec![
-            Volume { name: "Preboot".into(), role: 0x10, used: 1 },
-            Volume { name: "Macintosh HD".into(), role: 0x1, used: 1 },
+            Volume {
+                name: "Preboot".into(),
+                role: 0x10,
+                used: 1,
+            },
+            Volume {
+                name: "Macintosh HD".into(),
+                role: 0x1,
+                used: 1,
+            },
         ],
     };
     assert_eq!(c.name().as_deref(), Some("Macintosh HD"));
