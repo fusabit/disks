@@ -11,13 +11,15 @@
 //! crate and never opens a device; recognising ext and NTFS partitions
 //! (reading their first bytes) happens here, in [`probe`].
 
-#[cfg(unix)]
 pub mod journal;
 #[cfg(unix)]
 pub mod probe;
-#[cfg(unix)]
 pub mod raw;
 pub mod tool;
+#[cfg(windows)]
+pub mod win;
+#[cfg(windows)]
+mod winstorage;
 
 use std::fmt;
 

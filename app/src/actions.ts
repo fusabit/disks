@@ -132,6 +132,18 @@ const FS_OPTIONS: { value: NewFs; label: string; help: string }[] = [
   { value: "ext2", label: "ext2", help: "Linux, no journal: older systems and small flash media. macOS can't open it without extra software. Name: up to 16 characters." },
 ];
 
+/** The file systems this platform can make: those core gave limits for
+ *  (`new_fs_limits`; Windows: exFAT, FAT32, FAT16, NTFS). Every one
+ *  before the limits are loaded (demo data in a plain browser). */
+function fsOptions(): typeof FS_OPTIONS {
+  return fsLimits.size === 0 ? FS_OPTIONS : FS_OPTIONS.filter((o) => fsLimits.has(o.value));
+}
+
+/** `fs` if this platform can make it, else exFAT. */
+function offered(fs: NewFs): NewFs {
+  return fsOptions().some((o) => o.value === fs) ? fs : "exfat";
+}
+
 /** File systems made without a name when the field is left empty. */
 const NO_DEFAULT_NAME: NewFs[] = ["ext4", "ext3", "ext2", "ntfs"];
 
@@ -338,7 +350,7 @@ export async function newPartitionDialog(opts: {
     markFits(fsGroup, size);
     check.run();
   };
-  const fsGroup = segmented("File system", FS_OPTIONS, fs, setFs);
+  const fsGroup = segmented("File system", fsOptions(), fs, setFs);
 
   dialog = openDialog({
     title: "New Partition",
@@ -446,7 +458,7 @@ export function formatDialog(opts: {
     ext2: "ext2",
     ntfs: "ntfs",
   };
-  let fs: NewFs = current[part.fs.key] ?? "exfat";
+  let fs: NewFs = offered(current[part.fs.key] ?? "exfat");
   if (fs === "apfs" && d.scheme.kind === "mbr") fs = "exfat";
   let name = part.volumeName ?? "";
 
@@ -464,7 +476,7 @@ export function formatDialog(opts: {
     nameFld.refresh();
     check.run();
   };
-  const fsGroup = segmented("File system", FS_OPTIONS, fs, setFs);
+  const fsGroup = segmented("File system", fsOptions(), fs, setFs);
   markFits(fsGroup, opts.size);
   nameInput.addEventListener("input", () => {
     name = nameInput.value;

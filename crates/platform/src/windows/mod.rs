@@ -14,9 +14,9 @@
 //! `\Device\HarddiskN\PartitionM`, "Partition M" in diskpart).
 
 mod assemble;
-pub mod protect;
 #[cfg(target_os = "windows")]
 pub mod disk_events;
+pub mod protect;
 #[cfg(target_os = "windows")]
 mod run;
 

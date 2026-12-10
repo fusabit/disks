@@ -104,6 +104,12 @@ fn subcommand_writes(program: Program, args: &[String]) -> Option<bool> {
                 .then_some(true)
         }
         Program::Bundled(tool) => return bundled_writes(tool, args),
+        Program::WinStorage => {
+            let (_, n) = fusabit_core::commands::windows::VERBS
+                .iter()
+                .find(|(v, _)| *v == first)?;
+            return (args.len() == n + 1).then_some(first != "scan");
+        }
         Program::Diskutil => {}
     }
     Some(match first {
@@ -227,6 +233,9 @@ pub fn check(cmd: &ToolCommand, disk: &Disk, policy: Policy) -> Result<(), ToolE
             return refuse(format!("{id} is not part of {}", disk.id));
         }
     }
+    if cmd.program == Program::WinStorage {
+        check_win_storage(cmd, disk)?;
+    }
     if let Program::Bundled(tool) = cmd.program {
         // Exactly one device: a raw partition of this disk, never the
         // whole disk (that would overwrite the partition table).
@@ -259,6 +268,85 @@ pub fn check(cmd: &ToolCommand, disk: &Disk, policy: Policy) -> Result<(), ToolE
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn run_windows(
+    cmd: &ToolCommand,
+    disk: &Disk,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<ToolOutput, ToolError> {
+    match cmd.program {
+        Program::WinStorage => crate::winstorage::run(cmd, disk),
+        Program::PartitionTable => crate::raw::write_table(cmd, disk, progress),
+        _ => Err(ToolError::Refused(format!(
+            "not a command Windows runs: {}",
+            cmd.display()
+        ))),
+    }
+}
+
+#[cfg(not(windows))]
+fn run_windows(
+    _cmd: &ToolCommand,
+    _disk: &Disk,
+    _progress: &mut dyn FnMut(u64, u64),
+) -> Result<ToolOutput, ToolError> {
+    unreachable!("only on Windows")
+}
+
+/// A Windows Storage command names this disk by its number, and a
+/// partition of it by where it starts (`add`: free space; `release`:
+/// also "all"); file systems and partition types are ones we make; no
+/// argument holds a control character.
+fn check_win_storage(cmd: &ToolCommand, disk: &Disk) -> Result<(), ToolError> {
+    use fusabit_core::commands::windows::{disk_number, GPT_BASIC_DATA};
+    let refuse = |why: String| Err(ToolError::Refused(why));
+    let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+    if a.iter().any(|x| x.chars().any(char::is_control)) {
+        return refuse("unexpected argument".into());
+    }
+    if !disk.is_windows()
+        || disk_number(&disk.id).map(|n| n.to_string()).as_deref() != a.get(1).copied()
+    {
+        return refuse(format!("{} is not disk {}", cmd.display(), disk.id));
+    }
+    let starts = |s: &str| {
+        s.parse::<u64>()
+            .ok()
+            .filter(|&o| disk.partitions.iter().any(|p| p.offset == Some(o)))
+    };
+    let types = |t: &str| t == GPT_BASIC_DATA || ["6", "7", "12"].contains(&t);
+    let ok = match a[..] {
+        ["release", _, "all"] => true,
+        ["add", _, start, size, t] => {
+            let (Ok(s), Ok(l)) = (start.parse::<u64>(), size.parse::<u64>()) else {
+                return refuse(format!("bad numbers: {}", cmd.display()));
+            };
+            // Only free space: nothing listed there now.
+            let end = s.checked_add(l).filter(|&e| e <= disk.size);
+            end.is_some_and(|e| {
+                l > 0
+                    && !disk
+                        .partitions
+                        .iter()
+                        .any(|p| p.offset.map_or(true, |ps| s < ps + p.size && ps < e))
+            }) && types(t)
+        }
+        ["format", _, start, fs, _, t] => {
+            starts(start).is_some() && ["NTFS", "FAT32", "exFAT", "FAT"].contains(&fs) && types(t)
+        }
+        ["resize", _, start, size] => {
+            starts(start).is_some() && size.parse::<u64>().is_ok_and(|n| n > 0)
+        }
+        [_, _, start, ..] => starts(start).is_some(),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        refuse(format!("not a change this disk allows: {}", cmd.display()))
+    }
 }
 
 /// The tool could not open the device because it was in use. Tools then
@@ -320,9 +408,13 @@ pub fn run_with_progress(
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<ToolOutput, ToolError> {
     check(cmd, disk, policy)?;
-    // Only the macOS backend exists so far: nothing is run anywhere else
-    // (the Windows app is read-only until its own backend is written).
-    if cfg!(not(target_os = "macos")) {
+    // Windows: Windows' own Storage cmdlets and our table writer; nothing
+    // of the Mac's (diskutil, the bundled tools) is run there.
+    if cfg!(windows) {
+        return run_windows(cmd, disk, progress);
+    }
+    // Only the macOS backend exists otherwise.
+    if cfg!(not(target_os = "macos")) || cmd.program == Program::WinStorage {
         return Err(ToolError::Refused(
             "changes are not available on this platform yet".into(),
         ));
@@ -330,16 +422,8 @@ pub fn run_with_progress(
     let path = match cmd.program {
         Program::Diskutil => std::path::PathBuf::from(cmd.program.path().unwrap_or_default()),
         Program::Bundled(tool) => bundled_tool_path(tool)?,
-        Program::PartitionTable => {
-            #[cfg(unix)]
-            return crate::raw::write_table(cmd, disk, progress);
-            #[cfg(not(unix))]
-            let _ = progress;
-            #[cfg(not(unix))]
-            return Err(ToolError::Refused(
-                "table writes are not supported here yet".into(),
-            ));
-        }
+        Program::PartitionTable => return crate::raw::write_table(cmd, disk, progress),
+        Program::WinStorage => unreachable!("refused above"),
     };
     let mut child = base_command(&path, cmd.program)
         .args(&cmd.args)

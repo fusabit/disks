@@ -96,6 +96,19 @@ impl NewFs {
         NewFs::Ext2,
     ];
 
+    /// What Windows can make (natively, `Format-Volume`), in the same
+    /// order: no APFS, HFS+ or ext yet.
+    pub const WINDOWS: [NewFs; 4] = [NewFs::Exfat, NewFs::Fat32, NewFs::Fat16, NewFs::Ntfs];
+
+    /// The file systems the dialogs offer on this platform.
+    pub fn available(windows: bool) -> &'static [NewFs] {
+        if windows {
+            &NewFs::WINDOWS
+        } else {
+            &NewFs::ALL
+        }
+    }
+
     pub fn kind(self) -> FsKind {
         match self {
             NewFs::Apfs => FsKind::Apfs,
@@ -835,7 +848,14 @@ pub fn safe_minimum(os_minimum: u64) -> u64 {
 }
 
 /// Why a partition with this file system can't be resized, if it can't.
-fn resize_unsupported(fs: FsKind) -> Option<String> {
+/// Windows (`Resize-Partition`) resizes only NTFS so far.
+fn resize_unsupported(d: &Disk, fs: FsKind) -> Option<String> {
+    if d.is_windows() && fs != FsKind::Ntfs && fs != FsKind::Exfat {
+        return Some(format!(
+            "{} partitions can't be resized on Windows yet: only NTFS can.",
+            fs.label()
+        ));
+    }
     match fs {
         FsKind::Apfs | FsKind::HfsPlus => None,
         // With the bundled resize2fs, ntfsresize and fatresize.
@@ -860,6 +880,12 @@ fn resize_unsupported(fs: FsKind) -> Option<String> {
 /// not store where its partition starts (or we fix the copy: FAT's and
 /// NTFS's "hidden sectors").
 fn move_unsupported(d: &Disk, sim: &DiskPreview, id: &str, fs: FsKind) -> Option<String> {
+    if d.is_windows() && fs != FsKind::Ntfs {
+        return Some(format!(
+            "{} partitions can't be moved on Windows yet: only NTFS can.",
+            fs.label()
+        ));
+    }
     match fs {
         FsKind::HfsPlus | FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 | FsKind::Ntfs => {}
         FsKind::Fat16 | FsKind::Fat32 | FsKind::Exfat => {}
@@ -988,7 +1014,7 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
     // can FAT with clusters fatresize can't handle.
     let fixed = p.fs == FsKind::Exfat || known.is_some_and(|l| l.move_only);
     let unread_unknown = unread && p.fs == FsKind::Unknown;
-    if let Some(reason) = resize_unsupported(p.fs).filter(|_| !fixed && !unread_unknown) {
+    if let Some(reason) = resize_unsupported(d, p.fs).filter(|_| !fixed && !unread_unknown) {
         return Err(reason);
     }
     if p.fs == FsKind::Apfs {
@@ -1080,7 +1106,11 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
 fn resize_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
     let mut info = resize_range_info(d, sim, id);
     if let Some(p) = d.partitions.iter().find(|p| p.id == id) {
-        info.supports = crate::supported::supported(p.fs, p.details_need_admin);
+        info.supports = if d.is_windows() {
+            crate::supported::supported_on_windows(p.fs)
+        } else {
+            crate::supported::supported(p.fs, p.details_need_admin)
+        };
         info.size_action = crate::supported::size_action(info.supports, &info);
         info.size_label = info.size_action.map(|a| a.label());
         info.size_title = info.size_action.map(|a| a.title());
@@ -1097,7 +1127,13 @@ fn resize_range_info(d: &Disk, sim: &DiskPreview, id: &str) -> ResizeInfo {
     match move_range(d, sim, id) {
         Ok((r, move_reason)) => {
             let (edge_min_start, edge_max_start) = start_edge_range(&r, move_reason.as_deref());
-            let unavailable = nothing_possible(fs, &r, move_reason.as_deref(), edge_min_start, edge_max_start);
+            let unavailable = nothing_possible(
+                fs,
+                &r,
+                move_reason.as_deref(),
+                edge_min_start,
+                edge_max_start,
+            );
             ResizeInfo {
                 partition: id.into(),
                 current: r.current,
@@ -1336,9 +1372,11 @@ pub fn locked_text(why: &str) -> String {
 /// grown and moved partitions only ever use free space around it.
 fn check_locks(op: &Operation, d: &Disk) -> Result<(), String> {
     let table = || {
-        d.table_locked
-            .as_deref()
-            .map_or(Ok(()), |why| Err(format!("The partition table of this disk can't be replaced or repaired: {why}.")))
+        d.table_locked.as_deref().map_or(Ok(()), |why| {
+            Err(format!(
+                "The partition table of this disk can't be replaced or repaired: {why}."
+            ))
+        })
     };
     let part = |id: &str| {
         d.partitions
@@ -1348,7 +1386,10 @@ fn check_locks(op: &Operation, d: &Disk) -> Result<(), String> {
             .map_or(Ok(()), |why| Err(locked_text(why)))
     };
     match op {
-        Operation::NewPartitionTable { .. } | Operation::Repair { partition: None, .. } => table(),
+        Operation::NewPartitionTable { .. }
+        | Operation::Repair {
+            partition: None, ..
+        } => table(),
         Operation::CreatePartition { .. } => Ok(()),
         Operation::DeletePartition { partition, .. }
         | Operation::FormatPartition { partition, .. }
@@ -1359,6 +1400,40 @@ fn check_locks(op: &Operation, d: &Disk) -> Result<(), String> {
             ..
         } => part(partition),
     }
+}
+
+/// The largest FAT32 file system Windows formats (`Format-Volume`).
+pub const WINDOWS_FAT32_MAX: u64 = 32 * 1024 * MIB;
+
+/// What Windows can't do yet, or does differently (`Disk::is_windows`):
+/// it makes only exFAT, FAT32 (at most 32 GB), FAT16 and NTFS, resizes
+/// and moves only NTFS, and has no repair yet. Nothing for other disks.
+fn check_windows(op: &Operation, d: &Disk) -> Result<(), String> {
+    if !d.is_windows() {
+        return Ok(());
+    }
+    let size_of = |id: &str| d.partitions.iter().find(|p| p.id == id).map(|p| p.size);
+    let (fs, size) = match op {
+        Operation::CreatePartition { fs, size, .. } => (Some(*fs), Some(*size)),
+        Operation::FormatPartition { fs, partition, .. } => (Some(*fs), size_of(partition)),
+        Operation::Repair { .. } => return Err("Repairing is not available on Windows yet.".into()),
+        _ => (None, None),
+    };
+    if let Some(fs) = fs {
+        if !NewFs::WINDOWS.contains(&fs) {
+            return Err(format!(
+                "{} can't be made on Windows. Choose exFAT, FAT32, FAT16 or NTFS.",
+                fs.kind().label()
+            ));
+        }
+        if fs == NewFs::Fat32 && size.is_some_and(|s| s > WINDOWS_FAT32_MAX) {
+            return Err(
+                "Windows formats FAT32 only up to 32 GB. Choose exFAT or NTFS for a partition this large."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Apply one operation to the simulated disk. Returns the plain-language
@@ -1850,7 +1925,10 @@ pub fn plan(inv: &Inventory, ops: &[Operation], policy: Policy) -> Plan {
             error = fail(format!("{} is no longer connected.", op.disk()));
             break;
         };
-        if let Err(m) = check_disk(d, inv, policy).and_then(|()| check_locks(op, d)) {
+        if let Err(m) = check_disk(d, inv, policy)
+            .and_then(|()| check_locks(op, d))
+            .and_then(|()| check_windows(op, d))
+        {
             error = fail(m);
             break;
         }

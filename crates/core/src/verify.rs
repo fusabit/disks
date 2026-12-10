@@ -37,10 +37,21 @@ pub fn type_fits(fs: FsKind, type_name: Option<&str>) -> bool {
     match fs {
         FsKind::Apfs => any(&["apple_apfs", "7c3457ef"]),
         FsKind::HfsPlus => any(&["apple_hfs", "48465300"]),
-        FsKind::Exfat | FsKind::Ntfs => any(&["microsoft basic data", "windows_ntfs", "ebd0a0a2"]),
-        FsKind::Fat32 | FsKind::Fat16 | FsKind::Fat12 => {
-            any(&["microsoft basic data", "ebd0a0a2", "dos_fat", "windows_fat"])
-        }
+        // "NTFS/exFAT", "FAT32", "FAT16": Windows' names of MBR types.
+        FsKind::Exfat | FsKind::Ntfs => any(&[
+            "microsoft basic data",
+            "windows_ntfs",
+            "ebd0a0a2",
+            "ntfs/exfat",
+        ]),
+        FsKind::Fat32 | FsKind::Fat16 | FsKind::Fat12 => any(&[
+            "microsoft basic data",
+            "ebd0a0a2",
+            "dos_fat",
+            "windows_fat",
+            "fat32",
+            "fat16",
+        ]),
         FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 => any(&["linux"]),
         _ => true,
     }

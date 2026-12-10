@@ -840,6 +840,7 @@ name = "fusabit-disk-io"
 version = "0.1.0"
 dependencies = [
  "fusabit-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -854,6 +855,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -865,6 +867,7 @@ dependencies = [
  "fusabit-platform",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

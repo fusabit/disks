@@ -13,19 +13,18 @@
 //! the macOS authorization prompt for physical disks, and later as a signed
 //! SMAppService daemon. The request, the checks and the events stay the same.
 
-// The helper runs on macOS only so far. On Windows only the protocol (the
-// app's side of it) and the checks are built; the Windows helper (started
-// through UAC) comes with the first change on Windows: see CLAUDE.md,
-// "Windows".
-#[cfg(unix)]
+// The same helper on macOS and Windows (started through UAC there). Only
+// the file checks differ (`files.rs`: modes and owners; `files_windows.rs`:
+// the folder's ACL and owner, no reparse points), and mounting and
+// ejecting (`release.rs`) is macOS only so far.
 pub mod execute;
 #[cfg(unix)]
 pub mod files;
-#[cfg(unix)]
+#[cfg(windows)]
+#[path = "files_windows.rs"]
+pub mod files;
 pub mod inspect;
-#[cfg(unix)]
 pub mod log;
-#[cfg(unix)]
 pub mod moves;
 pub mod protocol;
 #[cfg(unix)]
@@ -73,14 +72,38 @@ pub fn discover_disks(disks: &[String], detail: Detail) -> Result<Inventory, Str
     Ok(inv)
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn discover_disks(_disks: &[String], _detail: Detail) -> Result<Inventory, String> {
-    Err("Disk listing is only implemented for macOS so far.".into())
+/// Windows: one scan of every disk (Windows' Storage Management, which
+/// also sets the locks on what Windows needs: never taken from the
+/// request).
+#[cfg(windows)]
+pub fn discover() -> Result<Inventory, String> {
+    let started = std::time::Instant::now();
+    let inv = fusabit_platform::windows::discover().map_err(|e| e.to_string())?;
+    log::time("scan of every disk", started);
+    Ok(inv)
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Windows: the same full scan (it reads no device, so there is nothing
+/// to leave out).
+#[cfg(windows)]
+pub fn discover_disks(disks: &[String], detail: Detail) -> Result<Inventory, String> {
+    let started = std::time::Instant::now();
+    let inv = fusabit_platform::windows::discover().map_err(|e| e.to_string())?;
+    log::time(
+        &format!("scan of {} ({detail:?})", disks.join(", ")),
+        started,
+    );
+    Ok(inv)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn discover_disks(_disks: &[String], _detail: Detail) -> Result<Inventory, String> {
+    Err("Disk listing is not implemented on this system.".into())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn discover() -> Result<Inventory, String> {
-    Err("Disk listing is only implemented for macOS so far.".into())
+    Err("Disk listing is not implemented on this system.".into())
 }
 
 /// A disk image attached with `hdiutil` (the same rule as `disk-io`).

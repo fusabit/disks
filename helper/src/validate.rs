@@ -11,10 +11,13 @@ use fusabit_core::{assess, Inventory, ProtectionReason};
 use crate::is_disk_image;
 use crate::protocol::{Request, Task, MAX_OPERATIONS, PROTOCOL_VERSION};
 
-/// A whole-disk identifier: `disk` and digits, nothing else.
+/// A whole-disk identifier: `disk` and digits (macOS) or `PhysicalDrive`
+/// and digits (Windows), nothing else. Either must still be a disk of the
+/// helper's own scan.
 fn is_whole_disk_id(s: &str) -> bool {
     s.strip_prefix("disk")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .or_else(|| s.strip_prefix("PhysicalDrive"))
+        .is_some_and(|n| !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn reason_text(r: &ProtectionReason) -> String {

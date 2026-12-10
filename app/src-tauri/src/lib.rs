@@ -6,13 +6,15 @@
 //! resulting commands in the separate helper.
 //!
 //! - `macos.rs`: the full app (also built on Linux until Linux has its own).
-//! - `windows.rs`: read-only so far: lists disks, changes nothing, and does
-//!   not link the helper or `disk-io` at all.
+//! - `windows.rs`: the Windows app (Apply through the helper, elevated by
+//!   UAC: `helper_client_windows.rs`).
 
 #[cfg(target_os = "macos")]
 mod authorize;
 #[cfg(not(windows))]
 mod helper_client;
+#[cfg(windows)]
+mod helper_client_windows;
 #[cfg(not(windows))]
 mod macos;
 #[cfg(not(windows))]

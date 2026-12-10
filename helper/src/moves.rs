@@ -19,7 +19,25 @@ use std::path::{Path, PathBuf};
 use fusabit_core::{Disk, FsKind, PartitionScheme};
 use serde::{Deserialize, Serialize};
 
+/// Windows: `%ProgramData%\Fusabit Disks` (administrators; the helper
+/// runs elevated) or the user's `%LOCALAPPDATA%\Fusabit Disks`.
+#[cfg(windows)]
+pub fn data_dir(admin: bool) -> PathBuf {
+    let var = if admin { "ProgramData" } else { "LOCALAPPDATA" };
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("Fusabit Disks")
+}
+
+/// Windows: `…\Fusabit Disks\Moves` (see [`data_dir`]).
+#[cfg(windows)]
+pub fn dir(admin: bool, _home: Option<&str>) -> PathBuf {
+    data_dir(admin).join("Moves")
+}
+
 /// The folder for the helper running as root or as the user.
+#[cfg(unix)]
 pub fn dir(root: bool, home: Option<&str>) -> PathBuf {
     if root {
         PathBuf::from("/Library/Application Support/Fusabit Disks/Moves")
@@ -85,15 +103,16 @@ impl MoveRecord {
 /// Keeps `rec` before its copy starts.
 pub fn save(dir: &Path, rec: &MoveRecord) -> Result<(), String> {
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(format!("{}.json", rec.file_name()));
     let json = serde_json::to_vec_pretty(rec).map_err(|e| e.to_string())?;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    o.mode(0o644);
+    let mut f = o
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     f.write_all(&json)

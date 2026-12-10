@@ -6,9 +6,16 @@
 //! disk and the policy. The disk must be unmounted first (`diskutil
 //! unmountDisk`), or macOS refuses to open it for writing (EBUSY).
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
+
+#[cfg(windows)]
+use crate::win::FileExt;
 
 use fusabit_core::commands::ToolCommand;
 use fusabit_core::probe::PROBE_LEN;
@@ -214,7 +221,10 @@ fn io_error(e: std::io::Error, what: &str, cmd: &ToolCommand) -> ToolError {
 
 fn random_guid() -> Result<[u8; 16], std::io::Error> {
     let mut g = [0u8; 16];
+    #[cfg(unix)]
     File::open("/dev/urandom")?.read_exact(&mut g)?;
+    #[cfg(windows)]
+    crate::win::random(&mut g)?;
     // RFC 4122 version 4, stored in GPT's mixed-endian order.
     g[7] = (g[7] & 0x0F) | 0x40;
     g[8] = (g[8] & 0x3F) | 0x80;
@@ -231,12 +241,52 @@ pub fn write_table(
 ) -> Result<ToolOutput, ToolError> {
     let parsed = parse(cmd, disk).map_err(ToolError::Refused)?;
     let b = block(disk);
+    // Windows: the volumes whose sectors this writes are locked and
+    // dismounted for as long as `_held` lives (a whole move); a new table
+    // locks every volume of the disk. Other table changes are made by
+    // Windows itself there (`commands::windows`).
+    #[cfg(windows)]
+    let _held = {
+        let n = crate::win::disk_number(disk)
+            .ok_or_else(|| ToolError::Refused(format!("{} is not a Windows disk", disk.id)))?;
+        let start = match parsed.op {
+            TableOp::New => None,
+            TableOp::Move {
+                from,
+                resume: false,
+                ..
+            } => Some(from),
+            _ => {
+                return Err(ToolError::Refused(format!(
+                    "not a table change made this way on Windows: {}",
+                    cmd.display()
+                )))
+            }
+        };
+        crate::win::lock_volumes(n, start).map_err(|e| match e {
+            crate::win::LockError::InUse(v) => ToolError::Busy {
+                command: cmd.display(),
+                output: format!(
+                    "{v} is in use: an app has files open on it. Close them and try again."
+                ),
+            },
+            crate::win::LockError::Other(why) => ToolError::Failed {
+                command: cmd.display(),
+                output: why,
+            },
+        })?
+    };
+    #[cfg(unix)]
     let node = format!("/dev/r{}", disk.id);
+    #[cfg(unix)]
     let f = OpenOptions::new()
         .read(true)
         .write(true)
         .open(&node)
         .map_err(|e| io_error(e, &format!("open {node}"), cmd))?;
+    #[cfg(windows)]
+    let f = crate::win::open_disk(disk)
+        .map_err(|e| io_error(e, &format!("open {}", disk.device_node), cmd))?;
     // The device just opened must be the disk the scan saw: the name could
     // have passed to another disk since (disconnected and replaced).
     same_device(device_geometry(&f), disk).map_err(ToolError::Refused)?;
@@ -555,6 +605,10 @@ pub fn write_table(
             return Err(io_error(e, "sync", cmd));
         }
     }
+    // Windows reads the table again (and drops the volumes it no longer
+    // lists) before the locks are let go; the step's verification rescans.
+    #[cfg(windows)]
+    let _ = crate::win::update_properties(&f);
     Ok(ToolOutput {
         success: true,
         code: Some(0),
@@ -608,7 +662,11 @@ fn device_geometry(f: &File) -> Option<(u64, u32)> {
         };
         ok.then_some((count, size))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        crate::win::geometry(f)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = f;
         None
@@ -665,6 +723,12 @@ fn table_id(sector0: &[u8], sector1: &[u8], scheme: &str) -> [u8; 16] {
 /// so a chunk the record calls done is really on the disk. Disks that
 /// don't support it are not asked again; a disk that went away fails the
 /// read-back right after.
+#[cfg(windows)]
+fn flush_device(_f: &File) {
+    // `sync_all` (FlushFileBuffers) asks the disk to write its cache.
+}
+
+#[cfg(unix)]
 fn flush_device(f: &File) {
     use std::os::fd::AsRawFd;
     extern "C" {
@@ -1154,6 +1218,7 @@ pub fn read_first_block(disk: &Disk) -> std::io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
 
     /// A scratch file standing in for a disk (never a device).
     fn scratch(name: &str, len: usize) -> (std::path::PathBuf, File) {

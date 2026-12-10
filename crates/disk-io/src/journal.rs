@@ -32,7 +32,25 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+#[cfg(windows)]
+use crate::win::FileExt;
+
+/// Windows: the record's folder (`%ProgramData%`, as administrator) has
+/// the folder's own permissions; there are no Unix modes.
+#[cfg(windows)]
+trait OpenOptionsExt {
+    fn mode(&mut self, _mode: u32) -> &mut Self;
+}
+
+#[cfg(windows)]
+impl OpenOptionsExt for OpenOptions {
+    fn mode(&mut self, _mode: u32) -> &mut Self {
+        self
+    }
+}
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 

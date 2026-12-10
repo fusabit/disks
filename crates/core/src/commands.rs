@@ -51,6 +51,8 @@
 //! limits in `crate::probe::fat_limits` keep the type.
 
 use crate::model::{Disk, Partition};
+
+pub mod windows;
 use crate::ops::{DiskPreview, NewFs, Operation, RegionContent, SimScheme, TableScheme};
 use crate::table::EntryKind;
 
@@ -111,6 +113,10 @@ pub enum Program {
     PartitionTable,
     /// A tool bundled in the app; `disk-io` finds it inside the bundle.
     Bundled(FsTool),
+    /// Windows' Storage Management cmdlets: one fixed PowerShell script per
+    /// verb inside `disk-io` ([`windows::VERBS`]), arguments passed as
+    /// environment variables, never as script text.
+    WinStorage,
 }
 
 impl Program {
@@ -119,7 +125,7 @@ impl Program {
     pub fn path(self) -> Option<&'static str> {
         match self {
             Program::Diskutil => Some("/usr/sbin/diskutil"),
-            Program::PartitionTable | Program::Bundled(_) => None,
+            Program::PartitionTable | Program::Bundled(_) | Program::WinStorage => None,
         }
     }
 
@@ -129,6 +135,7 @@ impl Program {
             Program::Diskutil => "diskutil",
             Program::PartitionTable => "fusabit-write-table",
             Program::Bundled(t) => t.file_name(),
+            Program::WinStorage => "windows-storage",
         }
     }
 }
@@ -285,6 +292,15 @@ impl ToolCommand {
                 .parse::<u64>()
                 .map_or(s.to_string(), crate::units::format_bytes)
         };
+        if self.program == Program::WinStorage {
+            return windows::change(self, |s| match s.parse::<u64>() {
+                Ok(b) => format!(
+                    "{} from the start of the disk",
+                    crate::units::format_bytes(b)
+                ),
+                Err(_) => s.to_string(),
+            });
+        }
         let dev = |d: &str| device_target(d).unwrap_or(d).to_string();
         let last = a.last().copied().unwrap_or("");
         let text = match (self.program, a.as_slice()) {
@@ -645,6 +661,9 @@ pub fn for_operation(
     d: &Disk,
     before: &DiskPreview,
 ) -> Result<Vec<ToolCommand>, String> {
+    if d.is_windows() {
+        return windows::for_operation(op, d, before);
+    }
     let id = d.id.as_str();
     match op {
         // A completely empty table, written by our own table writer (no
@@ -1344,32 +1363,23 @@ pub fn locked_conflict(cmd: &ToolCommand, d: &Disk) -> Option<String> {
             return Some(format!("{} is locked", p.id));
         }
     }
-    if cmd.program != Program::PartitionTable {
-        return None;
-    }
     let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
     let num = |s: &str| s.parse::<u64>().ok();
-    let extents: Vec<(u64, u64)> = match args[..] {
-        ["new", ..] => {
-            return d
-                .table_locked
-                .as_ref()
-                .map(|why| format!("the partition table of {} is locked: {why}", d.id))
+    let extents: Vec<(u64, u64)> = match (cmd.program, &args[..]) {
+        (Program::WinStorage, [_, _, "all", ..]) => {
+            return (!locked.is_empty() || d.table_locked.is_some())
+                .then(|| format!("{} has locked partitions", d.id))
         }
-        ["add", _, _, start, size, ..] | ["edit", _, _, start, size, _] => {
-            let s = num(start)?;
-            vec![(s, num(size).unwrap_or(1).max(1))]
+        (Program::WinStorage, ["add", _, start, size, ..]) => {
+            vec![(num(start)?, num(size)?.max(1))]
         }
-        ["delete", _, _, start] => vec![(num(start)?, 1)],
-        ["move" | "resume", _, _, from, to, len, ..] => {
-            let len = num(len)?.max(1);
-            vec![(num(from)?, len), (num(to)?, len)]
-        }
-        _ => {
-            return (!locked.is_empty()).then(|| {
-                format!("unknown table command on a disk with locked partitions: {}", cmd.display())
-            })
-        }
+        (Program::WinStorage, [_, _, start, ..]) => vec![(num(start)?, 1)],
+        (Program::WinStorage, _) => return Some(format!("unknown command: {}", cmd.display())),
+        (Program::PartitionTable, _) => match table_extents(cmd, d, &locked, &args) {
+            Ok(v) => v,
+            Err(r) => return r,
+        },
+        _ => return None,
     };
     for (start, len) in extents {
         for p in &locked {
@@ -1377,9 +1387,48 @@ pub fn locked_conflict(cmd: &ToolCommand, d: &Disk) -> Option<String> {
                 return Some(format!("{} is locked and its start is unknown", p.id));
             };
             if start < ps + p.size && ps < start.saturating_add(len) {
-                return Some(format!("the change at byte {start} overlaps {}, which is locked", p.id));
+                return Some(format!(
+                    "the change at byte {start} overlaps {}, which is locked",
+                    p.id
+                ));
             }
         }
     }
     None
+}
+
+/// The places a table command writes. `Err(r)`: `locked_conflict`
+/// answers `r` at once (refused, or nothing to check).
+fn table_extents(
+    cmd: &ToolCommand,
+    d: &Disk,
+    locked: &[&Partition],
+    args: &[&str],
+) -> Result<Vec<(u64, u64)>, Option<String>> {
+    let num = |s: &str| s.parse::<u64>().ok().ok_or(None);
+    Ok(match args {
+        ["new", ..] => {
+            return Err(d
+                .table_locked
+                .as_ref()
+                .map(|why| format!("the partition table of {} is locked: {why}", d.id)))
+        }
+        ["add", _, _, start, size, ..] | ["edit", _, _, start, size, _] => {
+            let s = num(start)?;
+            vec![(s, size.parse::<u64>().unwrap_or(1).max(1))]
+        }
+        ["delete", _, _, start] => vec![(num(start)?, 1)],
+        ["move" | "resume", _, _, from, to, len, ..] => {
+            let len = num(len)?.max(1);
+            vec![(num(from)?, len), (num(to)?, len)]
+        }
+        _ => {
+            return Err((!locked.is_empty()).then(|| {
+                format!(
+                    "unknown table command on a disk with locked partitions: {}",
+                    cmd.display()
+                )
+            }))
+        }
+    })
 }

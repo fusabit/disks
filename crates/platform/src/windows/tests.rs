@@ -1,7 +1,7 @@
 use fusabit_core::{FsKind, Location, PartitionScheme, ProtectionReason};
 
-use super::*;
 use super::protect;
+use super::*;
 
 const SCAN: &str = include_str!("../../tests/fixtures/windows-scan.json");
 
@@ -133,10 +133,10 @@ fn the_windows_disk_locks_only_what_windows_needs() {
     assert_eq!(
         locks(&d),
         [
-            Some(protect::NEEDED_TO_START), // Microsoft Reserved
-            Some(protect::RUNS_FROM_IT),    // C:
+            Some(protect::NEEDED_TO_START),  // Microsoft Reserved
+            Some(protect::RUNS_FROM_IT),     // C:
             Some(protect::SYSTEM_PARTITION), // EFI it started from
-            Some(protect::NEEDED_TO_START), // recovery
+            Some(protect::NEEDED_TO_START),  // recovery
         ]
     );
     assert_eq!(d.table_locked.as_deref(), Some(protect::TABLE));
@@ -157,7 +157,12 @@ fn page_and_hibernation_files_lock_their_partition_only() {
 
 #[test]
 fn every_other_disk_and_partition_is_free() {
-    for id in ["PhysicalDrive3", "PhysicalDrive4", "PhysicalDrive5", "PhysicalDrive6"] {
+    for id in [
+        "PhysicalDrive3",
+        "PhysicalDrive4",
+        "PhysicalDrive5",
+        "PhysicalDrive6",
+    ] {
         let d = disk(id);
         assert!(!d.protection.is_protected, "{id}: {:?}", d.protection);
         assert!(locks(&d).iter().all(Option::is_none), "{id}");
@@ -207,7 +212,10 @@ fn efi_msr_and_recovery_lock_only_on_the_windows_disk() {
 #[test]
 fn a_boot_disk_without_a_known_windows_partition_is_locked_whole() {
     let inv = scan_with(|s| s.disks[5].is_boot = Some(true));
-    assert_eq!(usb(&inv).protection.reasons, vec![ProtectionReason::BootDisk]);
+    assert_eq!(
+        usb(&inv).protection.reasons,
+        vec![ProtectionReason::BootDisk]
+    );
 }
 
 #[test]

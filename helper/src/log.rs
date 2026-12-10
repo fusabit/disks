@@ -8,15 +8,26 @@
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
 
+#[cfg(unix)]
 const O_NOFOLLOW: i32 = 0x0100; // macOS <sys/fcntl.h>
 const MAX_BYTES: u64 = 1024 * 1024;
 
+/// Windows: `%ProgramData%\Fusabit Disks\Logs\helper.log` as
+/// administrator (the helper always runs elevated there), else the
+/// user's `%LOCALAPPDATA%`.
+#[cfg(windows)]
+pub fn path(admin: bool, _home: Option<&str>) -> PathBuf {
+    crate::moves::data_dir(admin).join(r"Logs\helper.log")
+}
+
 /// Where the helper logs: as root, or as the user with this home folder.
+#[cfg(unix)]
 pub fn path(root: bool, home: Option<&str>) -> PathBuf {
     if root {
         PathBuf::from("/Library/Logs/Fusabit Disks/helper.log")
@@ -53,17 +64,20 @@ impl Log {
     pub fn open(path: PathBuf) -> Log {
         let file = (|| -> std::io::Result<fs::File> {
             if let Some(dir) = path.parent() {
-                DirBuilder::new().recursive(true).mode(0o755).create(dir)?;
+                let mut b = DirBuilder::new();
+                b.recursive(true);
+                #[cfg(unix)]
+                b.mode(0o755);
+                b.create(dir)?;
             }
             if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
                 let _ = fs::rename(&path, path.with_extension("log.1"));
             }
-            OpenOptions::new()
-                .append(true)
-                .create(true)
-                .custom_flags(O_NOFOLLOW)
-                .mode(0o644)
-                .open(&path)
+            let mut o = OpenOptions::new();
+            o.append(true).create(true);
+            #[cfg(unix)]
+            o.custom_flags(O_NOFOLLOW).mode(0o644);
+            o.open(&path)
         })()
         .ok();
         if let (Some(f), Ok(mut guard)) = (file.as_ref(), TIMES.lock()) {
@@ -108,6 +122,14 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
+    fn admins_log_in_program_data() {
+        assert!(path(true, None).ends_with(r"Fusabit Disks\Logs\helper.log"));
+        assert!(path(true, None).starts_with(std::env::var_os("ProgramData").unwrap()));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn root_logs_in_library_logs_and_users_in_their_home() {
         assert_eq!(
             path(true, Some("/Users/x")),

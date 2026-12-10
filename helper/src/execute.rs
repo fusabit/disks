@@ -22,9 +22,11 @@ use std::path::Path;
 
 use fusabit_core::commands::{self, Program, ToolCommand};
 use fusabit_core::ops::{self, Operation, Policy, RegionContent};
+#[cfg(unix)]
+use fusabit_core::probe;
 use fusabit_core::units::format_bytes;
+use fusabit_core::verify;
 use fusabit_core::{assess, Disk, FsKind, Inventory, Partition};
-use fusabit_core::{probe, verify};
 use fusabit_disk_io::tool::{self as diskio, ToolError};
 
 use crate::moves::{self, MoveRecord};
@@ -106,11 +108,9 @@ fn hold(disk: &str) -> Result<Box<dyn Hold>, String> {
 /// diskutil commands that mount what they make or need the volume
 /// mounted: mounts are let through while they run.
 fn is_unmount(cmd: &ToolCommand) -> bool {
-    cmd.program == Program::Diskutil
-        && matches!(
-            cmd.args.first().map(String::as_str),
-            Some("unmount" | "unmountDisk")
-        )
+    let first = cmd.args.first().map(String::as_str);
+    (cmd.program == Program::Diskutil && matches!(first, Some("unmount" | "unmountDisk")))
+        || (cmd.program == Program::WinStorage && first == Some("release"))
 }
 
 fn lets_mount(cmd: &ToolCommand) -> bool {
@@ -141,6 +141,10 @@ fn changes_identifiers(cmd: &ToolCommand) -> bool {
                 )
         }
         Program::Bundled(_) => false,
+        // Windows renumbers partitions after adding or deleting one; its
+        // commands name partitions by where they start, so nothing needs
+        // resolving, but the identifiers seen before are stale.
+        Program::WinStorage => cmd.writes,
     }
 }
 
@@ -621,9 +625,8 @@ impl From<ToolError> for Halt {
 /// removes it a moment after the device; a failing command waits up to
 /// about two seconds for that.
 fn is_gone(disk: &str) -> bool {
-    let node = format!("/dev/{disk}");
     for attempt in 0..10 {
-        if !Path::new(&node).exists() {
+        if !node_exists(disk) {
             return true;
         }
         if attempt < 9 {
@@ -804,11 +807,29 @@ fn run_commands(
                     .map(|p| p.id.clone())
                     .collect();
                 let mut items = in_use_of(&disk, &mounted);
+                // Windows: the volume could not be locked; Windows does
+                // not say which app holds it.
+                if cmd.program == Program::WinStorage && matches!(e, ToolError::Busy { .. }) {
+                    let at = cmd.args.get(2).and_then(|s| s.parse::<u64>().ok());
+                    items.extend(
+                        disk.partitions
+                            .iter()
+                            .filter(|p| at.map_or(p.mount_point.is_some(), |o| p.offset == Some(o)))
+                            .map(|p| InUse {
+                                partition: p.id.clone(),
+                                name: p.display_name.clone(),
+                                apps: vec![],
+                            }),
+                    );
+                }
                 if items.is_empty() {
                     #[cfg(target_os = "macos")]
                     let dissenter = fusabit_platform::macos::in_use::parse_dissenter(&text);
                     #[cfg(not(target_os = "macos"))]
-                    let dissenter: Option<String> = None;
+                    let dissenter: Option<String> = {
+                        let _ = &text;
+                        None
+                    };
                     if let (Some(app), Some(p)) = (
                         dissenter,
                         disk.partitions.iter().find(|p| p.mount_point.is_some()),
@@ -843,7 +864,26 @@ fn is_listed(inv: &Inventory, id: &str) -> bool {
 
 /// The device node is gone right now (no waiting).
 fn is_gone_now(disk: &str) -> bool {
-    !Path::new(&format!("/dev/{disk}")).exists()
+    !node_exists(disk)
+}
+
+/// The whole disk's device is there (`/dev/diskN`; Windows:
+/// `\\.\PhysicalDriveN`, opened with no access rights: nothing is read).
+fn node_exists(disk: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        disk.starts_with("PhysicalDrive")
+            && std::fs::OpenOptions::new()
+                .access_mode(0)
+                .share_mode(3)
+                .open(format!(r"\\.\{disk}"))
+                .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        Path::new(&format!("/dev/{disk}")).exists()
+    }
 }
 
 /// Finishes the move `rec` describes on `disk_id` (validated: the disk
@@ -977,6 +1017,11 @@ fn remount(
     pins: &Pins,
     emit: &mut dyn FnMut(Event),
 ) {
+    // Windows mounts what it can by itself (a new partition got a drive
+    // letter in its own step).
+    if cfg!(windows) {
+        return;
+    }
     // The scan that verified the last step, when the run ended with it.
     let Some(inv) = last.or_else(|| scan(Detail::Layout).ok()) else {
         return;

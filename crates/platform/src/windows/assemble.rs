@@ -342,7 +342,16 @@ fn partition(scan: &Scan, p: &WinPartition) -> Partition {
             .filter(|&b| b > 0),
         mount_point,
         apfs_container: None,
-        resize_limits: None,
+        // NTFS: estimated from the space in use Windows reports (no
+        // administrator rights needed); `Resize-Partition` refuses at
+        // Apply what Windows can't do, and the step is verified.
+        resize_limits: (fs == FsKind::Ntfs)
+            .then(|| vol.and_then(|v| Some(v.size?.saturating_sub(v.size_remaining?))))
+            .flatten()
+            .map(|used| fusabit_core::ResizeLimits {
+                estimated: true,
+                ..fusabit_core::probe::limits(used, p.size)
+            }),
         // Windows mounts no volume on it: what it holds can only be read
         // from the device, which needs administrator rights.
         details_need_admin: vol.is_none()

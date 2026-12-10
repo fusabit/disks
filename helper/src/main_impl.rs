@@ -25,10 +25,40 @@ use fusabit_helper::log::{self, Log};
 use fusabit_helper::protocol::{Event, Task};
 use fusabit_helper::{discover, discover_disks, execute, files, inspect, moves, validate};
 
+#[cfg(unix)]
 extern "C" {
     fn getuid() -> u32;
     fn geteuid() -> u32;
     fn setuid(uid: u32) -> i32;
+}
+
+/// Windows: whether this process runs elevated (UAC), the counterpart of
+/// root on the Mac: it decides where the log and move records are kept.
+#[cfg(windows)]
+fn elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: our own process's token, queried and closed here.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut e as *mut _ as *mut core::ffi::c_void,
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        ) != 0;
+        CloseHandle(token);
+        ok && e.TokenIsElevated != 0
+    }
 }
 
 static ROOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -39,13 +69,21 @@ pub fn main() -> ExitCode {
     // Authorization Services starts tools with only the effective user id
     // set to root; make the real one root too, so every tool we start
     // (diskutil, mke2fs, ...) sees a plain root process.
+    #[cfg(unix)]
     // SAFETY: plain system calls without pointers.
     let (uid, euid) = unsafe { (getuid(), geteuid()) };
+    #[cfg(unix)]
     if euid == 0 && uid != 0 {
         // SAFETY: as above.
         unsafe { setuid(0) };
     }
+    #[cfg(unix)]
     let root = euid == 0;
+    // Windows: "root" is an elevated process; there is no user id.
+    #[cfg(windows)]
+    let root = elevated();
+    #[cfg(windows)]
+    let (uid, euid) = (u32::from(!root), u32::from(!root));
     ROOT.store(root, std::sync::atomic::Ordering::Relaxed);
     let mut log = Log::open(log::path(root, std::env::var("HOME").ok().as_deref()));
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -70,7 +108,13 @@ fn run(args: &[String], invoker: u32, log: &mut Log) -> u8 {
             return 64;
         }
     };
-    let dir = match files::work_dir(request, events, Some(invoker)) {
+    #[cfg(windows)]
+    let _ = invoker;
+    #[cfg(windows)]
+    let dir = files::work_dir(request, events);
+    #[cfg(unix)]
+    let dir = files::work_dir(request, events, Some(invoker));
+    let dir = match dir {
         Ok(d) => d,
         Err(e) => {
             eprintln!("fusabit-helper: {e}");

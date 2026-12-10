@@ -302,6 +302,10 @@ fn partition_types_fit_their_file_systems() {
     assert!(type_fits(FsKind::Ntfs, Some("Microsoft Basic Data")));
     assert!(type_fits(FsKind::Exfat, Some("Windows_NTFS")));
     assert!(type_fits(FsKind::Fat32, Some("DOS_FAT_32")));
+    // Windows' names of MBR types.
+    assert!(type_fits(FsKind::Exfat, Some("NTFS/exFAT")));
+    assert!(type_fits(FsKind::Fat16, Some("FAT16")));
+    assert!(!type_fits(FsKind::Ntfs, Some("FAT32")));
     assert!(type_fits(FsKind::Fat32, Some("Windows_FAT_32")));
     assert!(type_fits(FsKind::HfsPlus, Some("Apple_HFS")));
     assert!(type_fits(FsKind::Apfs, Some("Apple_APFS")));

@@ -21,8 +21,20 @@ tauri = { version = "2", features = [] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
-# The write path (helper, disk-io): not built into the Windows app yet,
-# which only lists disks (CLAUDE.md, "Windows").
+# macOS: the app also runs disk-io itself (mount, eject). Windows: only
+# the helper's protocol and client side; the helper does every change.
 [target.'cfg(not(windows))'.dependencies]
 fusabit-disk-io = { workspace = true }
 fusabit-helper = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+fusabit-helper = { workspace = true }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+  "Win32_System_Registry",
+  "Win32_UI_Shell",
+] }

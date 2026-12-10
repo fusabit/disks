@@ -1,0 +1,314 @@
+//! Windows commands and rules, on a synthetic Windows disk.
+
+use super::*;
+use crate::model::{Location, Partition, PartitionScheme};
+use crate::ops::{plan, Plan, Policy, TableScheme};
+use crate::safety::Protection;
+use crate::units::MIB;
+use crate::{Inventory, ResizeLimits};
+
+const DISK: &str = "PhysicalDrive7";
+const NTFS_AT: u64 = MIB;
+const EXFAT_AT: u64 = 501 * MIB;
+const FREE_AT: u64 = 801 * MIB;
+
+fn part(n: u32, offset: u64, size: u64, fs: FsKind, mount: Option<&str>) -> Partition {
+    Partition {
+        id: format!("Harddisk7Partition{n}"),
+        offset: Some(offset),
+        size,
+        type_name: Some("Basic data".into()),
+        filesystem: None,
+        fs,
+        display_name: "Data".into(),
+        volume_name: Some("Data".into()),
+        mount_point: mount.map(str::to_string),
+        free_space: None,
+        fs_block_size: None,
+        apfs_container: None,
+        resize_limits: None,
+        details_need_admin: false,
+        has_files: None,
+        locked: None,
+    }
+}
+
+fn disk(scheme: PartitionScheme) -> Disk {
+    let mut ntfs = part(1, NTFS_AT, 500 * MIB, FsKind::Ntfs, Some("E:\\"));
+    ntfs.resize_limits = Some(ResizeLimits {
+        min: 100 * MIB,
+        max: 500 * MIB,
+        estimated: true,
+        ..Default::default()
+    });
+    let mut d = Disk {
+        id: DISK.into(),
+        device_node: r"\\.\PhysicalDrive7".into(),
+        size: 2048 * MIB,
+        media_name: None,
+        scheme,
+        bus: Some("Disk Image".into()),
+        location: Location::External,
+        is_virtual: true,
+        image_path: None,
+        removable: false,
+        ejectable: true,
+        block_size: Some(512),
+        partitions: vec![ntfs, part(2, EXFAT_AT, 300 * MIB, FsKind::Exfat, None)],
+        protection: Protection::default(),
+        table_locked: None,
+    };
+    d.protection = crate::assess(&d);
+    d
+}
+
+fn run(d: Disk, ops: &[Operation]) -> Plan {
+    let inv = Inventory {
+        disks: vec![d],
+        unattached_containers: vec![],
+        details_pending: false,
+    };
+    plan(&inv, ops, Policy::from_images_only(None))
+}
+
+fn commands(d: Disk, op: Operation) -> Vec<String> {
+    let p = run(d, &[op]);
+    assert_eq!(p.error, None);
+    p.steps[0].commands.clone()
+}
+
+fn create(fs: NewFs, name: &str) -> Operation {
+    Operation::CreatePartition {
+        disk: DISK.into(),
+        offset: FREE_AT,
+        size: 300 * MIB,
+        fs,
+        name: name.into(),
+        start: None,
+    }
+}
+
+fn resize(n: u32, size: u64, new_start: Option<u64>) -> Operation {
+    Operation::ResizePartition {
+        disk: DISK.into(),
+        partition: format!("Harddisk7Partition{n}"),
+        offset: None,
+        size,
+        new_start,
+    }
+}
+
+#[test]
+fn create_is_new_partition_exactly_where_the_preview_puts_it() {
+    let gpt = commands(disk(PartitionScheme::Gpt), create(NewFs::Ntfs, "Work"));
+    assert_eq!(
+        gpt,
+        [
+            format!(
+                "windows-storage add 7 {FREE_AT} {} '{GPT_BASIC_DATA}'",
+                300 * MIB
+            ),
+            format!("windows-storage format 7 {FREE_AT} NTFS Work '{GPT_BASIC_DATA}'"),
+            format!("windows-storage letter 7 {FREE_AT}"),
+        ]
+    );
+    let mbr = commands(disk(PartitionScheme::Mbr), create(NewFs::Fat32, "cam"));
+    assert_eq!(
+        mbr[0],
+        format!("windows-storage add 7 {FREE_AT} {} 12", 300 * MIB)
+    );
+    assert_eq!(
+        mbr[1],
+        format!("windows-storage format 7 {FREE_AT} FAT32 CAM 12")
+    );
+    let fat16 = commands(disk(PartitionScheme::Mbr), create(NewFs::Fat16, "old"));
+    assert_eq!(
+        fat16[1],
+        format!("windows-storage format 7 {FREE_AT} FAT OLD 6")
+    );
+}
+
+#[test]
+fn delete_and_format_release_the_volume_first() {
+    let del = Operation::DeletePartition {
+        disk: DISK.into(),
+        partition: "Harddisk7Partition2".into(),
+        offset: None,
+    };
+    assert_eq!(
+        commands(disk(PartitionScheme::Gpt), del),
+        [
+            format!("windows-storage release 7 {EXFAT_AT}"),
+            format!("windows-storage delete 7 {EXFAT_AT}"),
+        ]
+    );
+    let fmt = |n: u32| Operation::FormatPartition {
+        disk: DISK.into(),
+        partition: format!("Harddisk7Partition{n}"),
+        offset: None,
+        fs: NewFs::Exfat,
+        name: "Photos".into(),
+    };
+    // Mounted: it keeps its letter.
+    assert_eq!(
+        commands(disk(PartitionScheme::Mbr), fmt(1)),
+        [
+            format!("windows-storage release 7 {NTFS_AT}"),
+            format!("windows-storage format 7 {NTFS_AT} exFAT Photos 7"),
+        ]
+    );
+    // Not mounted: it gets one, like a new partition.
+    assert_eq!(commands(disk(PartitionScheme::Gpt), fmt(2)).len(), 3);
+}
+
+#[test]
+fn rename_sets_the_volume_label() {
+    let op = Operation::RenamePartition {
+        disk: DISK.into(),
+        partition: "Harddisk7Partition1".into(),
+        offset: None,
+        name: "Projects 2026".into(),
+    };
+    assert_eq!(
+        commands(disk(PartitionScheme::Gpt), op),
+        [format!("windows-storage label 7 {NTFS_AT} 'Projects 2026'")]
+    );
+}
+
+#[test]
+fn ntfs_resizes_natively_and_moves_with_our_copy() {
+    assert_eq!(
+        commands(disk(PartitionScheme::Gpt), resize(1, 300 * MIB, None)),
+        [format!("windows-storage resize 7 {NTFS_AT} {}", 300 * MIB)]
+    );
+    // Delete the exFAT, then move the NTFS right while shrinking.
+    let del = Operation::DeletePartition {
+        disk: DISK.into(),
+        partition: "Harddisk7Partition2".into(),
+        offset: None,
+    };
+    let to = 600 * MIB;
+    let p = run(
+        disk(PartitionScheme::Gpt),
+        &[del, resize(1, 300 * MIB, Some(to))],
+    );
+    assert_eq!(p.error, None);
+    assert_eq!(
+        p.steps[1].commands,
+        [
+            format!("windows-storage scan 7 {NTFS_AT}"),
+            format!("windows-storage resize 7 {NTFS_AT} {}", 300 * MIB),
+            format!(
+                "fusabit-write-table move PhysicalDrive7 GPT {NTFS_AT} {to} {} ntfs",
+                300 * MIB
+            ),
+            format!("windows-storage scan 7 {to}"),
+        ]
+    );
+}
+
+#[test]
+fn windows_offers_only_what_it_can_do() {
+    let e = |op: Operation| {
+        run(disk(PartitionScheme::Gpt), &[op])
+            .error
+            .unwrap()
+            .message
+    };
+    assert_eq!(
+        e(create(NewFs::Ext4, "")),
+        "ext4 can't be made on Windows. Choose exFAT, FAT32, FAT16 or NTFS."
+    );
+    let mut big = create(NewFs::Fat32, "BIG");
+    if let Operation::CreatePartition { size, .. } = &mut big {
+        *size = 33 * 1024 * MIB;
+    }
+    let mut d = disk(PartitionScheme::Gpt);
+    d.size = 64 * 1024 * MIB;
+    assert!(run(d, &[big])
+        .error
+        .unwrap()
+        .message
+        .contains("only up to 32 GB"));
+    assert!(e(Operation::Repair {
+        disk: DISK.into(),
+        partition: None,
+        offset: None
+    })
+    .contains("not available on Windows"));
+    // exFAT neither resizes nor moves on Windows yet; NTFS does both.
+    let p = run(disk(PartitionScheme::Gpt), &[]);
+    let info = |id: &str| {
+        p.previews[0]
+            .resize
+            .iter()
+            .find(|r| r.partition == id)
+            .unwrap()
+            .clone()
+    };
+    let exfat = info("Harddisk7Partition2");
+    assert!(!exfat.supports.resize && !exfat.supports.move_);
+    assert_eq!(exfat.size_action, None);
+    assert!(!exfat.supports.check && !exfat.supports.mount);
+    let ntfs = info("Harddisk7Partition1");
+    assert!(ntfs.supports.resize && ntfs.supports.move_ && ntfs.supports.rename);
+    assert_eq!(NewFs::available(true), NewFs::WINDOWS);
+    assert_eq!(NewFs::available(false), NewFs::ALL);
+}
+
+#[test]
+fn locked_partitions_refuse_every_windows_command() {
+    let mut d = disk(PartitionScheme::Gpt);
+    d.partitions[0].locked = Some("Windows runs from it".into());
+    d.table_locked = Some("Windows runs from this disk".into());
+    let cmd = |args: &[&str]| ToolCommand {
+        program: Program::WinStorage,
+        ..ToolCommand::new(DISK, true, args)
+    };
+    let at = NTFS_AT.to_string();
+    for args in [
+        vec!["format", "7", &at, "NTFS", "", "7"],
+        vec!["delete", "7", &at],
+        vec!["release", "7", &at],
+        vec!["release", "7", "all"],
+        vec!["label", "7", &at, "x"],
+        vec!["resize", "7", &at, "1"],
+        vec!["add", "7", "0", "2097152", "7"],
+    ] {
+        assert!(
+            super::super::locked_conflict(&cmd(&args), &d).is_some(),
+            "{args:?}"
+        );
+    }
+    let free = FREE_AT.to_string();
+    assert_eq!(
+        super::super::locked_conflict(&cmd(&["add", "7", &free, "1048576", "7"]), &d),
+        None
+    );
+    let table = ToolCommand {
+        program: Program::PartitionTable,
+        ..ToolCommand::new(DISK, true, &["new", DISK, "GPT"])
+    };
+    assert!(super::super::locked_conflict(&table, &d).is_some());
+    let _ = TableScheme::Gpt;
+}
+
+#[test]
+fn the_report_says_what_changed() {
+    let c = |args: &[&str]| {
+        ToolCommand {
+            program: Program::WinStorage,
+            ..ToolCommand::new(DISK, true, args)
+        }
+        .change()
+    };
+    assert_eq!(c(&["release", "7", "all"]), None);
+    assert_eq!(
+        c(&["format", "7", "1048576", "NTFS", "Work", "7"]).unwrap(),
+        "formatted the partition at 1.0 MB from the start of the disk as NTFS, named “Work”"
+    );
+    assert_eq!(
+        c(&["delete", "7", "1048576"]).unwrap(),
+        "deleted the partition at 1.0 MB from the start of the disk"
+    );
+}

@@ -469,3 +469,22 @@ fn a_move_record_matches_only_its_disk() {
     );
     assert!(!rec.matches(&usb("disk7")));
 }
+
+#[test]
+fn whole_disk_ids_are_macos_or_windows_disks_only() {
+    for ok in ["disk4", "PhysicalDrive4"] {
+        assert!(is_whole_disk_id(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "disk",
+        "PhysicalDrive",
+        "disk4s1",
+        "PhysicalDrive1x",
+        "Harddisk1Partition2",
+        "physicaldrive1",
+        "disk1234567",
+    ] {
+        assert!(!is_whole_disk_id(bad), "{bad}");
+    }
+}
