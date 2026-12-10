@@ -17,7 +17,12 @@ fn main() {
         Ok(in_use) if in_use.is_empty() => println!("ejected"),
         Ok(in_use) => {
             for u in in_use {
-                println!("in use: {} ({}): {}", u.name, u.partition, u.apps.join(", "));
+                println!(
+                    "in use: {} ({}): {}",
+                    u.name,
+                    u.partition,
+                    u.apps.join(", ")
+                );
             }
         }
         Err(e) => {

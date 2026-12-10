@@ -811,46 +811,45 @@ async fn set_mounted(
     partition: String,
     mount: bool,
 ) -> Result<MountResult, String> {
-    let result =
-        blocking(move || -> Result<MountResult, String> {
-            let inv = discover()?;
-            let mut d = find_disk(&inv, &disk)?;
-            d.protection = fusabit_core::assess(&d);
-            if d.protection.is_protected {
-                return Err(format!(
-                    "{disk} is locked; its partitions are not mounted or unmounted here."
-                ));
-            }
-            let p = d
-                .partitions
-                .iter()
-                .find(|p| p.id == partition)
-                .cloned()
-                .ok_or_else(|| format!("{partition} is no longer there. Refresh and try again."))?;
-            let cmd = fusabit_core::commands::mount_toggle(&d, &partition, mount)?;
-            match diskio::run(&cmd, &d, policy()) {
-                Ok(_) => Ok(MountResult::default()),
-                Err(e) if !mount => {
-                    let text = e.to_string();
-                    let apps = fusabit_helper::release::apps_using(
-                        &fusabit_helper::release::mount_points(&p),
-                        &text,
-                    );
-                    if apps.is_empty() {
-                        return Err(text);
-                    }
-                    Ok(MountResult {
-                        in_use: vec![fusabit_helper::protocol::InUse {
-                            partition: p.id.clone(),
-                            name: p.display_name.clone(),
-                            apps,
-                        }],
-                    })
+    let result = blocking(move || -> Result<MountResult, String> {
+        let inv = discover()?;
+        let mut d = find_disk(&inv, &disk)?;
+        d.protection = fusabit_core::assess(&d);
+        if d.protection.is_protected {
+            return Err(format!(
+                "{disk} is locked; its partitions are not mounted or unmounted here."
+            ));
+        }
+        let p = d
+            .partitions
+            .iter()
+            .find(|p| p.id == partition)
+            .cloned()
+            .ok_or_else(|| format!("{partition} is no longer there. Refresh and try again."))?;
+        let cmd = fusabit_core::commands::mount_toggle(&d, &partition, mount)?;
+        match diskio::run(&cmd, &d, policy()) {
+            Ok(_) => Ok(MountResult::default()),
+            Err(e) if !mount => {
+                let text = e.to_string();
+                let apps = fusabit_helper::release::apps_using(
+                    &fusabit_helper::release::mount_points(&p),
+                    &text,
+                );
+                if apps.is_empty() {
+                    return Err(text);
                 }
-                Err(e) => Err(e.to_string()),
+                Ok(MountResult {
+                    in_use: vec![fusabit_helper::protocol::InUse {
+                        partition: p.id.clone(),
+                        name: p.display_name.clone(),
+                        apps,
+                    }],
+                })
             }
-        })
-        .await;
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await;
     // The disks changed (mount points): keep the scan the queue is planned
     // against current.
     if let Ok(inv) = blocking(discover).await {

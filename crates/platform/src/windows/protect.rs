@@ -42,7 +42,8 @@ pub const TABLE: &str = "Windows runs from this disk or needs a partition on it"
 /// same order.
 pub fn protect(disk: &mut Disk, win: &WinDisk, parts: &[&WinPartition], scan: &Scan) {
     let windows_drive = scan.system_root.as_deref().and_then(drive_of);
-    let drives = |list: &[String]| -> Vec<char> { list.iter().filter_map(|p| drive_of(p)).collect() };
+    let drives =
+        |list: &[String]| -> Vec<char> { list.iter().filter_map(|p| drive_of(p)).collect() };
     let page_files = drives(&scan.page_files);
     let hibernation = drives(&scan.hibernation_files);
 
@@ -73,7 +74,8 @@ pub fn protect(disk: &mut Disk, win: &WinDisk, parts: &[&WinPartition], scan: &S
     }
 
     let mut reasons = assess(disk).reasons;
-    if win.is_boot == Some(true) && !windows_here && !reasons.contains(&ProtectionReason::BootDisk) {
+    if win.is_boot == Some(true) && !windows_here && !reasons.contains(&ProtectionReason::BootDisk)
+    {
         // Windows says it runs from this disk, but which partition is not
         // known: lock all of it.
         reasons.insert(0, ProtectionReason::BootDisk);

@@ -745,15 +745,51 @@ fn nothing_writes_to_a_locked_partition_or_table() {
     };
     let t = Program::PartitionTable;
     let refused = [
-        cmd(Program::Diskutil, &["eraseVolume", "ExFAT", "X", "disk5s2"], true),
-        cmd(Program::Bundled(FsTool::Mkntfs), &["-Q", "/dev/disk5s2"], true),
+        cmd(
+            Program::Diskutil,
+            &["eraseVolume", "ExFAT", "X", "disk5s2"],
+            true,
+        ),
+        cmd(
+            Program::Bundled(FsTool::Mkntfs),
+            &["-Q", "/dev/disk5s2"],
+            true,
+        ),
         cmd(t, &["new", "disk5", "GPT"], true),
         cmd(t, &["delete", "disk5", "GPT", "600020480"], true),
         cmd(t, &["edit", "disk5", "GPT", "600020480", "1000", "-"], true),
         // Overlaps: an entry growing into it, a move onto it.
-        cmd(t, &["edit", "disk5", "GPT", "20480", "700000000", "-"], true),
-        cmd(t, &["add", "disk5", "GPT", "1000000000", "200000000", "exfat", "X"], true),
-        cmd(t, &["move", "disk5", "GPT", "20480", "500000000", "600000000", "-"], true),
+        cmd(
+            t,
+            &["edit", "disk5", "GPT", "20480", "700000000", "-"],
+            true,
+        ),
+        cmd(
+            t,
+            &[
+                "add",
+                "disk5",
+                "GPT",
+                "1000000000",
+                "200000000",
+                "exfat",
+                "X",
+            ],
+            true,
+        ),
+        cmd(
+            t,
+            &[
+                "move",
+                "disk5",
+                "GPT",
+                "20480",
+                "500000000",
+                "600000000",
+                "-",
+            ],
+            true,
+        ),
     ];
     for c in &refused {
         assert!(locked_conflict(c, &d).is_some(), "{}", c.display());
@@ -761,10 +797,30 @@ fn nothing_writes_to_a_locked_partition_or_table() {
     let allowed = [
         // Reading it is fine; the APFS partition before it is not locked.
         cmd(Program::Diskutil, &["verifyVolume", "disk5s2"], false),
-        cmd(Program::Diskutil, &["eraseVolume", "ExFAT", "X", "disk5s1"], true),
-        cmd(t, &["edit", "disk5", "GPT", "20480", "500000000", "-"], true),
+        cmd(
+            Program::Diskutil,
+            &["eraseVolume", "ExFAT", "X", "disk5s1"],
+            true,
+        ),
+        cmd(
+            t,
+            &["edit", "disk5", "GPT", "20480", "500000000", "-"],
+            true,
+        ),
         cmd(t, &["delete", "disk5", "GPT", "20480"], true),
-        cmd(t, &["add", "disk5", "GPT", "1100020480", "200000000", "exfat", "X"], true),
+        cmd(
+            t,
+            &[
+                "add",
+                "disk5",
+                "GPT",
+                "1100020480",
+                "200000000",
+                "exfat",
+                "X",
+            ],
+            true,
+        ),
     ];
     for c in &allowed {
         assert_eq!(locked_conflict(c, &d), None, "{}", c.display());

@@ -392,7 +392,12 @@ fn the_kernel_mount_table_decides_what_is_mounted() {
             512,
         ),
         ("/dev/disk3s1s1".to_string(), "/".to_string(), 0, 4096),
-        ("/dev/disk40s1".to_string(), "/Volumes/Other".to_string(), 0, 4096),
+        (
+            "/dev/disk40s1".to_string(),
+            "/Volumes/Other".to_string(),
+            0,
+            4096,
+        ),
     ];
     apply_mount_table(&mut inv, &table);
     // Not in the table: not mounted, whatever diskutil said.

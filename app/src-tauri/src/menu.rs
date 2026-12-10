@@ -105,29 +105,28 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .item(&PredefinedMenuItem::paste(app, None)?)
         .item(&PredefinedMenuItem::select_all(app, None)?)
         .build()?;
-    let shown_menu = |title: &str,
-                      layout: &'static [Option<&'static str>]|
-     -> tauri::Result<ShownMenu> {
-        let mut separators = Vec::new();
-        let mut b = SubmenuBuilder::new(app, title);
-        for entry in layout {
-            b = match entry {
-                Some(id) => b.item(&get(id)),
-                None => {
-                    let s = PredefinedMenuItem::separator(app)?;
-                    let b = b.item(&s);
-                    separators.push(s);
-                    b
-                }
-            };
-        }
-        Ok(ShownMenu {
-            menu: b.build()?,
-            layout,
-            separators,
-            shown: Mutex::new(layout.iter().flatten().copied().collect()),
-        })
-    };
+    let shown_menu =
+        |title: &str, layout: &'static [Option<&'static str>]| -> tauri::Result<ShownMenu> {
+            let mut separators = Vec::new();
+            let mut b = SubmenuBuilder::new(app, title);
+            for entry in layout {
+                b = match entry {
+                    Some(id) => b.item(&get(id)),
+                    None => {
+                        let s = PredefinedMenuItem::separator(app)?;
+                        let b = b.item(&s);
+                        separators.push(s);
+                        b
+                    }
+                };
+            }
+            Ok(ShownMenu {
+                menu: b.build()?,
+                layout,
+                separators,
+                shown: Mutex::new(layout.iter().flatten().copied().collect()),
+            })
+        };
     let disk_menu = shown_menu("Disk", &DISK_ITEMS)?;
     let partition_menu = shown_menu("Partition", &PARTITION_ITEMS)?;
     let disk = disk_menu.menu.clone();

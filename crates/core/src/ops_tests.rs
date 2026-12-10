@@ -968,7 +968,11 @@ fn unread_partitions_are_estimated_and_shrink_without_free_space() {
         _ => 0,
     };
     assert_eq!(info.max_end, info.start + info.current + after);
-    let queued = plan(&inv(vec![d.clone()]), &[resize("disk5s1", 300 * MIB)], RELEASE);
+    let queued = plan(
+        &inv(vec![d.clone()]),
+        &[resize("disk5s1", 300 * MIB)],
+        RELEASE,
+    );
     assert!(queued.error.is_none(), "{:?}", queued.error);
     assert!(queued.steps[0].summary.ends_with(ESTIMATED_NOTE));
     // A name that suits ext and NTFS alike; the helper checks the real one.
@@ -978,8 +982,15 @@ fn unread_partitions_are_estimated_and_shrink_without_free_space() {
         offset: None,
         name: name.into(),
     };
-    assert!(plan(&inv(vec![d.clone()]), &[rename("Data")], RELEASE).error.is_none());
-    assert!(err(&plan(&inv(vec![d.clone()]), &[rename("A name of 17 chars")], RELEASE)).contains("16"));
+    assert!(plan(&inv(vec![d.clone()]), &[rename("Data")], RELEASE)
+        .error
+        .is_none());
+    assert!(err(&plan(
+        &inv(vec![d.clone()]),
+        &[rename("A name of 17 chars")],
+        RELEASE
+    ))
+    .contains("16"));
 
     for scheme in [PartitionScheme::Gpt, PartitionScheme::Mbr] {
         for fs in [FsKind::Ntfs, FsKind::Ext4] {
@@ -2072,18 +2083,28 @@ fn unread_fat_uses_what_macos_reports_and_says_the_real_cause() {
     let pl = plan(&inv(vec![d.clone()]), &[], RELEASE);
     let info = &pl.previews[0].resize[2];
     let cause = "This FAT32 partition uses 512-byte clusters, so it can only be moved, not resized";
-    assert!(info.size_reason.as_deref().unwrap().starts_with(cause), "{info:?}");
+    assert!(
+        info.size_reason.as_deref().unwrap().starts_with(cause),
+        "{info:?}"
+    );
     assert_eq!((info.min, info.max), (current, current));
     assert_eq!(info.unavailable, None, "free space after it: it can move");
     assert_eq!(info.size_action, Some(crate::supported::SizeAction::Move));
-    let e = plan(&inv(vec![d.clone()]), &[resize("disk5s3", current + 100 * MIB)], RELEASE);
+    let e = plan(
+        &inv(vec![d.clone()]),
+        &[resize("disk5s3", current + 100 * MIB)],
+        RELEASE,
+    );
     assert!(err(&e).starts_with(cause), "{}", err(&e));
     // No free space next to it: the cause, then why it can't move either.
     let mut full = d.clone();
     full.size = 1_099_956_224 + 399_507_456 + 20_480;
     let info = &plan(&inv(vec![full]), &[], RELEASE).previews[0].resize[2];
     let why = info.unavailable.as_deref().unwrap();
-    assert!(why.starts_with(cause) && why.contains("no free space next to it"), "{why}");
+    assert!(
+        why.starts_with(cause) && why.contains("no free space next to it"),
+        "{why}"
+    );
 
     // 4 KiB clusters: resizable, from the space in use macOS reports;
     // checked again at Apply.
@@ -2091,7 +2112,11 @@ fn unread_fat_uses_what_macos_reports_and_says_the_real_cause() {
     let pl = plan(&inv(vec![d.clone()]), &[], RELEASE);
     let info = &pl.previews[0].resize[2];
     assert!(info.estimated && info.size_reason.is_none() && info.max > current);
-    let ok = plan(&inv(vec![d.clone()]), &[resize("disk5s3", current + 100 * MIB)], RELEASE);
+    let ok = plan(
+        &inv(vec![d.clone()]),
+        &[resize("disk5s3", current + 100 * MIB)],
+        RELEASE,
+    );
     assert!(ok.error.is_none(), "{:?}", ok.error);
     assert!(ok.steps[0].summary.ends_with(ESTIMATED_NOTE));
     // Unmounted: nothing known but its size; resizable clusters assumed.
@@ -2116,7 +2141,10 @@ fn a_partition_that_can_do_nothing_says_why() {
     });
     let info = &plan(&inv(vec![d]), &[], RELEASE).previews[0].resize[2];
     let why = info.unavailable.as_deref().unwrap();
-    assert!(why.contains("can't be smaller") && why.contains("no free space next to it"), "{why}");
+    assert!(
+        why.contains("can't be smaller") && why.contains("no free space next to it"),
+        "{why}"
+    );
 }
 
 /// The test image as Windows would lock it: the exFAT partition in the
@@ -2205,7 +2233,10 @@ fn other_partitions_on_a_locked_disk_stay_editable_but_never_overlap() {
     // The freed space before the locked partition ends where it starts.
     let too_big = plan(
         &i,
-        &[delete("disk5s1"), create(20_480, 700 * MIB, NewFs::Exfat, "BIG")],
+        &[
+            delete("disk5s1"),
+            create(20_480, 700 * MIB, NewFs::Exfat, "BIG"),
+        ],
         p,
     );
     assert!(err(&too_big).starts_with("At most"), "{}", err(&too_big));
