@@ -98,7 +98,14 @@ impl NewFs {
 
     /// What Windows can make (natively, `Format-Volume`), in the same
     /// order: no APFS, HFS+ or ext yet.
-    pub const WINDOWS: [NewFs; 4] = [NewFs::Exfat, NewFs::Fat32, NewFs::Fat16, NewFs::Ntfs];
+    /// HFS+ with the bundled newfs_hfs (`commands::windows`).
+    pub const WINDOWS: [NewFs; 5] = [
+        NewFs::Exfat,
+        NewFs::Fat32,
+        NewFs::Fat16,
+        NewFs::Ntfs,
+        NewFs::HfsPlus,
+    ];
 
     /// The file systems the dialogs offer on this platform.
     pub fn available(windows: bool) -> &'static [NewFs] {
@@ -886,6 +893,9 @@ pub fn safe_minimum(os_minimum: u64) -> u64 {
 /// Why a partition with this file system can't be resized, if it can't.
 /// Windows (`Resize-Partition`) resizes only NTFS so far.
 fn resize_unsupported(d: &Disk, fs: FsKind) -> Option<String> {
+    if d.is_windows() && fs == FsKind::HfsPlus {
+        return Some(crate::commands::windows::HFS_FIXED_SIZE.into());
+    }
     if d.is_windows() && fs != FsKind::Ntfs && fs != FsKind::Exfat {
         return Some(format!(
             "{} partitions can't be resized on Windows yet: only NTFS can.",
@@ -916,9 +926,9 @@ fn resize_unsupported(d: &Disk, fs: FsKind) -> Option<String> {
 /// not store where its partition starts (or we fix the copy: FAT's and
 /// NTFS's "hidden sectors").
 fn move_unsupported(d: &Disk, sim: &DiskPreview, id: &str, fs: FsKind) -> Option<String> {
-    if d.is_windows() && fs != FsKind::Ntfs {
+    if d.is_windows() && fs != FsKind::Ntfs && fs != FsKind::HfsPlus {
         return Some(format!(
-            "{} partitions can't be moved on Windows yet: only NTFS can.",
+            "{} partitions can't be moved on Windows yet: only NTFS and HFS+ can.",
             fs.label()
         ));
     }
@@ -980,6 +990,7 @@ fn size_fixed_reason(fs: FsKind, cluster: Option<u64>) -> String {
             if fs == FsKind::Fat32 { "4 KiB" } else { "1 KiB" },
         ),
         FsKind::Exfat => "exFAT partitions can be moved but not resized: no tool can resize exFAT.".into(),
+        FsKind::HfsPlus => crate::commands::windows::HFS_FIXED_SIZE.into(),
         FsKind::Fat16 | FsKind::Fat32 => format!(
             "This {fs} partition can be moved but not resized: its clusters are smaller than the resizer supports ({}). It was made by another tool or an older version.",
             if fs == FsKind::Fat32 { "FAT32 needs at least 4 KiB" } else { "FAT16 needs at least 1 KiB" },
@@ -1048,7 +1059,10 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
     };
     // exFAT can't be resized, but it can be moved at the same size; so
     // can FAT with clusters fatresize can't handle.
-    let fixed = p.fs == FsKind::Exfat || known.is_some_and(|l| l.move_only);
+    // HFS+ on Windows moves only too (no tool there resizes it).
+    let fixed = p.fs == FsKind::Exfat
+        || (d.is_windows() && p.fs == FsKind::HfsPlus)
+        || known.is_some_and(|l| l.move_only);
     let unread_unknown = unread && p.fs == FsKind::Unknown;
     if let Some(reason) = resize_unsupported(d, p.fs).filter(|_| !fixed && !unread_unknown) {
         return Err(reason);
@@ -1441,6 +1455,9 @@ fn check_locks(op: &Operation, d: &Disk) -> Result<(), String> {
 /// The largest FAT32 file system Windows formats (`Format-Volume`).
 pub const WINDOWS_FAT32_MAX: u64 = 32 * 1024 * MIB;
 
+/// APFS on Windows: shown (name, size, space in use) and deletable only.
+pub const APFS_ON_WINDOWS: &str = "APFS partitions can only be deleted on Windows.";
+
 /// What Windows can't do yet, or does differently (`Disk::is_windows`):
 /// it makes only exFAT, FAT32 (at most 32 GB), FAT16 and NTFS, resizes
 /// and moves only NTFS, and has no repair yet. Nothing for other disks.
@@ -1451,7 +1468,22 @@ fn check_windows(op: &Operation, d: &Disk) -> Result<(), String> {
     let size_of = |id: &str| d.partitions.iter().find(|p| p.id == id).map(|p| p.size);
     let (fs, size) = match op {
         Operation::CreatePartition { fs, size, .. } => (Some(*fs), Some(*size)),
-        Operation::FormatPartition { fs, partition, .. } => (Some(*fs), size_of(partition)),
+        Operation::FormatPartition { fs, partition, .. } => {
+            if d.partitions.iter().any(|p| p.id == *partition && p.fs == FsKind::Apfs) {
+                return Err(APFS_ON_WINDOWS.into());
+            }
+            (Some(*fs), size_of(partition))
+        }
+        Operation::RenamePartition { partition, .. } => {
+            let fs = d.partitions.iter().find(|p| p.id == *partition).map(|p| p.fs);
+            if fs == Some(FsKind::Apfs) {
+                return Err(APFS_ON_WINDOWS.into());
+            }
+            if fs == Some(FsKind::HfsPlus) {
+                return Err("HFS+ partitions can't be renamed on Windows yet.".into());
+            }
+            (None, None)
+        }
         Operation::Repair {
             partition: None, ..
         } => return Err(crate::commands::windows::REPAIR_TABLE.into()),
@@ -1472,7 +1504,7 @@ fn check_windows(op: &Operation, d: &Disk) -> Result<(), String> {
     if let Some(fs) = fs {
         if !NewFs::WINDOWS.contains(&fs) {
             return Err(format!(
-                "{} can't be made on Windows. Choose exFAT, FAT32, FAT16 or NTFS.",
+                "{} can't be made on Windows. Choose exFAT, FAT32, FAT16, NTFS or HFS+.",
                 fs.kind().label()
             ));
         }

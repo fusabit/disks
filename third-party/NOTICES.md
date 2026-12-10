@@ -96,3 +96,35 @@ listed above together with the files in `patches/` (also in the app's
 `Resources/third-party/patches/`); `scripts/build-fs-tools.sh` in the Fusabit Disks repository
 (https://github.com/fusabit/disks) downloads them, checks them and builds
 the exact binaries that ship in the app.
+
+## Windows: HFS+ tools from Apple's diskdev_cmds (hfsprogs 540.1.linux3)
+
+Programs (Windows only, `fs-tools\` in the install folder): `newfs_hfs.exe`
+(makes a journaled HFS+ volume) and `fsck_hfs.exe` (checks and repairs
+HFS+). They are separate executables, started as their own processes,
+never linked into Fusabit Disks. Built by
+`scripts\windows\build-fs-tools.ps1` with llvm-mingw 20261202 (UCRT,
+x86_64), statically linked.
+
+- Source: Debian's hfsprogs, Apple's diskdev_cmds 540.1 ported to Linux:
+  https://deb.debian.org/debian/pool/main/h/hfsprogs/hfsprogs_540.1.linux3.orig.tar.gz
+  (SHA-256 `b01b203a97f9a3bf36a027c13ddfc59292730552e62722d690d33bd5c24f5497`)
+- Changes: [patches/hfsprogs-540.1-windows.patch](patches/hfsprogs-540.1-windows.patch)
+  (pointer-sized integers on 64-bit Windows; a device given as a path is
+  used as given) and our Windows layer in
+  [windows/hfs/](windows/hfs/) (`fusabit-win.c`, `fusabit-win.h` and
+  stand-in headers: the device is a disk or file limited to one
+  partition's byte range, `\\.\PhysicalDriveN@start+length`, every read
+  and write checked against that range).
+- Licence: Apple Public Source License 2.0, in
+  [licenses/APSL-2.0.txt](licenses/APSL-2.0.txt). The source of these
+  programs and of our changes is available from the places above and in
+  this repository.
+- BlocksRuntime (in hfsprogs, from LLVM compiler-rt): MIT or the
+  University of Illinois licence,
+  [licenses/BlocksRuntime-LICENSE.txt](licenses/BlocksRuntime-LICENSE.txt).
+- Runtime linked into them: mingw-w64 runtime and winpthreads
+  ([licenses/mingw-w64-runtime-COPYING.txt](licenses/mingw-w64-runtime-COPYING.txt),
+  [licenses/winpthreads-COPYING.txt](licenses/winpthreads-COPYING.txt)),
+  LLVM's compiler-rt (Apache 2.0 with LLVM Exceptions,
+  [licenses/llvm-mingw-LLVM-LICENSE.txt](licenses/llvm-mingw-LLVM-LICENSE.txt)).

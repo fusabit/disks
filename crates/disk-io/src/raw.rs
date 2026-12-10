@@ -192,7 +192,7 @@ pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<TableCmd<'a
     Ok(TableCmd { scheme, op })
 }
 
-fn block(disk: &Disk) -> u64 {
+pub(crate) fn block(disk: &Disk) -> u64 {
     disk.block_size.filter(|&b| b >= 512).unwrap_or(512)
 }
 

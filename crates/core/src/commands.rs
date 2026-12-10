@@ -69,9 +69,16 @@ pub enum FsTool {
     Ntfsfix,
     Ntfslabel,
     Fatresize,
+    /// Windows: HFS+ from Apple's diskdev_cmds (`scripts/windows/
+    /// build-fs-tools.ps1`); macOS makes and checks HFS+ itself.
+    NewfsHfs,
+    FsckHfs,
 }
 
 impl FsTool {
+    /// The tools bundled with the Windows app.
+    pub const WINDOWS: [FsTool; 2] = [FsTool::NewfsHfs, FsTool::FsckHfs];
+
     pub const ALL: [FsTool; 9] = [
         FsTool::Mke2fs,
         FsTool::E2fsck,
@@ -96,6 +103,8 @@ impl FsTool {
             FsTool::Ntfsfix => "ntfsfix",
             FsTool::Ntfslabel => "ntfslabel",
             FsTool::Fatresize => "fatresize",
+            FsTool::NewfsHfs => "newfs_hfs",
+            FsTool::FsckHfs => "fsck_hfs",
         }
     }
 }
@@ -292,7 +301,9 @@ impl ToolCommand {
                 .parse::<u64>()
                 .map_or(s.to_string(), crate::units::format_bytes)
         };
-        if self.program == Program::WinStorage {
+        let windows_bundled = matches!(self.program, Program::Bundled(_))
+            && self.args.iter().any(|a| windows::parse_device_arg(a).is_some());
+        if self.program == Program::WinStorage || windows_bundled {
             return windows::change(self, |s| match s.parse::<u64>() {
                 Ok(b) => format!(
                     "{} from the start of the disk",

@@ -3,13 +3,15 @@
 Builds the Windows setup (.exe, NSIS) and checks it.
 
 .DESCRIPTION
-Runs `npm run tauri build` in app\ (which first builds the helper in
+Builds the HFS+ tools if they are missing (build-fs-tools.ps1), runs
+`npm run tauri build` in app\ (which first builds the helper in
 release), then checks:
-  - the app and the helper import only Windows' own DLLs (no Visual C++
-    runtime or other DLL a clean Windows may not have);
-  - the app, copied with its helper into an empty folder outside the
-    repository and started with an empty environment, finds its helper
-    next to itself (`fusabit-disks.exe --self-check`; touches no disk).
+  - the app, the helper and the HFS+ tools import only Windows' own DLLs
+    (no Visual C++ runtime or other DLL a clean Windows may not have);
+  - the app, copied with its helper and tools into an empty folder
+    outside the repository and started with an empty environment, finds
+    them next to itself (`fusabit-disks.exe --self-check`; touches no
+    disk).
 Then prints the setup's path and SHA-256. Needs no administrator rights;
 nothing is installed.
 
@@ -29,7 +31,16 @@ function Stop-WithError([string]$Message) {
     exit 1
 }
 
+$Tools = Join-Path $RepoRoot 'target\fs-tools\bin'
+$ToolExes = @('newfs_hfs.exe', 'fsck_hfs.exe') | ForEach-Object { Join-Path $Tools $_ }
+
 if (-not $NoBuild) {
+    # The HFS+ tools the installer carries (fs-tools\), built from pinned,
+    # checksummed sources.
+    if (@($ToolExes | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -gt 0) {
+        & (Join-Path $PSScriptRoot 'build-fs-tools.ps1')
+        if ($LASTEXITCODE -ne 0) { Stop-WithError "building the HFS+ tools failed (exit $LASTEXITCODE)." }
+    }
     Push-Location (Join-Path $RepoRoot 'app')
     try {
         npm run tauri build
@@ -85,7 +96,7 @@ function Get-PeImports([string]$Path) {
 
 $System32 = Join-Path $env:SystemRoot 'System32'
 $failed = $false
-foreach ($exe in @($App, $Helper)) {
+foreach ($exe in @($App, $Helper) + $ToolExes) {
     if (-not (Test-Path -LiteralPath $exe)) { Stop-WithError "$exe is missing." }
     $bad = @()
     foreach ($dll in (Get-PeImports $exe)) {
@@ -107,6 +118,8 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ("fusabit-selfcheck-" + [guid]::NewG
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
     Copy-Item -LiteralPath $App, $Helper -Destination $tmp
+    New-Item -ItemType Directory -Path (Join-Path $tmp 'fs-tools') | Out-Null
+    Copy-Item -LiteralPath $ToolExes -Destination (Join-Path $tmp 'fs-tools')
     $psi = New-Object Diagnostics.ProcessStartInfo (Join-Path $tmp 'fusabit-disks.exe'), '--self-check'
     $psi.UseShellExecute = $false
     $psi.EnvironmentVariables.Clear()
@@ -114,7 +127,7 @@ try {
     $p = [Diagnostics.Process]::Start($psi)
     $p.WaitForExit()
     if ($p.ExitCode -eq 0) {
-        Write-Host "  ok    the app finds its helper next to itself (self-check)" -ForegroundColor Green
+        Write-Host "  ok    the app finds its helper and HFS+ tools next to itself (self-check)" -ForegroundColor Green
     } else {
         Write-Host "  FAIL  self-check exit $($p.ExitCode)" -ForegroundColor Red
         $failed = $true

@@ -162,7 +162,28 @@ fn scan_partition_windows(d: &Disk, p: &Partition, policy: Policy) -> check::Che
             }
         }
     };
+    let bundled = matches!(cmd.program, fusabit_core::commands::Program::Bundled(_));
     let (success, output) = match diskio::run(&cmd, d, policy) {
+        Ok(out) if bundled => {
+            // fsck_hfs -n: its exit code says it.
+            let text = out.text();
+            let status = check::fsck_hfs_status(out.code, &text);
+            return check::CheckItem {
+                name: p.display_name.clone(),
+                partition: Some(p.id.clone()),
+                status,
+                message: match status {
+                    check::CheckStatus::Ok => check::NO_PROBLEMS.into(),
+                    check::CheckStatus::Problems => {
+                        "Problems found: the HFS+ volume needs a repair. Queue a repair to fix it."
+                            .into()
+                    }
+                    check::CheckStatus::NotChecked => check::scan_message(status, &text),
+                },
+                command: Some(cmd.display()),
+                output: text,
+            };
+        }
         Ok(out) => (out.success, out.text()),
         Err(ToolError::Failed { output, .. }) => (false, output),
         Err(ToolError::Busy { output, .. }) => {

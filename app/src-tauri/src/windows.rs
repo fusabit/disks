@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use fusabit_core::ops::{self, Operation, Plan, Policy};
 use fusabit_core::Inventory;
-use fusabit_helper::protocol::{Event, Request, StepState, Task, PROTOCOL_VERSION};
+use fusabit_helper::protocol::{
+    Event, PartitionDetails, Request, StepState, Task, PROTOCOL_VERSION,
+};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
@@ -54,7 +56,40 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn discover() -> Result<Inventory, String> {
-    fusabit_platform::windows::discover().map_err(|e| e.to_string())
+    let mut inv = fusabit_platform::windows::discover().map_err(|e| e.to_string())?;
+    add_known_details(&mut inv);
+    Ok(inv)
+}
+
+/// What the helper read as administrator (APFS and HFS+ names and space
+/// in use: only the device tells, and only an administrator can open
+/// it), per disk, put into every later scan while the partitions keep
+/// their start and size (`inspect::apply_details`), like on the Mac.
+static DETAILS: Mutex<Option<HashMap<String, Vec<PartitionDetails>>>> = Mutex::new(None);
+
+fn remember_details(event: &Event) {
+    if let Event::Details {
+        partitions,
+        disk: Some(disk),
+        ..
+    } = event
+    {
+        DETAILS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(disk.clone(), partitions.clone());
+    }
+}
+
+fn add_known_details(inv: &mut Inventory) {
+    let known = DETAILS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(known) = known.as_ref() else { return };
+    for d in &mut inv.disks {
+        if let Some(details) = known.get(&d.id) {
+            fusabit_helper::inspect::apply_details(d, details);
+        }
+    }
 }
 
 /// Read-only. One scan gives everything on Windows.
@@ -213,6 +248,7 @@ async fn check_for_errors(disk: String, partition: Option<String>) -> Result<Che
                 return Err(m)
             }
         }
+        events.iter().for_each(remember_details);
         events
             .into_iter()
             .find_map(|ev| match ev {
@@ -532,6 +568,7 @@ fn run_change(
             total: bytes,
         } => progress(*step, "running", Some(*done), Some(*bytes)),
         Event::Command { command } => report.commands.push(command.clone()),
+        Event::Details { .. } => remember_details(ev),
         Event::Changed { step, change } => report.changes.push(Change {
             step: *step,
             summary: summary_of(*step),
@@ -650,18 +687,34 @@ fn set_menu_state(
 ) {
 }
 
-/// The installed app finds its helper next to itself (touches no disk).
+/// The installed app finds its helper next to itself and the bundled
+/// tools in `fs-tools\` there, where the helper looks for them (touches
+/// no disk).
 pub fn self_check() -> i32 {
+    let mut ok = true;
     match helper_client::helper_path() {
-        Ok(p) => {
-            println!("helper: {}", p.display());
-            0
-        }
+        Ok(p) => println!("helper: {}", p.display()),
         Err(e) => {
             eprintln!("self-check failed: {e}");
-            1
+            ok = false;
         }
     }
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("fs-tools")));
+    for tool in fusabit_core::commands::FsTool::WINDOWS {
+        let path = dir
+            .as_ref()
+            .map(|d| d.join(format!("{}.exe", tool.file_name())));
+        match path {
+            Some(p) if p.is_file() => println!("{}: {}", tool.file_name(), p.display()),
+            _ => {
+                eprintln!("self-check failed: {}.exe is missing", tool.file_name());
+                ok = false;
+            }
+        }
+    }
+    i32::from(!ok)
 }
 
 pub fn run() {

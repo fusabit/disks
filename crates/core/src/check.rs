@@ -251,8 +251,24 @@ pub const NOT_CHECKED_FS_WINDOWS: &str = "Not checked: Windows can't verify this
 pub fn can_verify_on_windows(fs: FsKind) -> bool {
     matches!(
         fs,
-        FsKind::Ntfs | FsKind::Exfat | FsKind::Fat32 | FsKind::Fat16 | FsKind::Fat12
+        FsKind::Ntfs
+            | FsKind::Exfat
+            | FsKind::Fat32
+            | FsKind::Fat16
+            | FsKind::Fat12
+            | FsKind::HfsPlus
     )
+}
+
+/// Reads `fsck_hfs -n` (exit 0: clean; 8 with "corrupt": problems).
+pub fn fsck_hfs_status(code: Option<i32>, output: &str) -> CheckStatus {
+    match code {
+        Some(0) => CheckStatus::Ok,
+        _ if output.contains("found corrupt") || output.contains("needs to be repaired") => {
+            CheckStatus::Problems
+        }
+        _ => CheckStatus::NotChecked,
+    }
 }
 
 /// The result words of `disk-io`'s Windows `scan`: `Repair-Volume`'s

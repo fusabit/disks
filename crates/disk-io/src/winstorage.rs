@@ -121,6 +121,12 @@ Mounted {
 }
 "#
         }
+        "settype" => {
+            r#"
+SetType (Part) (A 3)
+"type set"
+"#
+        }
         "delete" => {
             r#"
 Remove-Partition -InputObject (Part) -Confirm:$false

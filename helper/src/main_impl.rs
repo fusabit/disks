@@ -360,6 +360,18 @@ fn run(args: &[String], invoker: u32, log: &mut Log) -> u8 {
                             disk_repairable,
                         },
                     );
+                    // Windows: what was read as administrator (APFS and
+                    // HFS+ names and space), for the app's later scans.
+                    if cfg!(windows) {
+                        emit(
+                            log,
+                            Event::Details {
+                                partitions: inspect::details(d),
+                                disk: Some(d.id.clone()),
+                                empty_mbr: false,
+                            },
+                        );
+                    }
                     None
                 }
                 Err(e) => Some(e),

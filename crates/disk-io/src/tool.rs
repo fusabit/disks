@@ -152,6 +152,11 @@ fn bundled_writes(tool: FsTool, args: &[String]) -> Option<bool> {
         // number) is refused here too. -i only reports; a size resizes.
         FsTool::Fatresize if has("-n") || has("--partition") => return None,
         FsTool::Fatresize => !((has("-i") || has("--info")) && !(has("-s") || has("--size"))),
+        FsTool::NewfsHfs if has("-N") => return None,
+        FsTool::NewfsHfs => true,
+        FsTool::FsckHfs if has("-n") && !has("-y") => false,
+        FsTool::FsckHfs if has("-y") && !has("-n") => true,
+        FsTool::FsckHfs => return None,
     })
 }
 
@@ -162,8 +167,18 @@ fn bundled_writes(tool: FsTool, args: &[String]) -> Option<bool> {
 pub fn bundled_tool_path(tool: FsTool) -> Result<std::path::PathBuf, ToolError> {
     let exe = std::env::current_exe().map_err(ToolError::Io)?;
     let mut candidates = Vec::new();
-    if let Some(macos) = exe.parent() {
-        candidates.push(macos.join("../Helpers/fs-tools").join(tool.file_name()));
+    // Windows: `fs-tools\<tool>.exe` next to the app and the helper.
+    let file = if cfg!(windows) {
+        format!("{}.exe", tool.file_name())
+    } else {
+        tool.file_name().to_string()
+    };
+    if let Some(dir) = exe.parent() {
+        if cfg!(windows) {
+            candidates.push(dir.join("fs-tools").join(&file));
+        } else {
+            candidates.push(dir.join("../Helpers/fs-tools").join(&file));
+        }
     }
     if cfg!(debug_assertions) {
         candidates.push(
@@ -171,7 +186,7 @@ pub fn bundled_tool_path(tool: FsTool) -> Result<std::path::PathBuf, ToolError> 
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../target/fs-tools/bin"
             ))
-            .join(tool.file_name()),
+            .join(&file),
         );
     }
     candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
@@ -236,7 +251,9 @@ pub fn check(cmd: &ToolCommand, disk: &Disk, policy: Policy) -> Result<(), ToolE
     if cmd.program == Program::WinStorage {
         check_win_storage(cmd, disk)?;
     }
-    if let Program::Bundled(tool) = cmd.program {
+    if let (Program::Bundled(tool), true) = (cmd.program, disk.is_windows()) {
+        check_windows_bundled(tool, cmd, disk)?;
+    } else if let Program::Bundled(tool) = cmd.program {
         // Exactly one device: a raw partition of this disk, never the
         // whole disk (that would overwrite the partition table).
         let devices: Vec<&String> = cmd.args.iter().filter(|a| a.starts_with("/dev/")).collect();
@@ -279,11 +296,84 @@ fn run_windows(
     match cmd.program {
         Program::WinStorage => crate::winstorage::run(cmd, disk),
         Program::PartitionTable => crate::raw::write_table(cmd, disk, progress),
+        Program::Bundled(tool) => run_windows_bundled(tool, cmd, disk),
         _ => Err(ToolError::Refused(format!(
             "not a command Windows runs: {}",
             cmd.display()
         ))),
     }
+}
+
+/// Windows: a bundled tool on one partition of the whole disk (checked
+/// by `check_windows_bundled`). A tool that writes gets the partition's
+/// volume, if Windows has one, locked and dismounted for as long as it
+/// runs (an app with a file open on it: "in use", never forced); its
+/// environment holds only what Windows itself needs; no window.
+#[cfg(windows)]
+fn run_windows_bundled(
+    tool: FsTool,
+    cmd: &ToolCommand,
+    disk: &Disk,
+) -> Result<ToolOutput, ToolError> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let path = bundled_tool_path(tool)?;
+    let start = fusabit_core::commands::windows::named_start(cmd);
+    let n = crate::win::disk_number(disk)
+        .ok_or_else(|| ToolError::Refused(format!("{} is not a Windows disk", disk.id)))?;
+    let _held = if cmd.writes {
+        Some(
+            crate::win::lock_volumes(n, start).map_err(|e| match e {
+                crate::win::LockError::InUse(v) => ToolError::Busy {
+                    command: cmd.display(),
+                    output: format!(
+                        "{v} is in use: an app has files open on it. Close them and try again."
+                    ),
+                },
+                crate::win::LockError::Other(why) => ToolError::Failed {
+                    command: cmd.display(),
+                    output: why,
+                },
+            })?,
+        )
+    } else {
+        None
+    };
+    let mut command = Command::new(&path);
+    command.env_clear();
+    for key in ["SystemRoot", "SystemDrive", "TEMP", "TMP"] {
+        if let Some(v) = std::env::var_os(key) {
+            command.env(key, v);
+        }
+    }
+    let out = command
+        .args(&cmd.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(ToolError::Io)?;
+    let code = out.status.code();
+    let output = ToolOutput {
+        success: code.is_some_and(|c| cmd.ok_exit.contains(&c)),
+        code,
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    };
+    if !output.success && output.text().contains("Device or resource busy") {
+        return Err(ToolError::Busy {
+            command: cmd.display(),
+            output: output.text(),
+        });
+    }
+    if !output.success && cmd.writes {
+        return Err(ToolError::Failed {
+            command: cmd.display(),
+            output: output.text(),
+        });
+    }
+    Ok(output)
 }
 
 #[cfg(not(windows))]
@@ -295,12 +385,55 @@ fn run_windows(
     unreachable!("only on Windows")
 }
 
+/// Windows: a bundled tool gets exactly one device argument, one
+/// partition of this disk as `\\.\PhysicalDriveN@start+length` with the
+/// start and length Windows lists for it (the tools' layer never goes
+/// outside that range); only the HFS+ tools run there.
+fn check_windows_bundled(tool: FsTool, cmd: &ToolCommand, disk: &Disk) -> Result<(), ToolError> {
+    use fusabit_core::commands::windows::{disk_number, parse_device_arg};
+    let refuse = |why: String| Err(ToolError::Refused(why));
+    if !FsTool::WINDOWS.contains(&tool) {
+        return refuse(format!("{} is not bundled on Windows", tool.file_name()));
+    }
+    if cmd
+        .args
+        .iter()
+        .any(|a| a.chars().any(char::is_control) || a.contains('"'))
+    {
+        return refuse("unexpected argument".into());
+    }
+    let devices: Vec<(u32, u64, u64)> = cmd.args.iter().filter_map(|a| parse_device_arg(a)).collect();
+    let mentions = cmd
+        .args
+        .iter()
+        .filter(|a| a.contains("PhysicalDrive") || a.starts_with('\\'))
+        .count();
+    let (&[(n, start, len)], 1) = (&devices[..], mentions) else {
+        return refuse(format!("{} needs exactly one partition", tool.file_name()));
+    };
+    if Some(n) != disk_number(&disk.id) {
+        return refuse(format!("{} is not for {}", cmd.display(), disk.id));
+    }
+    if !disk
+        .partitions
+        .iter()
+        .any(|p| p.offset == Some(start) && p.size == len && p.fs != fusabit_core::FsKind::Unallocated)
+    {
+        return refuse(format!(
+            "{} does not name a partition of {}",
+            cmd.display(),
+            disk.id
+        ));
+    }
+    Ok(())
+}
+
 /// A Windows Storage command names this disk by its number, and a
 /// partition of it by where it starts (`add`: free space; `release`:
 /// also "all"); file systems and partition types are ones we make; no
 /// argument holds a control character.
 fn check_win_storage(cmd: &ToolCommand, disk: &Disk) -> Result<(), ToolError> {
-    use fusabit_core::commands::windows::{disk_number, GPT_BASIC_DATA};
+    use fusabit_core::commands::windows::{disk_number, GPT_BASIC_DATA, GPT_HFS};
     let refuse = |why: String| Err(ToolError::Refused(why));
     let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
     if a.iter().any(|x| x.chars().any(char::is_control)) {
@@ -316,7 +449,8 @@ fn check_win_storage(cmd: &ToolCommand, disk: &Disk) -> Result<(), ToolError> {
             .ok()
             .filter(|&o| disk.partitions.iter().any(|p| p.offset == Some(o)))
     };
-    let types = |t: &str| t == GPT_BASIC_DATA || ["6", "7", "12"].contains(&t);
+    let types =
+        |t: &str| t == GPT_BASIC_DATA || t == GPT_HFS || ["6", "7", "12", "175"].contains(&t);
     let ok = match a[..] {
         ["release" | "eject", _, "all"] => true,
         // Eject is always of the whole disk.
@@ -338,6 +472,7 @@ fn check_win_storage(cmd: &ToolCommand, disk: &Disk) -> Result<(), ToolError> {
         ["format", _, start, fs, _, t] => {
             starts(start).is_some() && ["NTFS", "FAT32", "exFAT", "FAT"].contains(&fs) && types(t)
         }
+        ["settype", _, start, t] => starts(start).is_some() && types(t),
         ["resize", _, start, size] => {
             starts(start).is_some() && size.parse::<u64>().is_ok_and(|n| n > 0)
         }
@@ -611,6 +746,42 @@ mod tests {
         assert!(check(&win(true, &["mount", "7", "4096"]), &d, DEV).is_err());
         assert!(check(&win(true, &["eject-image", "7", "all"]), &d, DEV).is_err());
         assert!(check(&win(true, &["eject", "7", &at]), &d, DEV).is_err());
+    }
+
+    #[test]
+    fn windows_hfs_tools_get_exactly_one_listed_partition() {
+        let mut d = image();
+        d.id = "PhysicalDrive7".into();
+        d.device_node = r"\\.\PhysicalDrive7".into();
+        d.size = 1 << 30;
+        d.partitions[0].id = "Harddisk7Partition1".into();
+        d.partitions[0].offset = Some(1 << 20);
+        d.partitions[0].size = 1 << 28;
+        d.partitions[0].fs = fusabit_core::FsKind::HfsPlus;
+        d.partitions[0].apfs_container = None;
+        let tool = |t: FsTool, writes: bool, args: &[&str]| ToolCommand {
+            program: Program::Bundled(t),
+            disk: "PhysicalDrive7".into(),
+            ..cmd(writes, args)
+        };
+        let dev = format!(r"\\.\PhysicalDrive7@{}+{}", 1u64 << 20, 1u64 << 28);
+        check(&tool(FsTool::FsckHfs, false, &["-n", "-f", &dev]), &d, DEV).unwrap();
+        check(&tool(FsTool::FsckHfs, true, &["-y", "-f", &dev]), &d, DEV).unwrap();
+        check(&tool(FsTool::NewfsHfs, true, &["-J", "-v", "x", &dev]), &d, DEV).unwrap();
+        // A check that would write, a size that is not the partition's,
+        // the whole disk, another disk, two devices, a Mac-only tool.
+        assert!(check(&tool(FsTool::FsckHfs, false, &["-y", "-f", &dev]), &d, DEV).is_err());
+        let longer = format!(r"\\.\PhysicalDrive7@{}+{}", 1u64 << 20, 1u64 << 29);
+        assert!(check(&tool(FsTool::NewfsHfs, true, &["-v", "x", &longer]), &d, DEV).is_err());
+        let whole = r"\\.\PhysicalDrive7".to_string();
+        assert!(check(&tool(FsTool::NewfsHfs, true, &["-v", "x", &whole]), &d, DEV).is_err());
+        let other = format!(r"\\.\PhysicalDrive3@{}+{}", 1u64 << 20, 1u64 << 28);
+        assert!(check(&tool(FsTool::NewfsHfs, true, &["-v", "x", &other]), &d, DEV).is_err());
+        assert!(
+            check(&tool(FsTool::NewfsHfs, true, &["-v", &dev, &dev]), &d, DEV).is_err()
+        );
+        assert!(check(&tool(FsTool::Mkntfs, true, &[&dev]), &d, DEV).is_err());
+        assert!(check(&tool(FsTool::NewfsHfs, true, &["-N", &dev]), &d, DEV).is_err());
     }
 
     #[test]

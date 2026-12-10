@@ -14,7 +14,15 @@
       "../../target/release/fusabit-helper.exe": "fusabit-helper.exe",
       "../../LICENSE": "LICENSE.txt",
       "../../third-party/NOTICES.md": "third-party/NOTICES.md",
-      "../../third-party/licenses/app-dependencies.txt": "third-party/licenses/app-dependencies.txt"
+      "../../third-party/licenses/app-dependencies.txt": "third-party/licenses/app-dependencies.txt",
+      "../../target/fs-tools/bin/newfs_hfs.exe": "fs-tools/newfs_hfs.exe",
+      "../../target/fs-tools/bin/fsck_hfs.exe": "fs-tools/fsck_hfs.exe",
+      "../../third-party/licenses/APSL-2.0.txt": "third-party/licenses/APSL-2.0.txt",
+      "../../third-party/licenses/BlocksRuntime-LICENSE.txt": "third-party/licenses/BlocksRuntime-LICENSE.txt",
+      "../../third-party/licenses/mingw-w64-runtime-COPYING.txt": "third-party/licenses/mingw-w64-runtime-COPYING.txt",
+      "../../third-party/licenses/winpthreads-COPYING.txt": "third-party/licenses/winpthreads-COPYING.txt",
+      "../../third-party/licenses/llvm-mingw-LLVM-LICENSE.txt": "third-party/licenses/llvm-mingw-LLVM-LICENSE.txt",
+      "../../third-party/patches/hfsprogs-540.1-windows.patch": "third-party/patches/hfsprogs-540.1-windows.patch"
     },
     "windows": {
       "webviewInstallMode": { "type": "embedBootstrapper" },

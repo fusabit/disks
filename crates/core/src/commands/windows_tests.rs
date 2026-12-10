@@ -216,7 +216,7 @@ fn windows_offers_only_what_it_can_do() {
     };
     assert_eq!(
         e(create(NewFs::Ext4, "")),
-        "ext4 can't be made on Windows. Choose exFAT, FAT32, FAT16 or NTFS."
+        "ext4 can't be made on Windows. Choose exFAT, FAT32, FAT16, NTFS or HFS+."
     );
     let mut big = create(NewFs::Fat32, "BIG");
     if let Operation::CreatePartition { size, .. } = &mut big {
@@ -460,4 +460,138 @@ fn the_report_names_the_new_changes() {
         "gave the partition at 1.0 MB from the start of the disk a drive letter"
     );
     assert_eq!(c(&["eject", "7", "all"]), "ejected disk 7");
+}
+
+/// The disk of the tests with an HFS+ partition instead of exFAT.
+fn hfs_disk() -> Disk {
+    let mut d = disk(PartitionScheme::Gpt);
+    d.partitions[1].fs = FsKind::HfsPlus;
+    d.partitions[1].type_name = Some("Apple HFS".into());
+    d
+}
+
+#[test]
+fn hfs_is_made_and_checked_by_the_bundled_tools_on_one_partition_only() {
+    let dev = |start: u64, len: u64| format!(r"\\.\PhysicalDrive7@{start}+{len}");
+    // Create: our table entry with the HFS+ type, then newfs_hfs on
+    // exactly its bytes.
+    let c = commands(disk(PartitionScheme::Gpt), create(NewFs::HfsPlus, "Mac Data"));
+    assert_eq!(
+        c,
+        vec![
+            format!("windows-storage add 7 {FREE_AT} {} '{GPT_HFS}'", 300 * MIB),
+            format!("newfs_hfs -J -v 'Mac Data' '{}'", dev(FREE_AT, 300 * MIB)),
+        ]
+    );
+    // MBR: type 0xAF.
+    let c = commands(disk(PartitionScheme::Mbr), create(NewFs::HfsPlus, ""));
+    assert!(c[0].ends_with(" 175"), "{c:?}");
+    assert!(c[1].contains("-v Untitled"), "{c:?}");
+    // Format: release, type, newfs_hfs.
+    let c = commands(
+        disk(PartitionScheme::Gpt),
+        Operation::FormatPartition {
+            disk: DISK.into(),
+            partition: "Harddisk7Partition2".into(),
+            offset: None,
+            fs: NewFs::HfsPlus,
+            name: "H".into(),
+        },
+    );
+    assert_eq!(
+        c,
+        vec![
+            format!("windows-storage release 7 {EXFAT_AT}"),
+            format!("windows-storage settype 7 {EXFAT_AT} '{GPT_HFS}'"),
+            format!("newfs_hfs -J -v H '{}'", dev(EXFAT_AT, 300 * MIB)),
+        ]
+    );
+    // Check is read-only (-n); repair writes (-y), after a release.
+    let d = hfs_disk();
+    let check = verify(&d, "Harddisk7Partition2").unwrap().unwrap();
+    assert!(!check.writes);
+    assert_eq!(check.program, Program::Bundled(crate::commands::FsTool::FsckHfs));
+    assert_eq!(check.args, ["-n", "-f", &dev(EXFAT_AT, 300 * MIB)]);
+    let c = commands(
+        hfs_disk(),
+        Operation::Repair {
+            disk: DISK.into(),
+            partition: Some("Harddisk7Partition2".into()),
+            offset: None,
+        },
+    );
+    assert_eq!(c[1], format!("fsck_hfs -y -f '{}'", dev(EXFAT_AT, 300 * MIB)));
+    // The command names its partition by start, for the rescan.
+    assert_eq!(super::named_start(&check), Some(EXFAT_AT));
+    assert_eq!(
+        parse_device_arg(&dev(EXFAT_AT, 1)),
+        Some((7, EXFAT_AT, 1))
+    );
+    assert_eq!(parse_device_arg(r"\\.\PhysicalDrive7"), None);
+    assert_eq!(parse_device_arg(r"\\.\PhysicalDrive7@1+x"), None);
+}
+
+#[test]
+fn hfs_moves_at_its_size_and_is_checked_before_and_after() {
+    let to = FREE_AT;
+    let c = commands(hfs_disk(), resize(2, 300 * MIB, Some(to)));
+    assert_eq!(
+        c,
+        vec![
+            format!(r"fsck_hfs -n -f '\\.\PhysicalDrive7@{EXFAT_AT}+{}'", 300 * MIB),
+            format!(
+                "fusabit-write-table move {DISK} GPT {EXFAT_AT} {to} {} -",
+                300 * MIB
+            ),
+            format!(r"fsck_hfs -n -f '\\.\PhysicalDrive7@{to}+{}'", 300 * MIB),
+        ]
+    );
+    let p = run(hfs_disk(), &[resize(2, 200 * MIB, Some(to))]);
+    assert!(p.error.unwrap().message.contains("can't be resized on Windows"));
+    let p = run(hfs_disk(), &[]);
+    let info = p.previews[0]
+        .resize
+        .iter()
+        .find(|r| r.partition == "Harddisk7Partition2")
+        .unwrap()
+        .clone();
+    assert!(info.supports.move_ && !info.supports.resize && !info.supports.rename);
+    assert!(info.supports.check && info.supports.format);
+}
+
+#[test]
+fn apfs_on_windows_can_only_be_deleted() {
+    let mut d = disk(PartitionScheme::Gpt);
+    d.partitions[1].fs = FsKind::Apfs;
+    let part = "Harddisk7Partition2".to_string();
+    let e = |op: Operation| run(d.clone(), &[op]).error.map(|e| e.message);
+    assert_eq!(
+        e(Operation::FormatPartition {
+            disk: DISK.into(),
+            partition: part.clone(),
+            offset: None,
+            fs: NewFs::Ntfs,
+            name: "".into(),
+        })
+        .as_deref(),
+        Some(crate::ops::APFS_ON_WINDOWS)
+    );
+    assert!(e(Operation::RenamePartition {
+        disk: DISK.into(),
+        partition: part.clone(),
+        offset: None,
+        name: "x".into(),
+    })
+    .is_some());
+    assert!(e(resize(2, 200 * MIB, None)).is_some());
+    assert_eq!(
+        e(Operation::DeletePartition {
+            disk: DISK.into(),
+            partition: part,
+            offset: None,
+        }),
+        None
+    );
+    let s = crate::supported::supported_on_windows(FsKind::Apfs);
+    assert!(!s.format && !s.rename && !s.resize && !s.move_ && !s.check && !s.mount);
 }

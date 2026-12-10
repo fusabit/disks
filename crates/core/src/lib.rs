@@ -4,6 +4,7 @@
 //! it can be unit-tested anywhere. `core` decides, `disk-io` executes.
 
 pub mod alloc;
+pub mod apfs;
 pub mod check;
 pub mod commands;
 pub mod estimate;

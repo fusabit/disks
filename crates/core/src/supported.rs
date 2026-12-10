@@ -109,10 +109,12 @@ pub fn supported(fs: FsKind, unread: bool) -> Supported {
 pub fn supported_on_windows(fs: FsKind) -> Supported {
     use FsKind::*;
     Supported {
-        format: !matches!(fs, EfiSystem | Recovery | Unallocated),
+        // APFS: delete only (Windows can't make, check or change it).
+        format: !matches!(fs, EfiSystem | Recovery | Unallocated | Apfs),
         rename: matches!(fs, Ntfs | Exfat | Fat32 | Fat16 | Fat12),
         resize: fs == Ntfs,
-        move_: fs == Ntfs,
+        // HFS+ moves at its size (newfs_hfs/fsck_hfs, our copy).
+        move_: matches!(fs, Ntfs | HfsPlus),
         mount: crate::commands::windows::mountable_on_windows(fs),
         check: crate::check::can_verify_on_windows(fs),
     }

@@ -1,0 +1,46 @@
+diff --git a/fsck_hfs.tproj/dfalib/SUtils.c b/fsck_hfs.tproj/dfalib/SUtils.c
+index fece18a..fdf2b50 100644
+--- a/fsck_hfs.tproj/dfalib/SUtils.c
++++ b/fsck_hfs.tproj/dfalib/SUtils.c
+@@ -575,7 +575,7 @@ void ClearMemory( void* start, UInt32 length )
+ 	
+ 	if ( fragCount )
+ 	{
+-		bytePtr = (UInt8 *) ((UInt32) dataPtr + (UInt32) length - 1);	// point to last byte
++		bytePtr = (UInt8 *) ((uintptr_t) dataPtr + (UInt32) length - 1);	// point to last byte
+ 		
+ 		length -= fragCount;		// adjust remaining length
+ 		
+@@ -2057,7 +2057,7 @@ void	CalculateItemCount( SGlob *GPtr, UInt64 *itemCount, UInt64 *onePercent )
+ 
+ SFCB* ResolveFCB(short fileRefNum)
+ {
+-	return( (SFCB*)((unsigned long)GetFCBSPtr() + (unsigned long)fileRefNum)  );
++	return( (SFCB*)((uintptr_t)GetFCBSPtr() + (uintptr_t)fileRefNum)  );
+ }
+ 
+ 
+@@ -2094,7 +2094,7 @@ void	SetupFCB( SVCB *vcb, SInt16 refNum, UInt32 fileID, UInt32 fileClumpSize )
+ //
+ pascal short ResolveFileRefNum(SFCB * fileCtrlBlockPtr)
+ {
+-	return( (unsigned long)fileCtrlBlockPtr - (unsigned long)GetFCBSPtr() );
++	return( (uintptr_t)fileCtrlBlockPtr - (uintptr_t)GetFCBSPtr() );
+ }
+ 
+ 
+diff --git a/fsck_hfs.tproj/utilities.c b/fsck_hfs.tproj/utilities.c
+index 7ad4fe8..8fbf9cb 100644
+--- a/fsck_hfs.tproj/utilities.c
++++ b/fsck_hfs.tproj/utilities.c
+@@ -183,6 +183,10 @@ retry:
+ 		return (origname);
+ 	}
+ 	if ((stblock.st_mode & S_IFMT) == S_IFBLK) {
++#ifdef _WIN32
++		/* Windows: the device path (disk@offset+length) is used as it is. */
++		return (origname);
++#endif
+ 		if (stslash.st_dev == stblock.st_rdev)
+ 			hotroot++;
+ 		raw = rawname(newname);

@@ -87,7 +87,8 @@ pub fn discover_disks(disks: &[String], detail: Detail) -> Result<Inventory, Str
 #[cfg(windows)]
 pub fn discover() -> Result<Inventory, String> {
     let started = std::time::Instant::now();
-    let inv = fusabit_platform::windows::discover().map_err(|e| e.to_string())?;
+    let mut inv = fusabit_platform::windows::discover().map_err(|e| e.to_string())?;
+    fusabit_disk_io::winprobe::enrich_windows(&mut inv);
     log::time("scan of every disk", started);
     Ok(inv)
 }
@@ -97,7 +98,10 @@ pub fn discover() -> Result<Inventory, String> {
 #[cfg(windows)]
 pub fn discover_disks(disks: &[String], detail: Detail) -> Result<Inventory, String> {
     let started = std::time::Instant::now();
-    let inv = fusabit_platform::windows::discover().map_err(|e| e.to_string())?;
+    let mut inv = fusabit_platform::windows::discover().map_err(|e| e.to_string())?;
+    if detail == Detail::Full {
+        fusabit_disk_io::winprobe::enrich_windows(&mut inv);
+    }
     log::time(
         &format!("scan of {} ({detail:?})", disks.join(", ")),
         started,
