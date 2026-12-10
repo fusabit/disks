@@ -490,7 +490,8 @@ fn hfs_is_made_and_checked_by_the_bundled_tools_on_one_partition_only() {
     let c = commands(disk(PartitionScheme::Mbr), create(NewFs::HfsPlus, ""));
     assert!(c[0].ends_with(" 175"), "{c:?}");
     assert!(c[1].contains("-v Untitled"), "{c:?}");
-    // Format: release, type, newfs_hfs.
+    // Format: release, the entry made again where it was with the HFS+
+    // type (Windows gives an Apple type no volume to lock), newfs_hfs.
     let c = commands(
         disk(PartitionScheme::Gpt),
         Operation::FormatPartition {
@@ -505,7 +506,8 @@ fn hfs_is_made_and_checked_by_the_bundled_tools_on_one_partition_only() {
         c,
         vec![
             format!("windows-storage release 7 {EXFAT_AT}"),
-            format!("windows-storage settype 7 {EXFAT_AT} '{GPT_HFS}'"),
+            format!("windows-storage delete 7 {EXFAT_AT}"),
+            format!("windows-storage add 7 {EXFAT_AT} {} '{GPT_HFS}'", 300 * MIB),
             format!("newfs_hfs -J -v H '{}'", dev(EXFAT_AT, 300 * MIB)),
         ]
     );

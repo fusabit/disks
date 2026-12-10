@@ -1115,6 +1115,7 @@ fn describe(t: &TableCmd, disk: &Disk) -> String {
 
 /// Reads the first [`PROBE_LEN`] bytes of a partition, read-only, to
 /// recognise ext and NTFS file systems. Never writes.
+#[cfg(unix)]
 pub fn read_partition_start(disk: &Disk, partition: &str) -> std::io::Result<Vec<u8>> {
     let ok = partition
         .strip_prefix(disk.id.as_str())
@@ -1218,6 +1219,40 @@ pub fn read_first_block(disk: &Disk) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; block(disk).max(512) as usize];
     f.read_exact_at(&mut buf, 0)?;
     Ok(buf)
+}
+
+/// Windows: the first [`PROBE_LEN`] bytes of a partition (named by its
+/// identifier, at the start this scan lists for it), read-only through
+/// the whole disk: Apply's verification reads the file system from the
+/// partition itself, also while the guard keeps its volume dismounted
+/// (then Windows lists no file system). Never writes.
+#[cfg(windows)]
+pub fn read_partition_start(disk: &Disk, partition: &str) -> std::io::Result<Vec<u8>> {
+    let bad = |why: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, why);
+    let (lba, len) = partition_probe_range(disk, partition).map_err(bad)?;
+    let mut buf = read_blocks(disk, lba, len)?;
+    buf.truncate(PROBE_LEN);
+    Ok(buf)
+}
+
+/// Where [`read_partition_start`] reads on Windows: (first block, length
+/// in whole blocks covering [`PROBE_LEN`]), inside the partition.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn partition_probe_range(disk: &Disk, partition: &str) -> Result<(u64, u64), String> {
+    let p = disk
+        .partitions
+        .iter()
+        .find(|p| p.id == partition)
+        .ok_or_else(|| format!("{partition} is not a partition of {}", disk.id))?;
+    let at = p
+        .offset
+        .ok_or_else(|| format!("{partition} has no known start"))?;
+    let b = block(disk);
+    let len = (PROBE_LEN as u64).div_ceil(b) * b;
+    if at % b != 0 || len > p.size {
+        return Err(format!("{partition} can't be read whole blocks at a time"));
+    }
+    Ok((at / b, len))
 }
 
 /// Windows: reads `len` bytes at block `lba` of a whole disk, read-only
@@ -1525,6 +1560,50 @@ mod tests {
             protection: fusabit_core::Protection::default(),
             table_locked: None,
         }
+    }
+
+    /// Windows reads a partition's first bytes (Apply's verification) in
+    /// whole blocks from its listed start, never outside it.
+    #[test]
+    fn a_partition_start_is_read_in_whole_blocks_inside_the_partition() {
+        let part = |id: &str, offset: Option<u64>, size: u64| fusabit_core::Partition {
+            id: id.into(),
+            offset,
+            size,
+            type_name: None,
+            filesystem: None,
+            fs: fusabit_core::FsKind::Ntfs,
+            display_name: String::new(),
+            volume_name: None,
+            mount_point: None,
+            free_space: None,
+            fs_block_size: None,
+            apfs_container: None,
+            resize_limits: None,
+            details_need_admin: false,
+            has_files: None,
+            locked: None,
+        };
+        let mut d = disk(1 << 30, Some(512));
+        d.partitions = vec![
+            part("p1", Some(1 << 20), 300 << 20),
+            part("p2", Some((1 << 20) + 100), 1 << 20),
+            part("p3", None, 1 << 20),
+            part("p4", Some(400 << 20), 2048),
+        ];
+        assert_eq!(
+            partition_probe_range(&d, "p1"),
+            Ok((2048, PROBE_LEN as u64))
+        );
+        assert!(partition_probe_range(&d, "p2").is_err(), "not on a block");
+        assert!(partition_probe_range(&d, "p3").is_err(), "no start");
+        assert!(
+            partition_probe_range(&d, "p4").is_err(),
+            "smaller than the probe"
+        );
+        assert!(partition_probe_range(&d, "p9").is_err(), "not listed");
+        d.block_size = Some(4096);
+        assert_eq!(partition_probe_range(&d, "p1"), Ok((256, 4096)));
     }
 
     /// A table write opens `/dev/rdiskN` by name; if that name now belongs

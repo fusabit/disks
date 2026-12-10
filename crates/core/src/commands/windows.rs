@@ -278,10 +278,18 @@ pub fn for_operation(
             let s = start.to_string();
             let ty = type_arg(*fs, mbr(before)?)?;
             if *fs == NewFs::HfsPlus {
-                let dev = device_arg(n, start, size_of(d, partition)?);
+                // Windows gives a partition of an Apple type no volume, so
+                // after only a type change the old file system's volume
+                // could no longer be locked, yet still claimed the sectors
+                // (newfs_hfs: "write (sector 0): Permission denied"). The
+                // entry is made again instead, exactly where it was and
+                // typed HFS+ from the start, like a new HFS+ partition.
+                let len = size_of(d, partition)?;
+                let (l, dev) = (len.to_string(), device_arg(n, start, len));
                 return Ok(vec![
                     storage(id, true, &["release", n, &s]),
-                    storage(id, true, &["settype", n, &s, &ty]),
+                    storage(id, true, &["delete", n, &s]),
+                    storage(id, true, &["add", n, &s, &l, &ty]),
                     newfs_hfs(id, &dev, &name),
                 ]);
             }

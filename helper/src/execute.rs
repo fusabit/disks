@@ -22,7 +22,6 @@ use std::path::Path;
 
 use fusabit_core::commands::{self, Program, ToolCommand};
 use fusabit_core::ops::{self, Operation, Policy, RegionContent};
-#[cfg(unix)]
 use fusabit_core::probe;
 use fusabit_core::units::format_bytes;
 use fusabit_core::verify;
@@ -164,6 +163,27 @@ fn hold(disk: &str) -> Result<Box<dyn Hold>, String> {
 fn needs_rescan(cmd: &ToolCommand, disk: &Disk) -> Option<u64> {
     let at = commands::windows::named_start(cmd)?;
     (!disk.partitions.iter().any(|p| p.offset == Some(at))).then_some(at)
+}
+
+/// The range of a Windows `add` where the step's snapshot `disk` still
+/// lists a partition (an earlier `delete` of the step removed it, as
+/// formatting as HFS+ does): the helper scans again until Windows lists
+/// the range free, so `disk-io` checks the `add` against the disk as it
+/// is then (free space only).
+fn needs_free(cmd: &ToolCommand, disk: &Disk) -> Option<(u64, u64)> {
+    if cmd.program != Program::WinStorage {
+        return None;
+    }
+    let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+    let ["add", _, start, len, _] = a[..] else {
+        return None;
+    };
+    let s: u64 = start.parse().ok()?;
+    let e = s.checked_add(len.parse().ok()?)?;
+    disk.partitions
+        .iter()
+        .any(|p| p.offset.is_some_and(|o| s < o + p.size && o < e))
+        .then_some((s, e))
 }
 
 /// The size the verified preview `p` gives the existing partition that
@@ -848,6 +868,18 @@ fn run_commands(
                 Err(e) => return Err(refuse(e)),
             };
         }
+        // Space an earlier command of this step freed (Windows `delete`):
+        // checked on a scan that lists it free.
+        if let Some(range) = needs_free(&cmd, &disk) {
+            let waited = std::time::Instant::now();
+            let found = wait_for_free(scan, &id, range, pins);
+            crate::log::time("wait for the space to be listed free", waited);
+            disk = match found {
+                Ok(fresh) => fresh,
+                Err(_) if is_gone(&id) => return Err(Halt::Gone(id)),
+                Err(e) => return Err(refuse(e)),
+            };
+        }
         // The disk's partitions are held unmounted for the whole run
         // (the first unmount of the disk did it): another unmount is only
         // run when the kernel's mount table shows something of the disk
@@ -1253,17 +1285,12 @@ fn made_by(p: &ops::DiskPreview) -> Vec<u64> {
 /// The file system really on partition `p` of `d`, read from its first
 /// bytes (read-only, through `disk-io`): `None` when it can't be read.
 fn real_fs(d: &Disk, p: &Partition) -> Option<Option<FsKind>> {
-    #[cfg(unix)]
-    {
-        fusabit_disk_io::raw::read_partition_start(d, &p.id)
-            .ok()
-            .map(|start| probe::detect_fs(&start))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (d, p);
-        None
-    }
+    // Windows too: while the guard holds a volume dismounted, Windows
+    // lists no file system for it (a resumed move was reported as holding
+    // "no NTFS file system" though it did).
+    fusabit_disk_io::raw::read_partition_start(d, &p.id)
+        .ok()
+        .map(|start| probe::detect_fs(&start))
 }
 
 /// After a step's commands: the disk must be what the step's preview
@@ -1408,6 +1435,30 @@ fn wait_for_partition(
     ))
 }
 
+/// Scans `disk` again until no partition overlaps `range` (up to 10 s).
+fn wait_for_free(scan: Scan, disk: &str, range: (u64, u64), pins: &Pins) -> Result<Disk, String> {
+    let (s, e) = range;
+    for attempt in 0..20 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let inv = scan(Detail::Layout)?;
+        let Ok(d) = find(&inv, disk, pins) else {
+            continue;
+        };
+        if !d
+            .partitions
+            .iter()
+            .any(|p| p.offset.is_some_and(|o| s < o + p.size && o < e))
+        {
+            return Ok(d);
+        }
+    }
+    Err(format!(
+        "The system still lists a partition on {disk} at byte {s}. Rescan to see the disk as it is."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1490,6 +1541,37 @@ mod tests {
         let add = win_cmd(&["add", "4", &at.to_string(), "1", "6"]);
         assert_eq!(needs_rescan(&add, &d), None);
         assert_eq!(needs_rescan(&win_cmd(&["release", "4", "all"]), &d), None);
+    }
+
+    /// Format as HFS+ deletes the entry and adds it again in one step:
+    /// the `add` is checked on a scan that lists the space free.
+    #[test]
+    fn an_add_where_the_step_just_deleted_waits_for_the_space_to_be_free() {
+        let d = win_disk(&[(MIB, 300 * MIB), (400 * MIB, 100 * MIB)]);
+        let again = win_cmd(&[
+            "add",
+            "4",
+            &MIB.to_string(),
+            &(300 * MIB).to_string(),
+            "175",
+        ]);
+        assert_eq!(needs_free(&again, &d), Some((MIB, 301 * MIB)));
+        // Overlapping only the end of a listed partition counts too.
+        let tail = win_cmd(&["add", "4", &(450 * MIB).to_string(), &MIB.to_string(), "6"]);
+        assert_eq!(needs_free(&tail, &d), Some((450 * MIB, 451 * MIB)));
+        // Free space already, or not an add: no extra scan.
+        let free = win_cmd(&[
+            "add",
+            "4",
+            &(301 * MIB).to_string(),
+            &(99 * MIB).to_string(),
+            "6",
+        ]);
+        assert_eq!(needs_free(&free, &d), None);
+        assert_eq!(
+            needs_free(&win_cmd(&["delete", "4", &MIB.to_string()]), &d),
+            None
+        );
     }
 
     /// The target of the next step is the partition at its start with the
