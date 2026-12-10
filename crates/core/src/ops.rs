@@ -464,6 +464,42 @@ impl Operation {
         }
     }
 
+    /// Finds the target partition again by exactly where it starts and,
+    /// when known, its size (within 1 MiB): Windows renumbers partitions
+    /// when a table changes, so the identifier in a queue may name another
+    /// partition, or none, by the time it runs. `Ok(true)`: the target is
+    /// the one partition starting there; `Ok(false)`: none starts exactly
+    /// there (the caller may fall back to [`Operation::rebind`]); `Err`:
+    /// one starts there with another size, so it is not the planned one.
+    pub fn resolve(&mut self, d: &Disk, size: Option<u64>) -> Result<bool, String> {
+        let Some((id, offset)) = self.target_mut() else {
+            return Ok(true);
+        };
+        let Some(at) = *offset else {
+            return Ok(true);
+        };
+        let here: Vec<&Partition> = d
+            .partitions
+            .iter()
+            .filter(|p| p.offset == Some(at))
+            .collect();
+        let [p] = here[..] else {
+            return Ok(false);
+        };
+        if let Some(want) = size {
+            if p.size.abs_diff(want) >= MIB {
+                return Err(format!(
+                    "The partition at {} from the start of the disk has {} now, not {} as planned.",
+                    format_bytes(at),
+                    format_bytes(p.size),
+                    format_bytes(want)
+                ));
+            }
+        }
+        *id = p.id.clone();
+        Ok(true)
+    }
+
     /// Before each step at Apply time: finds the target partition again by
     /// where it starts, since macOS renumbers identifiers when a table
     /// changes (and reformatting may move the start to the next MiB).

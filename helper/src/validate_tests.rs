@@ -488,3 +488,36 @@ fn whole_disk_ids_are_macos_or_windows_disks_only() {
         assert!(!is_whole_disk_id(bad), "{bad}");
     }
 }
+
+#[test]
+fn a_stale_partition_identifier_is_found_again_by_its_start() {
+    // Windows renumbered the partitions after an earlier Apply (or the
+    // identifier lost its number): the partition starting where the
+    // request says is the target; an unknown identifier without a start
+    // is still refused.
+    let stale = Operation::DeletePartition {
+        disk: "disk4".into(),
+        partition: "disk4s".into(),
+        offset: Some(1_048_576),
+    };
+    let ops = validate(
+        &request(&["disk4"], vec![stale]),
+        &inv(vec![usb("disk4")]),
+        RELEASE,
+    )
+    .unwrap();
+    assert!(
+        matches!(&ops[0], Operation::DeletePartition { partition, .. } if partition == "disk4s1")
+    );
+    let unknown = Operation::DeletePartition {
+        disk: "disk4".into(),
+        partition: "disk4s".into(),
+        offset: None,
+    };
+    assert!(refused(validate(
+        &request(&["disk4"], vec![unknown]),
+        &inv(vec![usb("disk4")]),
+        RELEASE
+    ))
+    .contains("not on this disk"));
+}

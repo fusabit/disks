@@ -109,7 +109,6 @@ fn create_is_new_partition_exactly_where_the_preview_puts_it() {
                 300 * MIB
             ),
             format!("windows-storage format 7 {FREE_AT} NTFS Work '{GPT_BASIC_DATA}'"),
-            format!("windows-storage letter 7 {FREE_AT}"),
         ]
     );
     let mbr = commands(disk(PartitionScheme::Mbr), create(NewFs::Fat32, "cam"));
@@ -149,7 +148,8 @@ fn delete_and_format_release_the_volume_first() {
         fs: NewFs::Exfat,
         name: "Photos".into(),
     };
-    // Mounted: it keeps its letter.
+    // No drive letter during the run, mounted or not (the guard gives
+    // letters at the end).
     assert_eq!(
         commands(disk(PartitionScheme::Mbr), fmt(1)),
         [
@@ -157,8 +157,7 @@ fn delete_and_format_release_the_volume_first() {
             format!("windows-storage format 7 {NTFS_AT} exFAT Photos 7"),
         ]
     );
-    // Not mounted: it gets one, like a new partition.
-    assert_eq!(commands(disk(PartitionScheme::Gpt), fmt(2)).len(), 3);
+    assert_eq!(commands(disk(PartitionScheme::Gpt), fmt(2)).len(), 2);
 }
 
 #[test]
@@ -311,4 +310,29 @@ fn the_report_says_what_changed() {
         c(&["delete", "7", "1048576"]).unwrap(),
         "deleted the partition at 1.0 MB from the start of the disk"
     );
+}
+
+#[test]
+fn a_command_names_the_partition_it_changes_by_its_start() {
+    // Cause of "not a change this disk allows: windows-storage format …"
+    // after `add` in the same step: the helper must scan again before a
+    // command naming a start its snapshot doesn't have.
+    let cmds = super::for_operation(
+        &create(NewFs::Fat16, "new"),
+        &disk(PartitionScheme::Gpt),
+        &crate::ops::current_layout(&disk(PartitionScheme::Gpt)),
+    )
+    .unwrap();
+    assert_eq!(super::named_start(&cmds[0]), None, "add makes it");
+    assert_eq!(
+        super::named_start(&cmds[1]),
+        Some(FREE_AT),
+        "format names it"
+    );
+    let all = ToolCommand::new(DISK, true, &["release", "7", "all"]);
+    let all = ToolCommand {
+        program: Program::WinStorage,
+        ..all
+    };
+    assert_eq!(super::named_start(&all), None);
 }

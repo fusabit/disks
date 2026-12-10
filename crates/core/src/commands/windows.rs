@@ -11,7 +11,9 @@
 //!   like on the Mac (`Initialize-Disk` adds a Microsoft Reserved
 //!   partition on GPT); every volume of the disk released first;
 //! - create: `New-Partition` at exactly the preview's start and size,
-//!   `Format-Volume`, then a drive letter (optional: Windows may run out);
+//!   then `Format-Volume`; no drive letter during the run (the helper's
+//!   guard gives new partitions one at the end, and the old ones theirs
+//!   back: `disk_io::winguard`);
 //! - delete: the volume released, then `Remove-Partition`;
 //! - format: the volume released, the partition type set to fit
 //!   (`Set-Partition`), then `Format-Volume` (quick);
@@ -39,13 +41,11 @@ pub const GPT_BASIC_DATA: &str = "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}";
 /// arguments each takes after the verb. The first two arguments are
 /// always the disk number and the partition's start in bytes ("all" for
 /// `release` of every volume on the disk).
-pub const VERBS: [(&str, usize); 8] = [
+pub const VERBS: [(&str, usize); 7] = [
     // add <disk> <start> <size> <GPT type|MBR type>
     ("add", 4),
     // format <disk> <start> <NTFS|FAT32|exFAT|FAT> <label> <type>
     ("format", 5),
-    // letter <disk> <start>
-    ("letter", 2),
     // delete <disk> <start>
     ("delete", 2),
     // label <disk> <start> <label>
@@ -175,7 +175,6 @@ pub fn for_operation(
             Ok(vec![
                 storage(id, true, &["add", n, &s, &l, &ty]),
                 storage(id, true, &["format", n, &s, fs_name, &name, &ty]),
-                storage(id, true, &["letter", n, &s]).optional(),
             ])
         }
 
@@ -198,20 +197,10 @@ pub fn for_operation(
                 .ok_or_else(|| format!("{} can't be made on Windows.", fs.kind().label()))?;
             let s = start_of(d, partition)?.to_string();
             let ty = type_arg(*fs, mbr(before)?)?;
-            let mounted = d
-                .partitions
-                .iter()
-                .any(|p| p.id == *partition && p.mount_point.is_some());
-            let mut cmds = vec![
+            Ok(vec![
                 storage(id, true, &["release", n, &s]),
                 storage(id, true, &["format", n, &s, fs_name, &name, &ty]),
-            ];
-            if !mounted {
-                // A partition Windows had no volume for gets a letter, as
-                // a new one does.
-                cmds.push(storage(id, true, &["letter", n, &s]).optional());
-            }
-            Ok(cmds)
+            ])
         }
 
         Operation::RenamePartition {
@@ -304,6 +293,21 @@ pub fn for_operation(
     }
 }
 
+/// The start of the existing partition a Windows command names (every
+/// verb but `add`, and `release all`). A partition an earlier command of
+/// the same step made or moved is not in the scan the step started from:
+/// the helper scans again before such a command, so `disk-io` checks it
+/// against the disk as it is then.
+pub fn named_start(cmd: &ToolCommand) -> Option<u64> {
+    if cmd.program != Program::WinStorage {
+        return None;
+    }
+    match cmd.args.first().map(String::as_str) {
+        Some("add") | None => None,
+        Some(_) => cmd.args.get(2).and_then(|a| a.parse().ok()),
+    }
+}
+
 /// What a Windows command changed, in plain words (the report after
 /// Apply); `None` for releasing and scanning.
 pub fn change(cmd: &ToolCommand, d_label: impl Fn(&str) -> String) -> Option<String> {
@@ -319,7 +323,6 @@ pub fn change(cmd: &ToolCommand, d_label: impl Fn(&str) -> String) -> Option<Str
             format!("formatted {} as {fs}, no name", at(s))
         }
         ["format", _, s, fs, name, _] => format!("formatted {} as {fs}, named “{name}”", at(s)),
-        ["letter", _, s] => format!("gave {} a drive letter", at(s)),
         ["delete", _, s] => format!("deleted {}", at(s)),
         ["label", _, s, ""] => format!("removed the name of {}", at(s)),
         ["label", _, s, name] => format!("renamed {} to “{name}”", at(s)),

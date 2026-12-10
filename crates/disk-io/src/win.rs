@@ -42,8 +42,8 @@ use fusabit_core::Disk;
 
 /// CTL_CODE(IOCTL_VOLUME_BASE, 0, METHOD_BUFFERED, FILE_ANY_ACCESS).
 const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
-const GENERIC_READ: u32 = 0x8000_0000;
-const GENERIC_WRITE: u32 = 0x4000_0000;
+pub(crate) const GENERIC_READ: u32 = 0x8000_0000;
+pub(crate) const GENERIC_WRITE: u32 = 0x4000_0000;
 /// ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
 const ACCESS_DENIED: i32 = 5;
 const SHARING_VIOLATION: i32 = 32;
@@ -124,6 +124,39 @@ pub fn open_disk(disk: &Disk) -> std::io::Result<File> {
         .open(format!(r"\\.\PhysicalDrive{n}"))
 }
 
+/// An ioctl with an input buffer, on an owned handle.
+pub(crate) fn ioctl_in(
+    h: &OwnedHandle,
+    code: u32,
+    input: &[u8],
+    out: *mut c_void,
+    out_len: u32,
+) -> std::io::Result<u32> {
+    let mut got = 0u32;
+    // SAFETY: `input` is readable for its length, `out` writable for
+    // `out_len` bytes (or null with 0); synchronous call.
+    let ok = unsafe {
+        DeviceIoControl(
+            h.as_raw_handle() as HANDLE,
+            code,
+            if input.is_empty() {
+                std::ptr::null()
+            } else {
+                input.as_ptr() as *const c_void
+            },
+            input.len() as u32,
+            out,
+            out_len,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(got)
+}
+
 fn ioctl(h: HANDLE, code: u32, out: *mut c_void, out_len: u32) -> std::io::Result<u32> {
     let mut got = 0u32;
     // SAFETY: `out` points to `out_len` writable bytes (or is null with 0);
@@ -194,7 +227,7 @@ fn wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain([0]).collect()
 }
 
-fn open_volume(path: &str, access: u32) -> std::io::Result<OwnedHandle> {
+pub(crate) fn open_volume(path: &str, access: u32) -> std::io::Result<OwnedHandle> {
     let w = wide(path);
     // SAFETY: a valid wide string; a new handle we own on success.
     let h = unsafe {
@@ -216,11 +249,11 @@ fn open_volume(path: &str, access: u32) -> std::io::Result<OwnedHandle> {
 }
 
 /// A volume's extents: (disk number, start, length).
-type Extents = Vec<(u32, u64, u64)>;
+pub(crate) type Extents = Vec<(u32, u64, u64)>;
 
 /// Every volume (`\\?\Volume{…}`, no trailing backslash) with its extents.
 /// Asked with no access rights.
-fn volumes() -> Vec<(String, Extents)> {
+pub(crate) fn volumes() -> Vec<(String, Extents)> {
     let mut out = Vec::new();
     let mut name = [0u16; 64];
     // SAFETY: our buffer, its length passed.
@@ -311,4 +344,32 @@ pub fn lock_volumes(n: u32, start: Option<u64>) -> Result<Held, LockError> {
         held.push(h);
     }
     Ok(Held(held))
+}
+
+/// Locks and dismounts every volume of disk `n` that can be locked now;
+/// returns them held, and the ones left alone with why (an app keeps one
+/// open: never forced).
+pub fn lock_volumes_best_effort(n: u32) -> (Held, Vec<(String, String)>) {
+    let mut held = Vec::new();
+    let mut skipped = Vec::new();
+    for (path, extents) in volumes() {
+        if !extents.iter().any(|&(d, _, _)| d == n) || extents.iter().any(|&(d, _, _)| d != n) {
+            continue;
+        }
+        let h = match open_volume(&path, GENERIC_READ | GENERIC_WRITE) {
+            Ok(h) => h,
+            Err(e) => {
+                skipped.push((path, e.to_string()));
+                continue;
+            }
+        };
+        let raw = h.as_raw_handle() as HANDLE;
+        if let Err(e) = ioctl(raw, FSCTL_LOCK_VOLUME, std::ptr::null_mut(), 0) {
+            skipped.push((path, e.to_string()));
+            continue;
+        }
+        let _ = ioctl(raw, FSCTL_DISMOUNT_VOLUME, std::ptr::null_mut(), 0);
+        held.push(h);
+    }
+    (Held(held), skipped)
 }

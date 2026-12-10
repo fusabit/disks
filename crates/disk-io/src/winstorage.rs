@@ -64,13 +64,6 @@ $v = Format-Volume @a
 "formatted: $($v.FileSystem) $($v.FileSystemLabel)"
 "#
         }
-        "letter" => {
-            r#"
-$p = Part
-if (-not $p.DriveLetter -or [int][char]$p.DriveLetter -eq 0) { Add-PartitionAccessPath -InputObject $p -AssignDriveLetter }
-"letter: $((Part).DriveLetter)"
-"#
-        }
         "delete" => {
             r#"
 Remove-Partition -InputObject (Part) -Confirm:$false

@@ -110,7 +110,16 @@ pub fn validate(req: &Request, inv: &Inventory, policy: Policy) -> Result<Vec<Op
     for d in &mut inv.disks {
         d.protection = assess(d);
     }
-    let plan = ops::plan(&inv, &req.operations, policy);
+    // Each partition is found by where it starts in this scan: Windows
+    // renumbers partitions when a table changes, so an identifier in the
+    // request may be stale.
+    let mut operations = req.operations.clone();
+    for op in &mut operations {
+        if let Some(d) = inv.disks.iter().find(|d| d.id == op.disk()) {
+            op.resolve(d, None)?;
+        }
+    }
+    let plan = ops::plan(&inv, &operations, policy);
     if let Some(e) = plan.error {
         return Err(format!("Step {}: {}", e.step + 1, e.message));
     }
@@ -121,7 +130,7 @@ pub fn validate(req: &Request, inv: &Inventory, policy: Policy) -> Result<Vec<Op
         ));
     }
 
-    let mut pinned = req.operations.clone();
+    let mut pinned = operations;
     for op in &mut pinned {
         if let Some(d) = inv.disks.iter().find(|d| d.id == op.disk()) {
             op.pin_offset(d);

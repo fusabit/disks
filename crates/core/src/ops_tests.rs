@@ -690,6 +690,39 @@ fn rebind_finds_partitions_by_where_they_start() {
 }
 
 #[test]
+fn resolve_finds_the_partition_by_its_start_and_size() {
+    // Windows renumbered the partitions (or the queue's identifier lost
+    // its number): the partition starting there with the planned size is
+    // the target.
+    let mut d = test_image();
+    let mut op = delete("disk5s2");
+    op.pin_offset(&d);
+    let size = d.partitions[1].size;
+    d.partitions[1].id = "Harddisk4Partition3".into();
+    let mut stale = op.clone();
+    if let Operation::DeletePartition { partition, .. } = &mut stale {
+        *partition = "Harddisk4Partition".into();
+    }
+    assert_eq!(stale.resolve(&d, Some(size)), Ok(true));
+    assert!(
+        matches!(&stale, Operation::DeletePartition { partition, .. } if partition == "Harddisk4Partition3")
+    );
+    assert_eq!(op.resolve(&d, None), Ok(true));
+
+    // Same start, another size: not the planned partition.
+    let mut other = op.clone();
+    let err = other.resolve(&d, Some(size + 10 * MIB)).unwrap_err();
+    assert!(err.contains("as planned"), "{err}");
+
+    // Nothing starts exactly there: left to `rebind`.
+    d.partitions[1].offset = Some(d.partitions[1].offset.unwrap() + MIB);
+    assert_eq!(op.clone().resolve(&d, Some(size)), Ok(false));
+
+    // Whole-disk operations need nothing.
+    assert_eq!(new_table(TableScheme::Gpt).resolve(&d, None), Ok(true));
+}
+
+#[test]
 fn new_gpt_table_is_empty_and_the_first_partition_starts_at_1_mib() {
     let i = inv(vec![test_image()]);
     let plan = plan(

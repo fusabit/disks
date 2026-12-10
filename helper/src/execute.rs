@@ -76,10 +76,57 @@ pub fn pin(inv: &Inventory, disks: &BTreeSet<String>) -> Pins {
 
 const MIB: u64 = 1024 * 1024;
 
-/// Keeps macOS from mounting a disk's partitions while it lives.
+/// Keeps the system from mounting a disk's partitions while it lives
+/// (macOS: a mount-approval callback; Windows: no drive letters, no
+/// automount, volumes locked between commands: `disk_io::winguard`).
 trait Hold {
     fn allow(&self, allow: bool);
     fn declined(&self) -> Vec<String>;
+    /// Lets go of the volumes while a command or a scan runs (Windows).
+    fn pause(&self) {}
+    /// Takes them again (Windows).
+    fn resume(&self) {}
+    /// The drive letters and folders each partition had (by start)
+    /// before the run (Windows).
+    fn saved(&self) -> Vec<(u64, Vec<String>)> {
+        Vec::new()
+    }
+    /// The end of the run: paths back (`Some`) or a new letter (`None`)
+    /// per partition start; returns notes for the report (Windows).
+    fn restore(&self, _plan: &[(u64, Option<Vec<String>>)]) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+impl Hold for fusabit_disk_io::winguard::Guard {
+    fn allow(&self, _allow: bool) {}
+    fn declined(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn pause(&self) {
+        fusabit_disk_io::winguard::Guard::pause(self)
+    }
+    fn resume(&self) {
+        fusabit_disk_io::winguard::Guard::resume(self)
+    }
+    fn saved(&self) -> Vec<(u64, Vec<String>)> {
+        fusabit_disk_io::winguard::Guard::saved(self)
+    }
+    fn restore(&self, plan: &[(u64, Option<Vec<String>>)]) -> Vec<String> {
+        use fusabit_disk_io::winguard::Restore;
+        let plan: Vec<(u64, Restore)> = plan
+            .iter()
+            .map(|(o, p)| (*o, p.clone().map_or(Restore::NewLetter, Restore::Paths)))
+            .collect();
+        fusabit_disk_io::winguard::Guard::restore(self, &plan)
+    }
+}
+
+/// Where the Windows guard keeps what it changed until it is put back.
+#[cfg(windows)]
+pub fn guard_dir() -> std::path::PathBuf {
+    crate::moves::data_dir(true).join("Guard")
 }
 
 #[cfg(target_os = "macos")]
@@ -98,11 +145,64 @@ fn hold(disk: &str) -> Result<Box<dyn Hold>, String> {
         fusabit_platform::macos::mount_guard::MountGuard::new(disk)
             .map(|g| Box::new(g) as Box<dyn Hold>)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        fusabit_disk_io::winguard::Guard::new(disk, &guard_dir())
+            .map(|g| Box::new(g) as Box<dyn Hold>)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = disk;
         Err("not supported on this system".into())
     }
+}
+
+/// The start of a partition a command names that the step's snapshot
+/// `disk` does not list (an earlier command of the step made or moved
+/// it): the helper scans again first, so `disk-io` checks the command
+/// against the disk as it is then.
+fn needs_rescan(cmd: &ToolCommand, disk: &Disk) -> Option<u64> {
+    let at = commands::windows::named_start(cmd)?;
+    (!disk.partitions.iter().any(|p| p.offset == Some(at))).then_some(at)
+}
+
+/// The size the verified preview `p` gives the existing partition that
+/// starts at `at`: the target of the next step must have it.
+fn planned_size(p: Option<&ops::DiskPreview>, at: u64) -> Option<u64> {
+    p?.regions
+        .iter()
+        .find(|r| r.offset == at && matches!(r.content, ops::RegionContent::Existing { .. }))
+        .map(|r| r.size)
+}
+
+/// What each partition of `disk` gets at the end of a Windows run: the
+/// paths it had (its start following the moves), or a new drive letter
+/// for one the run created or formatted that had none. The partition of
+/// a failed step gets nothing.
+fn restore_plan(
+    disk: &str,
+    saved: &[(u64, Vec<String>)],
+    moves: &[(String, u64, u64)],
+    fresh: &[(String, u64)],
+    failed_at: Option<&(String, u64)>,
+) -> Vec<(u64, Option<Vec<String>>)> {
+    let mut plan: Vec<(u64, Option<Vec<String>>)> = Vec::new();
+    for (start, paths) in saved {
+        let mut at = *start;
+        for (d, from, to) in moves {
+            if d == disk && at == *from {
+                at = *to;
+            }
+        }
+        plan.push((at, Some(paths.clone())));
+    }
+    for (d, o) in fresh {
+        if d == disk && !plan.iter().any(|(at, _)| at == o) {
+            plan.push((*o, None));
+        }
+    }
+    plan.retain(|(at, _)| !failed_at.is_some_and(|(fd, fo)| fd == disk && fo == at));
+    plan
 }
 
 /// diskutil commands that mount what they make or need the volume
@@ -337,6 +437,23 @@ pub fn run(
             Err(e) => eprintln!("fusabit-helper: can't hold {disk} unmounted: {e}"),
         }
     }
+    // Scans open the volumes (Windows reads their file systems): the
+    // guard lets go while one runs.
+    let raw_scan = scan;
+    let guarded = |detail: Detail| {
+        for (_, h) in &holds {
+            h.pause();
+        }
+        let r = raw_scan(detail);
+        for (_, h) in &holds {
+            h.resume();
+        }
+        r
+    };
+    let scan: Scan = &guarded;
+    // The layout each disk was verified to have after its last step.
+    let mut verified: std::collections::HashMap<String, ops::DiskPreview> =
+        std::collections::HashMap::new();
     // Partitions moved by earlier steps: (disk, old start, new start).
     let mut moves: Vec<(String, u64, u64)> = Vec::new();
     let mut current = first;
@@ -441,7 +558,12 @@ pub fn run(
                 )));
             }
             let disk = find(&current, &id, &pins).map_err(refuse)?;
-            op.rebind(&disk).map_err(refuse)?;
+            // The target by its start and the size the last verified
+            // layout gives it; else by the old rule (a start within it).
+            let size = target_start.and_then(|at| planned_size(verified.get(&id), at));
+            if !op.resolve(&disk, size).map_err(refuse)? {
+                op.rebind(&disk).map_err(refuse)?;
+            }
             let check = ops::plan(&current, std::slice::from_ref(&op), policy);
             if let Some(e) = check.error {
                 return Err(refuse(if i > 0 {
@@ -504,6 +626,7 @@ pub fn run(
             let confirmed = confirm(&expected, &disk, scan);
             crate::log::time("verify the step's result", t);
             last = Some(confirmed?);
+            verified.insert(id.clone(), expected);
             Ok(())
         })();
         crate::log::time(&format!("step {}", i + 1), step_started);
@@ -580,7 +703,15 @@ pub fn run(
             );
         }
     }
+    // Windows: drive letters back, new partitions get one.
+    for (disk, h) in &holds {
+        let plan = restore_plan(disk, &h.saved(), &moves, &fresh, failed_at.as_ref());
+        for message in h.restore(&plan) {
+            emit(Event::Note { message });
+        }
+    }
     drop(holds);
+    let scan = raw_scan;
     let t = std::time::Instant::now();
     remount(
         allowed,
@@ -704,6 +835,18 @@ fn run_commands(
             cmd.resolve_placeholder(offset, &new_id);
             resolved.push((offset, new_id));
         }
+        // A partition an earlier command of this step made or moved
+        // (Windows names it by its start): checked on a fresh scan.
+        if let Some(at) = needs_rescan(&cmd, &disk) {
+            let waited = std::time::Instant::now();
+            let found = wait_for_partition(scan, &id, at, pins);
+            crate::log::time("wait for the partition to be listed", waited);
+            disk = match found {
+                Ok((fresh, _)) => fresh,
+                Err(_) if is_gone(&id) => return Err(Halt::Gone(id)),
+                Err(e) => return Err(refuse(e)),
+            };
+        }
         // The disk's partitions are held unmounted for the whole run
         // (the first unmount of the disk did it): another unmount is only
         // run when the kernel's mount table shows something of the disk
@@ -745,6 +888,11 @@ fn run_commands(
         if opens {
             allow(true);
         }
+        for (d, h) in holds {
+            if *d == id {
+                h.pause();
+            }
+        }
         let mut last = 0u64;
         let started = std::time::Instant::now();
         let out = diskio::run_with_progress(&cmd, &disk, policy, &mut |done, total| {
@@ -759,6 +907,11 @@ fn run_commands(
             }
         });
         crate::log::time(&format!("command: {}", cmd.display()), started);
+        for (d, h) in holds {
+            if *d == id {
+                h.resume();
+            }
+        }
         if opens {
             allow(false);
         }
@@ -1017,8 +1170,7 @@ fn remount(
     pins: &Pins,
     emit: &mut dyn FnMut(Event),
 ) {
-    // Windows mounts what it can by itself (a new partition got a drive
-    // letter in its own step).
+    // Windows: the guard gave the drive letters back before this.
     if cfg!(windows) {
         return;
     }
@@ -1239,7 +1391,7 @@ fn wait_for_partition(
         }
     }
     Err(format!(
-        "macOS did not list the partition on {disk} at byte {offset}. Rescan to see the disk as it is."
+        "The system did not list the partition on {disk} at byte {offset}. Rescan to see the disk as it is."
     ))
 }
 
@@ -1266,6 +1418,139 @@ mod tests {
             protection: Protection::default(),
             table_locked: None,
         }
+    }
+
+    fn win_cmd(args: &[&str]) -> ToolCommand {
+        ToolCommand {
+            program: Program::WinStorage,
+            args: args.iter().map(|a| a.to_string()).collect(),
+            stdin: None,
+            disk: "PhysicalDrive4".into(),
+            writes: args[0] != "scan",
+            optional: false,
+            ok_exit: &[0],
+        }
+    }
+
+    fn win_disk(parts: &[(u64, u64)]) -> Disk {
+        let mut d = disk("PhysicalDrive4", "Virtual Disk");
+        d.device_node = r"\\.\PhysicalDrive4".into();
+        d.partitions = parts
+            .iter()
+            .enumerate()
+            .map(|(i, &(o, size))| Partition {
+                id: format!("Harddisk4Partition{}", i + 1),
+                offset: Some(o),
+                size,
+                type_name: None,
+                filesystem: None,
+                fs: FsKind::Ntfs,
+                display_name: String::new(),
+                volume_name: None,
+                mount_point: None,
+                free_space: None,
+                fs_block_size: None,
+                apfs_container: None,
+                resize_limits: None,
+                details_need_admin: false,
+                has_files: None,
+                locked: None,
+            })
+            .collect();
+        d
+    }
+
+    /// Cause of "not a change this disk allows: windows-storage format …"
+    /// right after `add` in the same step (and of a scan at the new start
+    /// after a move): such a command is checked on a fresh scan.
+    #[test]
+    fn a_command_on_a_partition_the_step_just_made_waits_for_a_fresh_scan() {
+        let d = win_disk(&[(MIB, 300 * MIB)]);
+        let at = 1300 * MIB;
+        let fmt = win_cmd(&["format", "4", &at.to_string(), "FAT", "NEW", "6"]);
+        assert_eq!(needs_rescan(&fmt, &d), Some(at));
+        let scan_new = win_cmd(&["scan", "4", &at.to_string()]);
+        assert_eq!(needs_rescan(&scan_new, &d), Some(at));
+        // Listed already, or naming no partition: no extra scan.
+        let known = win_cmd(&["label", "4", &MIB.to_string(), "X"]);
+        assert_eq!(needs_rescan(&known, &d), None);
+        let add = win_cmd(&["add", "4", &at.to_string(), "1", "6"]);
+        assert_eq!(needs_rescan(&add, &d), None);
+        assert_eq!(needs_rescan(&win_cmd(&["release", "4", "all"]), &d), None);
+    }
+
+    /// The target of the next step is the partition at its start with the
+    /// size the verified layout gives it.
+    #[test]
+    fn the_verified_layout_gives_the_size_a_target_must_have() {
+        let preview = ops::DiskPreview {
+            disk: "PhysicalDrive4".into(),
+            scheme: ops::SimScheme::Gpt,
+            new_table: None,
+            regions: vec![
+                ops::Region {
+                    offset: MIB,
+                    size: 500 * MIB,
+                    content: ops::RegionContent::Existing {
+                        partition: "Harddisk4Partition2".into(),
+                    },
+                },
+                ops::Region {
+                    offset: 501 * MIB,
+                    size: 100 * MIB,
+                    content: ops::RegionContent::Free,
+                },
+            ],
+            deleted: vec![],
+            repairs: vec![],
+            formats: vec![],
+            renames: vec![],
+            resized: vec![],
+            resize: vec![],
+            new_partition_blocked: None,
+            offsets_known: true,
+        };
+        assert_eq!(planned_size(Some(&preview), MIB), Some(500 * MIB));
+        assert_eq!(planned_size(Some(&preview), 501 * MIB), None, "free space");
+        assert_eq!(planned_size(None, MIB), None, "nothing verified yet");
+    }
+
+    /// Windows: letters back where they were (moves followed), a new
+    /// letter for partitions the run made, nothing for a failed step's.
+    #[test]
+    fn drive_letters_are_restored_by_start_after_the_run() {
+        let saved = vec![
+            (MIB, vec![r"E:\".to_string()]),
+            (400 * MIB, vec![r"F:\".into()]),
+        ];
+        let moves = vec![("PhysicalDrive4".to_string(), MIB, 200 * MIB)];
+        let fresh = vec![
+            ("PhysicalDrive4".to_string(), 400 * MIB),
+            ("PhysicalDrive4".to_string(), 900 * MIB),
+            ("PhysicalDrive9".to_string(), 5 * MIB),
+        ];
+        let plan = restore_plan("PhysicalDrive4", &saved, &moves, &fresh, None);
+        assert_eq!(
+            plan,
+            vec![
+                (200 * MIB, Some(vec![r"E:\".to_string()])),
+                (400 * MIB, Some(vec![r"F:\".to_string()])),
+                (900 * MIB, None),
+            ]
+        );
+        let failed = ("PhysicalDrive4".to_string(), 900 * MIB);
+        let plan = restore_plan("PhysicalDrive4", &saved, &moves, &fresh, Some(&failed));
+        assert!(!plan.iter().any(|(at, _)| *at == 900 * MIB));
+    }
+
+    /// Cause of "can't hold PhysicalDrive4 unmounted: not supported": the
+    /// Windows guard exists; it refuses anything but a PhysicalDrive before
+    /// changing anything.
+    #[cfg(windows)]
+    #[test]
+    fn windows_holds_only_physical_drives() {
+        let err = hold("disk4").err().unwrap();
+        assert!(err.contains("not a Windows disk"), "{err}");
     }
 
     /// A disk unplugged during Apply and another one plugged in gets the

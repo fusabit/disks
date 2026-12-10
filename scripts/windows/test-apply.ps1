@@ -36,6 +36,11 @@ param([switch]$Keep)
 . (Join-Path $PSScriptRoot 'test-vhd-common.ps1')
 Assert-Elevated
 
+# Windows PowerShell 5.1 reads files and shows text in the console's
+# legacy code page: both UTF-8 here (the helper writes UTF-8).
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$OutputEncoding = [Text.Encoding]::UTF8
+
 $Helper = Join-Path $RepoRoot 'target\debug\fusabit-helper.exe'
 if (-not (Test-Path -LiteralPath $Helper)) {
     Stop-WithError "build the helper first: cargo build -p fusabit-helper"
@@ -74,7 +79,7 @@ function Invoke-Helper([object[]]$Operations, [string[]]$Disks = @($DiskId)) {
         -NoNewWindow -Wait -PassThru
     $events = @()
     if (Test-Path -LiteralPath $ev) {
-        $events = @(Get-Content -LiteralPath $ev | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json })
+        $events = @(Get-Content -Encoding UTF8 -LiteralPath $ev | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json })
     }
     foreach ($e in $events) {
         switch ($e.type) {
@@ -89,6 +94,10 @@ function Invoke-Helper([object[]]$Operations, [string[]]$Disks = @($DiskId)) {
 function Apply([string]$what, [object[]]$Operations) {
     Write-Host ""
     Write-Host "$what"
+    if ($Operations | Where-Object { $_.Contains('partition') -and -not $_.partition }) {
+        Fail "skipped: a partition this step needs is missing (see the failure above)"
+        return
+    }
     $r = Invoke-Helper $Operations
     $fin = $r.Events | Where-Object { $_.type -eq 'finished' } | Select-Object -Last 1
     Expect ($r.Code -eq 0 -and $fin -and -not $fin.error) "Apply finished (exit $($r.Code))"
@@ -97,7 +106,9 @@ function Apply([string]$what, [object[]]$Operations) {
 
 function Parts { @(Get-Partition -DiskNumber $n | Sort-Object Offset) }
 function Part([long]$Offset) { Parts | Where-Object { $_.Offset -eq $Offset } }
-function PartId($p) { "Harddisk${n}Partition$($p.PartitionNumber)" }
+# '' when the partition is missing (an earlier step failed): Apply then
+# skips the step instead of sending an empty identifier.
+function PartId($p) { if ($p) { "Harddisk${n}Partition$($p.PartitionNumber)" } else { '' } }
 function Vol($p) { $p | Get-Volume -ErrorAction SilentlyContinue }
 function FsOf($p) { [string](Vol $p).FileSystem }
 function LabelOf($p) { [string](Vol $p).FileSystemLabel }

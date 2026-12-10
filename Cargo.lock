@@ -840,6 +840,8 @@ name = "fusabit-disk-io"
 version = "0.1.0"
 dependencies = [
  "fusabit-core",
+ "serde",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 
