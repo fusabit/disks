@@ -310,6 +310,10 @@ export interface AppInfo {
   version: string;
   build: string;
   dryRun: boolean;
+  /** "macos", "windows" or "linux". */
+  platform: string;
+  /** No change of any kind is offered (the first Windows version only lists disks). */
+  readOnly: boolean;
 }
 
 /** The queue after a change (core::queue). */

@@ -1,6 +1,7 @@
 //! Runs the real helper binary with the command line the app builds
 //! (`protocol::arguments`). Touches no disk: the requests are refused
-//! before anything runs (the scan is read-only).
+//! before anything runs (the scan is read-only). macOS only, like the helper.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};

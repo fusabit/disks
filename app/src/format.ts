@@ -48,6 +48,16 @@ export function locationLabel(d: Disk): string {
   }
 }
 
+/** The system the app runs on: some words differ (the Mac, Windows).
+ *  Known from the web view at once; `setPlatform` confirms it. */
+let platform: "macos" | "windows" | "linux" = /Windows/.test(navigator.userAgent) ? "windows" : "macos";
+
+export function setPlatform(p: string): void {
+  if (p === "macos" || p === "windows" || p === "linux") platform = p;
+}
+
+export const onWindows = (): boolean => platform === "windows";
+
 /**
  * Short, human reasons. All mounted system volumes collapse into one line;
  * their mount points are returned separately for an optional detail view.
@@ -58,20 +68,27 @@ export function protectionSummary(reasons: ProtectionReason[]): { lines: string[
   for (const r of reasons) {
     switch (r.kind) {
       case "bootDisk":
-        lines.push("Your Mac is running from this disk.");
+        lines.push(onWindows() ? "Windows is running from this disk." : "Your Mac is running from this disk.");
         break;
       case "internal":
         lines.push("It is an internal disk.");
         break;
       case "locationUnknown":
-        lines.push("macOS did not say whether it is internal or external.");
+        lines.push(`${onWindows() ? "Windows" : "macOS"} did not say whether it is internal or external.`);
         break;
       case "systemVolumeMounted":
         systemMounts.push(r.mountPoint);
         break;
     }
   }
-  if (systemMounts.length > 0) {
+  if (systemMounts.length > 0 && onWindows()) {
+    // Windows: each says what it is ("D:\ (page file)").
+    lines.push(
+      systemMounts.length === 1
+        ? `Windows needs it: ${systemMounts[0]}.`
+        : `Windows needs it: ${systemMounts.join(", ")}.`,
+    );
+  } else if (systemMounts.length > 0) {
     lines.push(
       systemMounts.length === 1
         ? "A macOS system volume is mounted from it."
@@ -85,6 +102,23 @@ export function protectionSummary(reasons: ProtectionReason[]): { lines: string[
 export const UNALLOCATED: FsKind = { key: "free", label: "Unallocated", mountable: false };
 
 export function bestUsedFor(kind: FsKey): string {
+  if (onWindows()) {
+    switch (kind) {
+      case "apfs":
+      case "hfsplus":
+        return "Macs. Windows cannot read it without extra tools.";
+      case "ntfs":
+        return "Windows disks: Windows' own file system. Macs can read it but not write to it.";
+      case "ext2":
+      case "ext3":
+      case "ext4":
+      case "btrfs":
+      case "xfs":
+        return "Linux systems. Windows cannot read it without extra tools.";
+      case "unknown":
+        return "Unknown format. Windows can't read it; it may be empty or used by another system.";
+    }
+  }
   switch (kind) {
     case "apfs":
       return "Macs only: macOS, Time Machine and everyday files on a Mac.";

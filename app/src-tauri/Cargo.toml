@@ -17,8 +17,12 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 fusabit-core = { workspace = true }
 fusabit-platform = { workspace = true }
-fusabit-disk-io = { workspace = true }
-fusabit-helper = { workspace = true }
 tauri = { version = "2", features = [] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+# The write path (helper, disk-io): not built into the Windows app yet,
+# which only lists disks (CLAUDE.md, "Windows").
+[target.'cfg(not(windows))'.dependencies]
+fusabit-disk-io = { workspace = true }
+fusabit-helper = { workspace = true }

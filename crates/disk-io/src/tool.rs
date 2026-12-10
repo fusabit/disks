@@ -317,12 +317,21 @@ pub fn run_with_progress(
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<ToolOutput, ToolError> {
     check(cmd, disk, policy)?;
+    // Only the macOS backend exists so far: nothing is run anywhere else
+    // (the Windows app is read-only until its own backend is written).
+    if cfg!(not(target_os = "macos")) {
+        return Err(ToolError::Refused(
+            "changes are not available on this platform yet".into(),
+        ));
+    }
     let path = match cmd.program {
         Program::Diskutil => std::path::PathBuf::from(cmd.program.path().unwrap_or_default()),
         Program::Bundled(tool) => bundled_tool_path(tool)?,
         Program::PartitionTable => {
             #[cfg(unix)]
             return crate::raw::write_table(cmd, disk, progress);
+            #[cfg(not(unix))]
+            let _ = progress;
             #[cfg(not(unix))]
             return Err(ToolError::Refused(
                 "table writes are not supported here yet".into(),
@@ -636,6 +645,7 @@ mod tests {
         assert!(check(&add, &usb, DEV).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn table_arguments_are_validated() {
         let mut d = image();
@@ -789,6 +799,7 @@ mod tests {
         check(&mk, &usb, RELEASE).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn table_edits_are_validated() {
         let mut d = image();
@@ -828,6 +839,7 @@ mod tests {
         assert!(e.to_string().contains("not damage"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn moves_are_validated() {
         let mut d = image();
@@ -869,6 +881,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn tools_get_a_clean_environment() {
         let env = |program| {

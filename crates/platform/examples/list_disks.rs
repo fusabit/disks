@@ -1,9 +1,10 @@
 //! Print the disk inventory as JSON. Read-only: runs only
-//! `diskutil list -plist` and `diskutil info -plist <id>`.
+//! `diskutil list -plist` and `diskutil info -plist <id>` (macOS) or one
+//! PowerShell query of the Storage Management classes (Windows).
 //!
 //!     cargo run -p fusabit-platform --example list_disks
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn main() {
     match fusabit_platform::discover() {
         Ok(inv) => println!("{}", serde_json::to_string_pretty(&inv).unwrap()),
@@ -14,7 +15,7 @@ fn main() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn main() {
-    eprintln!("disk discovery is only implemented for macOS so far");
+    eprintln!("disk discovery is only implemented for macOS and Windows so far");
 }

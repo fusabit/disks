@@ -1,0 +1,35 @@
+{
+  "disks": [
+    {"Number": 1, "FriendlyName": "NVMe SSD 1TB", "Size": 1000204886016, "LogicalSectorSize": 512, "PartitionStyle": 2, "BusType": 17, "IsBoot": true, "IsSystem": true, "IsOffline": false, "IsReadOnly": false, "Location": "Integrated : Bus 2 : Device 0 : Function 0 : Adapter 1"},
+    {"Number": 0, "FriendlyName": "SATA SSD 512GB", "Size": 512110190592, "LogicalSectorSize": 512, "PartitionStyle": 1, "BusType": 11, "IsBoot": false, "IsSystem": false, "IsOffline": false, "IsReadOnly": false, "Location": "Integrated : Bus 0 : Device 23"},
+    {"Number": 3, "FriendlyName": "USB Flash Disk", "Size": 7807696896, "LogicalSectorSize": 512, "PartitionStyle": 2, "BusType": 7, "IsBoot": false, "IsSystem": false, "IsOffline": false, "IsReadOnly": false, "Location": "Integrated : Bus 0 : Port 0"},
+    {"Number": 4, "FriendlyName": "Msft Virtual Disk", "Size": 3221225472, "LogicalSectorSize": 512, "PartitionStyle": "MBR", "BusType": "File Backed Virtual", "IsBoot": false, "IsSystem": false, "IsOffline": false, "IsReadOnly": false, "Location": "C:\\Dev\\disks\\scratch\\fusabit-test.vhdx"},
+    {"Number": 5, "FriendlyName": "USB Card Reader", "Size": 0, "LogicalSectorSize": 512, "PartitionStyle": 0, "BusType": 7, "IsBoot": false, "IsSystem": false, "IsOffline": false, "IsReadOnly": false, "Location": null},
+    {"Number": 6, "FriendlyName": "USB Portable SSD", "Size": 500107862016, "LogicalSectorSize": 512, "PartitionStyle": 2, "BusType": 7, "IsBoot": false, "IsSystem": false, "IsOffline": false, "IsReadOnly": false, "Location": null}
+  ],
+  "partitions": [
+    {"DiskNumber": 0, "PartitionNumber": 1, "Offset": 16777216, "Size": 512092012544, "DriveLetter": "D", "AccessPaths": ["D:\\", "\\\\?\\Volume{06de7dbc-0000-0000-0000-000100000000}\\"], "GptType": null, "MbrType": 7, "IsBoot": false, "IsSystem": false},
+    {"DiskNumber": 1, "PartitionNumber": 2, "Offset": 17825792, "Size": 998873497600, "DriveLetter": "C", "AccessPaths": ["C:\\", "\\\\?\\Volume{f7d1ed5d-6a13-4880-91fd-4be0e1a332bd}\\"], "GptType": "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}", "MbrType": null, "IsBoot": true, "IsSystem": false},
+    {"DiskNumber": 1, "PartitionNumber": 1, "Offset": 1048576, "Size": 16777216, "DriveLetter": "", "AccessPaths": null, "GptType": "{e3c9e316-0b5c-4db8-817d-f92df00215ae}", "MbrType": null, "IsBoot": false, "IsSystem": false},
+    {"DiskNumber": 1, "PartitionNumber": 3, "Offset": 998891323392, "Size": 524288000, "DriveLetter": "", "AccessPaths": "\\\\?\\Volume{4e03d959-626f-4f94-8293-3e323ee0ee6a}\\", "GptType": "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}", "MbrType": null, "IsBoot": false, "IsSystem": true},
+    {"DiskNumber": 1, "PartitionNumber": 4, "Offset": 999415611392, "Size": 787480576, "DriveLetter": "", "AccessPaths": ["\\\\?\\Volume{a8cf41a5-d422-4cd4-96e7-846a145e6d5f}\\"], "GptType": "{de94bba4-06d1-4d40-a16a-bfd50179d6ac}", "MbrType": null, "IsBoot": false, "IsSystem": false},
+    {"DiskNumber": 3, "PartitionNumber": 1, "Offset": 20480, "Size": 209715200, "DriveLetter": "", "AccessPaths": null, "GptType": "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}", "MbrType": null, "IsBoot": false, "IsSystem": false},
+    {"DiskNumber": 3, "PartitionNumber": 2, "Offset": 210763776, "Size": 4294967296, "DriveLetter": "F", "AccessPaths": ["F:\\", "\\\\?\\Volume{5a341085-d15d-4fc1-bb4c-446a40c61e43}\\"], "GptType": "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}", "MbrType": null, "IsBoot": false, "IsSystem": false},
+    {"DiskNumber": 3, "PartitionNumber": 3, "Offset": 4505731072, "Size": 1073741824, "DriveLetter": "", "AccessPaths": null, "GptType": "{0fc63daf-8483-4772-8e79-3d69d8477de4}", "MbrType": null, "IsBoot": false, "IsSystem": false},
+    {"DiskNumber": 4, "PartitionNumber": 1, "Offset": 1048576, "Size": 536870912, "DriveLetter": "G", "AccessPaths": ["G:\\", "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\"], "GptType": null, "MbrType": 12, "IsBoot": false, "IsSystem": false},
+    {"DiskNumber": 4, "PartitionNumber": 2, "Offset": 537919488, "Size": 10485760, "DriveLetter": "", "AccessPaths": ["C:\\Mounts\\Small\\", "\\\\?\\Volume{66666666-2222-3333-4444-555555555555}\\"], "GptType": null, "MbrType": 1, "IsBoot": false, "IsSystem": false},
+    {"DiskNumber": 6, "PartitionNumber": 1, "Offset": 1048576, "Size": 500106813440, "DriveLetter": "H", "AccessPaths": ["H:\\", "\\\\?\\Volume{77777777-2222-3333-4444-555555555555}\\"], "GptType": "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}", "MbrType": null, "IsBoot": false, "IsSystem": false}
+  ],
+  "volumes": [
+    {"DriveLetter": "D", "Path": "\\\\?\\Volume{06de7dbc-0000-0000-0000-000100000000}\\", "FileSystem": "NTFS", "FileSystemLabel": "Data", "Size": 512092008448, "SizeRemaining": 405933047808, "AllocationUnitSize": 4096},
+    {"DriveLetter": "C", "Path": "\\\\?\\Volume{f7d1ed5d-6a13-4880-91fd-4be0e1a332bd}\\", "FileSystem": "NTFS", "FileSystemLabel": "", "Size": 998873493504, "SizeRemaining": 816282484736, "AllocationUnitSize": 4096},
+    {"DriveLetter": "", "Path": "\\\\?\\Volume{a8cf41a5-d422-4cd4-96e7-846a145e6d5f}\\", "FileSystem": "NTFS", "FileSystemLabel": "", "Size": 787476480, "SizeRemaining": 124071936, "AllocationUnitSize": 4096},
+    {"DriveLetter": "F", "Path": "\\\\?\\Volume{5a341085-d15d-4fc1-bb4c-446a40c61e43}\\", "FileSystem": "exFAT", "FileSystemLabel": "STICK", "Size": 4294934528, "SizeRemaining": 4290000000, "AllocationUnitSize": 32768},
+    {"DriveLetter": "G", "Path": "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\", "FileSystem": "FAT32", "FileSystemLabel": "NO NAME", "Size": 536600000, "SizeRemaining": 536000000, "AllocationUnitSize": 4096},
+    {"DriveLetter": "", "Path": "\\\\?\\Volume{66666666-2222-3333-4444-555555555555}\\", "FileSystem": "FAT", "FileSystemLabel": "TINY", "Size": 10400000, "SizeRemaining": 10000000, "AllocationUnitSize": 512},
+    {"DriveLetter": "H", "Path": "\\\\?\\Volume{77777777-2222-3333-4444-555555555555}\\", "FileSystem": "NTFS", "FileSystemLabel": "Portable", "Size": 500106809344, "SizeRemaining": 400000000000, "AllocationUnitSize": 4096}
+  ],
+  "pageFiles": "D:\\pagefile.sys",
+  "windowsInstalls": ["C:\\"],
+  "systemRoot": "C:\\Windows"
+}

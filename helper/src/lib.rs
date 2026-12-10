@@ -13,12 +13,22 @@
 //! the macOS authorization prompt for physical disks, and later as a signed
 //! SMAppService daemon. The request, the checks and the events stay the same.
 
+// The helper runs on macOS only so far. On Windows only the protocol (the
+// app's side of it) and the checks are built; the Windows helper (started
+// through UAC) comes with the first change on Windows: see CLAUDE.md,
+// "Windows".
+#[cfg(unix)]
 pub mod execute;
+#[cfg(unix)]
 pub mod files;
+#[cfg(unix)]
 pub mod inspect;
+#[cfg(unix)]
 pub mod log;
+#[cfg(unix)]
 pub mod moves;
 pub mod protocol;
+#[cfg(unix)]
 pub mod release;
 pub mod validate;
 

@@ -437,6 +437,7 @@ fn an_interrupted_move_is_resumed_or_discarded_only_on_an_unprotected_disk() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_move_record_matches_only_its_disk() {
     use crate::moves::MoveRecord;

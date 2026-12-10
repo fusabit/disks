@@ -1,6 +1,12 @@
 //! Development check on the test disk image only: holds a MountGuard on
 //! the given disk for a few seconds while the caller tries to mount.
 //!   cargo run -p fusabit-platform --example mount_guard_check -- disk4 5
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("mount_guard_check is macOS only");
+}
+
+#[cfg(target_os = "macos")]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let disk = &args[1];

@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the macOS version of Fusabit Disks. Windows and Linux will get their own platform layers and sections here; the core is shared.
+This document describes the macOS version of Fusabit Disks. Windows is in development (read-only disk listing so far; plan and rules in CLAUDE.md, "Windows"); Linux will follow. The core is shared.
 
 ## Overview
 

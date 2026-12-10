@@ -8,7 +8,7 @@ import "./styles.css";
 import { api, inApp, onDisksChanged, onMenu } from "./api";
 import { demoInventory } from "./demo";
 import { h } from "./dom";
-import { bestUsedFor, diskTitle, formatBytes, locationLabel, protectionSummary, schemeLabel, UNALLOCATED } from "./format";
+import { bestUsedFor, diskTitle, formatBytes, locationLabel, protectionSummary, schemeLabel, setPlatform, UNALLOCATED } from "./format";
 import { icon } from "./icons";
 import { runIntro } from "./logo";
 import { applyChanges, canMoveAtAll, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, loadFsLimits, mountNow, ejectNow, newPartitionDialog, newTableDialog, renameDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
@@ -62,6 +62,10 @@ const mapObserver = new ResizeObserver((entries) => {
   for (const e of entries) fitLabels(e.target as HTMLElement);
 });
 const demo = !inApp;
+/** The app offers no change at all (Windows, first version: it only lists
+ *  disks). Known before the first scan. */
+let readOnly = false;
+const READ_ONLY = "Fusabit Disks for Windows only lists disks so far: changes are not available yet.";
 const view = loadViewPrefs();
 
 // Theme first, so the first paint is right. Then start discovery and the
@@ -90,11 +94,14 @@ async function start(): Promise<void> {
     pillEl.textContent = "Demo data";
     return load();
   }
-  void api.info().then((info) => {
+  // Before the first scan: whether anything may be changed at all.
+  const info = await api.info().catch(() => null);
+  if (info) {
+    setPlatform(info.platform);
+    readOnly = info.readOnly;
     pillEl.textContent = info.dryRun ? "Dry run: commands are only printed" : "";
     pillEl.hidden = !pillEl.textContent;
-    render();
-  });
+  }
   // A quick layout-only scan first (about 20 ms): an idle USB disk can take
   // seconds to answer the detailed queries. Every disk stays locked until
   // the full scan below arrives.
@@ -168,7 +175,7 @@ function pickDisk(): void {
 
 /** Plan the queue against the last full scan (core validates everything). */
 async function replan(): Promise<void> {
-  if (demo || !inventory || inventory.detailsPending) {
+  if (demo || readOnly || !inventory || inventory.detailsPending) {
     plan = null;
     return;
   }
@@ -294,6 +301,7 @@ function discardMove(d: Disk): void {
 /** Why changes to `d` are off right now, or null if they are allowed. */
 function lockReason(d: Disk): string | null {
   if (demo) return "Demo data: changes are turned off outside the app.";
+  if (readOnly) return READ_ONLY;
   if (applying) return "Changes are being applied.";
   if (!inventory || inventory.detailsPending || !plan) return "Disk details are still loading.";
   if (d.protection.isProtected) {
@@ -308,6 +316,7 @@ function lockReason(d: Disk): string | null {
 /** Checks are read-only, so only protection and loading stop them. */
 function checkLockReason(d: Disk): string | null {
   if (demo) return "Demo data: checks are turned off outside the app.";
+  if (readOnly) return READ_ONLY;
   if (applying) return "Changes are being applied.";
   if (!inventory || inventory.detailsPending) return "Disk details are still loading.";
   if (d.protection.isProtected) return lockReason(d);
@@ -678,6 +687,7 @@ function canEject(d: Disk): boolean {
 /** Why Eject is off now: locked, queued changes, Apply running. */
 function ejectLockReason(d: Disk): string | null {
   if (demo) return "Demo data: changes are turned off outside the app.";
+  if (readOnly) return READ_ONLY;
   if (applying) return "Changes are being applied.";
   if (d.protection.isProtected) return lockReason(d);
   const n = pendingCount(d.id);
@@ -1120,6 +1130,7 @@ function renderDisk(d: Disk): HTMLElement {
 }
 
 function lockShort(d: Disk): string {
+  if (readOnly) return "Read-only";
   if (applying) return "Applying…";
   if (interrupted.has(d.id)) return "Interrupted move";
   if (!plan || inventory?.detailsPending) return "Loading details…";

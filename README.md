@@ -122,7 +122,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for how the code is organised.
 | Platform | Status |
 |---|---|
 | macOS 13+ on Apple Silicon | 0.1.0 preview |
-| Windows | Planned |
+| Windows | In development: lists disks and partitions (read-only) |
 | Linux (.deb for Ubuntu and Debian) | Planned |
 
 ## Licence

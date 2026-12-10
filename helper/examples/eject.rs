@@ -3,6 +3,12 @@
 //!
 //! cargo run -p fusabit-helper --example eject -- disk5
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("eject is macOS only");
+}
+
+#[cfg(unix)]
 fn main() {
     let disk = std::env::args().nth(1).expect("usage: eject <diskN>");
     let inv = fusabit_helper::discover().expect("scan");

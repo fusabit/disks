@@ -17,7 +17,13 @@ path = "src/main.rs"
 
 [dependencies]
 fusabit-core = { workspace = true }
+serde = { workspace = true }
+
+# The helper's work (scans, changes) is macOS only so far.
+[target.'cfg(unix)'.dependencies]
+serde_json = { workspace = true }
 fusabit-platform = { workspace = true }
 fusabit-disk-io = { workspace = true }
-serde = { workspace = true }
+
+[dev-dependencies]
 serde_json = { workspace = true }

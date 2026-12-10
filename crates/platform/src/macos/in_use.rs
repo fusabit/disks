@@ -9,6 +9,7 @@
 
 /// System processes that hold files on a volume but never keep it from
 /// being unmounted (macOS closes them itself).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const IGNORED: &[&str] = &[
     "mds",
     "mds_stores",
