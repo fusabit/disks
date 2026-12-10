@@ -37,7 +37,8 @@ $ProgressPreference = 'SilentlyContinue'
 Import-Module (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules\Storage\Storage.psd1')
 function A([int]$i) { $v = [Environment]::GetEnvironmentVariable("FUSABIT_A$i"); if ($null -eq $v -or -not $v.StartsWith('>')) { throw "argument $i is missing" }; $v.Substring(1) }
 $n = [uint32](A 1)
-$at = [uint64](A 2)
+# Verbs on the whole disk (eject-image) name no partition.
+$at = if ($null -ne [Environment]::GetEnvironmentVariable('FUSABIT_A2')) { [uint64](A 2) } else { $null }
 function Part {
   $p = @(Get-Partition -DiskNumber $n | Where-Object { $_.Offset -eq $at })
   if ($p.Count -ne 1) { throw "No partition starts at byte $at on disk $n." }
@@ -434,9 +435,7 @@ fn eject(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolError> {
     let held = crate::win::lock_volumes(n, None).map_err(|e| lock_error(cmd, e))?;
     drop(held);
     if disk.image_path.is_some() || disk.is_virtual {
-        let mut image = cmd.clone();
-        image.args[0] = "eject-image".into();
-        return powershell(&image, "eject-image");
+        return powershell(&image_eject(cmd), "eject-image");
     }
     crate::win::eject_device(n)
         .map(|()| done("ejected"))
@@ -444,6 +443,15 @@ fn eject(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolError> {
             command: cmd.display(),
             output: why,
         })
+}
+
+/// `eject <n> all` as the script that detaches a disk image: only the
+/// disk number (the prelude reads argument 2 as a start; "all" made every
+/// eject of a VHD fail with "Cannot convert value \"all\" to UInt64").
+fn image_eject(cmd: &ToolCommand) -> ToolCommand {
+    let mut image = cmd.clone();
+    image.args = vec!["eject-image".into(), cmd.args[1].clone()];
+    image
 }
 
 #[cfg(test)]
@@ -500,6 +508,45 @@ mod tests {
             "the folder is never removed recursively"
         );
         assert!(!PRELUDE.contains("-Recurse"));
+    }
+
+    /// The VHD eject sends only the disk number, and the prelude accepts
+    /// a command without a start (runs the prelude alone: it defines
+    /// functions and reads the arguments, nothing more).
+    #[test]
+    fn ejecting_an_image_names_only_the_disk() {
+        let cmd = ToolCommand {
+            program: fusabit_core::commands::Program::WinStorage,
+            args: vec!["eject".into(), "4".into(), "all".into()],
+            stdin: None,
+            disk: "PhysicalDrive4".into(),
+            writes: true,
+            optional: false,
+            ok_exit: &[0],
+        };
+        assert_eq!(image_eject(&cmd).args, ["eject-image", "4"]);
+        let ps = system_root().join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if !ps.exists() {
+            return;
+        }
+        let run = |a2: Option<&str>| {
+            let mut c = Command::new(&ps);
+            c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!("{PRELUDE}\n\"n=$n at=[$at]\""))
+                .env("FUSABIT_A1", ">4")
+                .env_remove("FUSABIT_A2");
+            if let Some(v) = a2 {
+                c.env("FUSABIT_A2", format!(">{v}"));
+            }
+            let out = c.output().unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            )
+        };
+        assert_eq!(run(None), (true, "n=4 at=[]".to_string()));
+        assert_eq!(run(Some("1048576")), (true, "n=4 at=[1048576]".to_string()));
+        assert!(!run(Some("all")).0, "a start that is no number still fails");
     }
 
     /// Every script is valid Windows PowerShell (parsed by the real
