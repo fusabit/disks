@@ -30,6 +30,19 @@ function apply(pref: ThemePref): void {
   else document.documentElement.dataset.theme = pref;
 }
 
+/** The preference now. */
+export function currentTheme(): ThemePref {
+  return load();
+}
+
+/** Change the preference from elsewhere (the Windows menu bar): applied,
+ *  remembered, and the segmented control follows. */
+export function setThemePref(pref: ThemePref): void {
+  apply(pref);
+  save(pref);
+  window.dispatchEvent(new CustomEvent("fusabit:theme", { detail: pref }));
+}
+
 /** Apply the saved preference immediately (call before first render). */
 export function initTheme(): ThemePref {
   const pref = load();
@@ -82,5 +95,9 @@ export function themeSwitch(initial: ThemePref): HTMLElement {
   }
   group.append(...buttons);
   sync();
+  window.addEventListener("fusabit:theme", (e) => {
+    current = (e as CustomEvent<ThemePref>).detail;
+    sync();
+  });
   return group;
 }

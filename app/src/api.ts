@@ -47,6 +47,8 @@ export const api = {
   ejectDisk: (disk: string) =>
     invoke<{ inUse: { partition: string; name: string; apps: string[] }[] }>("eject_disk", { disk }),
   openLink: (which: "website" | "repository") => invoke<void>("open_link", { which }),
+  /** Windows: the About window (on macOS the native menu opens it). */
+  openAbout: () => invoke<void>("open_about"),
 };
 
 export interface Progress {

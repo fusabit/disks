@@ -5,8 +5,8 @@
 //! `disk-io` are not even linked into it. Every command that would change
 //! or read a device answers that it is not available on Windows yet, and
 //! the UI (told by `app_info`'s `readOnly`) offers no change at all.
-//! No native menu: the Disk / Partition / Edit menu inside the window comes
-//! with the first change on Windows (CLAUDE.md, "Windows").
+//! No native menu: the UI draws its own menu bar inside the window
+//! (`app/src/menubar.ts`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -123,7 +123,27 @@ fn open_link(which: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// No native menu on Windows; the UI's menu state is ignored.
+/// The About window (the menu bar inside the window asks for it; on the
+/// Mac the native menu opens it).
+#[tauri::command]
+fn open_about(app: tauri::AppHandle) {
+    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+    if let Some(w) = app.get_webview_window("about") {
+        let _ = w.set_focus();
+        return;
+    }
+    let _ = WebviewWindowBuilder::new(&app, "about", WebviewUrl::App("about.html".into()))
+        .title("About Fusabit Disks")
+        .inner_size(340.0, 400.0)
+        .resizable(false)
+        .minimizable(false)
+        .maximizable(false)
+        .center()
+        .build();
+}
+
+/// No native menu on Windows: the menu bar inside the window (`menubar.ts`)
+/// gets the same state from the UI directly.
 #[tauri::command]
 fn set_menu_state(
     _enabled: HashMap<String, bool>,
@@ -147,6 +167,7 @@ pub fn run() {
             interrupted_moves,
             app_info,
             open_link,
+            open_about,
             set_menu_state,
             plan_operations,
             queue_add,

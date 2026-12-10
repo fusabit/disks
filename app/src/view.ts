@@ -28,6 +28,13 @@ function save(prefs: ViewPrefs): void {
   }
 }
 
+/** Change "Show identifiers" from elsewhere (the Windows menu bar). */
+export function setShowIdentifiers(prefs: ViewPrefs, on: boolean): void {
+  prefs.showIdentifiers = on;
+  save(prefs);
+  window.dispatchEvent(new CustomEvent("fusabit:view"));
+}
+
 /** Builds the View button and its popover. */
 export function viewMenu(prefs: ViewPrefs, onChange: () => void): HTMLElement {
   const panelId = "view-panel";
@@ -90,6 +97,7 @@ export function viewMenu(prefs: ViewPrefs, onChange: () => void): HTMLElement {
   }
 
   const wrap = h("div", { class: "view-menu" }, button, panel);
+  window.addEventListener("fusabit:view", () => toggle.setAttribute("aria-checked", String(prefs.showIdentifiers)));
   document.addEventListener("pointerdown", (e) => {
     if (!panel.hidden && !wrap.contains(e.target as Node)) setOpen(false);
   });

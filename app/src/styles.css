@@ -1204,3 +1204,39 @@ select.input { padding-right: 6px; }
 .recreate .notice { margin-top: 8px; }
 .recreate [hidden] { display: none; }
 .estimate { margin: 12px 0 0; }
+
+/* ------------------------------------------------- Menu bar (Windows only) */
+/* The menu inside the window, under the native title bar (`menubar.ts`). */
+
+.app.with-menubar { grid-template-rows: auto auto minmax(0, 1fr) var(--statusbar-h); }
+.menubar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 8px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  user-select: none;
+}
+.menubar-title {
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 10px;
+  border-radius: 5px;
+  cursor: default;
+}
+.menubar-title:hover, .menubar-title.open, .menubar-title.focus { background: var(--surface-2); }
+.menubar-title.focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Access keys are underlined while the keyboard has the bar (Alt). */
+.menubar.keys .access-key { text-decoration: underline; }
+.menubar-menu { min-width: 240px; }
+.menubar-menu .menu-item { display: flex; align-items: center; gap: 8px; }
+.menu-check { width: 12px; flex: none; text-align: center; }
+.menu-label { flex: 1; }
+.menu-keys { color: var(--muted); font-size: 12px; margin-left: 24px; }
+.menubar-menu .menu-item:not(:disabled):hover .menu-keys,
+.menubar-menu .menu-item:not(:disabled):focus-visible .menu-keys { color: inherit; }
+.badge.locked { display: inline-flex; align-items: center; gap: 3px; }

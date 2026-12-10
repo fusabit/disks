@@ -8,15 +8,17 @@ import "./styles.css";
 import { api, inApp, onDisksChanged, onMenu } from "./api";
 import { demoInventory } from "./demo";
 import { h } from "./dom";
-import { bestUsedFor, diskTitle, formatBytes, locationLabel, protectionSummary, schemeLabel, setPlatform, UNALLOCATED } from "./format";
+import { bestUsedFor, diskTitle, formatBytes, locationLabel, onWindows, protectionSummary, schemeLabel, setPlatform, UNALLOCATED } from "./format";
 import { icon } from "./icons";
 import { runIntro } from "./logo";
 import { applyChanges, canMoveAtAll, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, loadFsLimits, mountNow, ejectNow, newPartitionDialog, newTableDialog, renameDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
-import { initTheme, themeSwitch } from "./theme";
+import { currentTheme, initTheme, setThemePref, themeSwitch } from "./theme";
+import { createMenuBar } from "./menubar";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { attachTooltip } from "./tooltip";
 import type { ApfsContainer, ApfsVolume, Disk, DiskPreview, FsKey, FsKind, Inventory, NewFs, Operation, Partition, PendingMove, Plan, ResizeInfo, Supported } from "./types";
 import { dialogOpen, openContextMenu, alertDialog, type MenuEntry } from "./ui";
-import { loadViewPrefs, viewMenu } from "./view";
+import { loadViewPrefs, setShowIdentifiers, viewMenu } from "./view";
 
 const APFS_TIP =
   "macOS shows each APFS container as its own virtual disk, so its number doesn't follow the partition order.";
@@ -85,6 +87,24 @@ document.addEventListener("contextmenu", (e) => {
   if (!t.closest("input, textarea")) e.preventDefault();
 });
 onMenu(onMenuItem);
+/** Windows: the menu bar inside the window (macOS has the native one). */
+let menuBar: ReturnType<typeof createMenuBar> | null = null;
+function installMenuBar(): void {
+  if (menuBar || !inApp || !onWindows()) return;
+  menuBar = createMenuBar({
+    onAction: onMenuItem,
+    showIdentifiers: () => view.showIdentifiers,
+    setShowIdentifiers: (on) => {
+      setShowIdentifiers(view, on);
+      render();
+    },
+    theme: currentTheme,
+    setTheme: setThemePref,
+  });
+  appEl.prepend(menuBar.element);
+  appEl.classList.add("with-menubar");
+  document.getElementById("undo")!.title = "Undo the last queued change (Ctrl+Z)";
+}
 onDisksChanged(scheduleRescan);
 void start();
 runIntro(appEl, document.getElementById("corner-logo")!);
@@ -98,6 +118,7 @@ async function start(): Promise<void> {
   const info = await api.info().catch(() => null);
   if (info) {
     setPlatform(info.platform);
+    installMenuBar();
     readOnly = info.readOnly;
     pillEl.textContent = info.dryRun ? "Dry run: commands are only printed" : "";
     pillEl.hidden = !pillEl.textContent;
@@ -535,8 +556,8 @@ function syncControls(): void {
   const sup = live && d ? supportsOf(d, row) : null;
   const mounted = !!row && live && mountPointsOf(row.part).length > 0;
   const canChangePart = canChange && !(live && row.part?.locked);
-  void api
-    .setMenu({
+  const menuState: Parameters<typeof api.setMenu> = [
+    {
       undo: !busy && queue.length > 0,
       refresh: !busy,
       "disk.new-table": !!d && !tableLockReason(d),
@@ -562,8 +583,9 @@ function syncControls(): void {
       "partition.mount": !live || mounted || !!sup?.mount,
       // Not for the internal disk.
       "disk.eject": !d || canEject(d),
-    })
-    .catch(() => {});
+    }];
+  menuBar?.setState(...menuState);
+  void api.setMenu(...menuState).catch(() => {});
 }
 
 /** What the partition's file system supports (core's `supported`, the
@@ -1005,6 +1027,21 @@ function check(d: Disk, partition: string | null): void {
 }
 
 function onMenuItem(id: string): void {
+  // Windows menu bar only (macOS: the native menu does these itself).
+  switch (id) {
+    case "about":
+      void api.openAbout();
+      return;
+    case "exit":
+      void getCurrentWindow().close();
+      return;
+    case "help.website":
+      void api.openLink("website");
+      return;
+    case "help.repository":
+      void api.openLink("repository");
+      return;
+  }
   if (id === "undo") {
     // In a text field, Cmd+Z undoes typing; elsewhere the last change.
     const t = document.activeElement;
