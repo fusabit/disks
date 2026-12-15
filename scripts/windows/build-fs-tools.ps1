@@ -6,17 +6,23 @@
 #   target\fs-tools\bin\fsck_hfs.exe    HFS+ check (-n) and repair (-y)
 #
 # Source: Apple's diskdev_cmds 540.1 as Debian's hfsprogs ships it
-# (ported to Linux, "540.1.linux3"), with our Windows layer
-# (third-party\windows\hfs\: device access limited to one partition's
-# bytes, and what POSIX calls Windows lacks). Compiler: llvm-mingw
+# (ported to Linux, "540.1.linux3"), with our Windows layers:
+# third-party\windows\fusabit-dev.c (shared by every tool: device access
+# limited to one partition's bytes, with a write-back cache of 1 MiB
+# blocks) and third-party\windows\hfs\ (what POSIX calls Windows lacks). Compiler: llvm-mingw
 # (clang, mingw-w64, UCRT), downloaded once into target\toolchains\.
 #
 # Needs no administrator rights and touches no disk. Run from the
 # repository root:
 #   powershell -ExecutionPolicy Bypass -File scripts\windows\build-fs-tools.ps1
 
+#
+# -Bench also builds newfs_hfs-bench.exe into target\fs-tools\bench\: the
+# same tool, but a regular file is opened like a disk (unbuffered), so its
+# speed on a file shows what a disk would see. Never bundled.
+
 [CmdletBinding()]
-param([switch]$Clean)
+param([switch]$Clean, [switch]$Bench)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -26,7 +32,8 @@ $Target = Join-Path $Root 'target'
 $Downloads = Join-Path $Target 'fs-tools-src'
 $Work = Join-Path $Target 'fs-tools-build'
 $Bin = Join-Path $Target 'fs-tools\bin'
-$Layer = Join-Path $Root 'third-party\windows\hfs'
+$Shared = Join-Path $Root 'third-party\windows'
+$Layer = Join-Path $Shared 'hfs'
 
 $Toolchain = @{
     Name = 'llvm-mingw-20261202-ucrt-x86_64'
@@ -117,11 +124,22 @@ function Build-Objects([string]$Dir, [string[]]$Files, [string]$Into) {
 }
 
 $obj = Join-Path $Work 'obj'
-$layerObjs = Build-Objects $Layer @('fusabit-win.c') (Join-Path $obj 'layer')
+$layerObjs = @(Build-Objects $Layer @('fusabit-win.c') (Join-Path $obj 'layer')) +
+    @(Build-Objects $Shared @('fusabit-dev.c') (Join-Path $obj 'layer'))
 $blocks = Build-Objects (Join-Path $Src 'BlocksRunTime') @('data.c', 'runtime.c') (Join-Path $obj 'blocks')
 
 $newfs = Build-Objects (Join-Path $Src 'newfs_hfs.tproj') @('hfs_endian.c', 'makehfs.c', 'newfs_hfs.c') (Join-Path $obj 'newfs')
 Invoke-Cc (@('-static', '-o', (Join-Path $Bin 'newfs_hfs.exe')) + $newfs + $layerObjs + @('-lbcrypt'))
+
+if ($Bench) {
+    $benchDir = Join-Path $Target 'fs-tools\bench'
+    New-Item -ItemType Directory -Force $benchDir | Out-Null
+    $benchObj = Join-Path $obj 'bench\fusabit-dev.o'
+    New-Item -ItemType Directory -Force (Split-Path $benchObj) | Out-Null
+    Invoke-Cc ($Common + @('-DFUS_TEST_UNBUFFERED_FILES', '-c', (Join-Path $Shared 'fusabit-dev.c'), '-o', $benchObj))
+    $benchLayer = @($layerObjs | Where-Object { $_ -notmatch 'fusabit-dev\.o$' }) + @($benchObj)
+    Invoke-Cc (@('-static', '-o', (Join-Path $benchDir 'newfs_hfs-bench.exe')) + $newfs + $benchLayer + @('-lbcrypt'))
+}
 
 $dfaDir = Join-Path $Src 'fsck_hfs.tproj\dfalib'
 # The files the Linux build compiles (dfalib/Makefile.lnx).
@@ -135,6 +153,18 @@ $fsck = Build-Objects (Join-Path $Src 'fsck_hfs.tproj') @(
     'fsck_hfs.c', 'utilities.c', 'cache.c', 'fsck_messages.c', 'fsck_debug.c',
     'fsck_hfs_strings.c', 'fsck_strings.c') (Join-Path $obj 'fsck')
 Invoke-Cc (@('-static', '-o', (Join-Path $Bin 'fsck_hfs.exe')) + $fsck + $dfa + $blocks + $layerObjs + @('-lbcrypt', '-lpthread'))
+
+# The shared device layer, tested on a scratch file (never a disk):
+# random reads and writes through its cache must match a copy in memory,
+# nothing outside the range may change, an unclosed write survives exit.
+$testExe = Join-Path $obj 'fusabit-dev-test.exe'
+Invoke-Cc @('-O2', '-std=gnu99', '-D_FILE_OFFSET_BITS=64', '-D__USE_MINGW_ANSI_STDIO=1',
+    '-include', (Join-Path $Shared 'fusabit-dev.h'),
+    (Join-Path $Shared 'tests\fusabit-dev-test.c'), (Join-Path $Shared 'fusabit-dev.c'), '-o', $testExe)
+$testImg = Join-Path $Work 'fusabit-dev-test.img'
+& $testExe $testImg
+if ($LASTEXITCODE -ne 0) { throw 'the device layer test failed' }
+Remove-Item -Force $testImg
 
 # Only Windows' own DLLs.
 $allowed = '^(kernel32|bcrypt|advapi32|ntdll|api-ms-win-crt-[a-z0-9-]+|ucrtbase)\.dll$'

@@ -111,11 +111,13 @@ x86_64), statically linked.
   (SHA-256 `b01b203a97f9a3bf36a027c13ddfc59292730552e62722d690d33bd5c24f5497`)
 - Changes: [patches/hfsprogs-540.1-windows.patch](patches/hfsprogs-540.1-windows.patch)
   (pointer-sized integers on 64-bit Windows; a device given as a path is
-  used as given) and our Windows layer in
+  used as given), our shared device layer
+  [windows/fusabit-dev.c](windows/fusabit-dev.c) (the device is a disk or
+  file limited to one partition's byte range,
+  `\\.\PhysicalDriveN@start+length`, every read and write checked
+  against that range, with a write-back cache of 1 MiB blocks) and
   [windows/hfs/](windows/hfs/) (`fusabit-win.c`, `fusabit-win.h` and
-  stand-in headers: the device is a disk or file limited to one
-  partition's byte range, `\\.\PhysicalDriveN@start+length`, every read
-  and write checked against that range).
+  stand-in headers for what POSIX calls Windows lacks).
 - Licence: Apple Public Source License 2.0, in
   [licenses/APSL-2.0.txt](licenses/APSL-2.0.txt). The source of these
   programs and of our changes is available from the places above and in
