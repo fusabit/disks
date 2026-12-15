@@ -926,9 +926,12 @@ fn resize_unsupported(d: &Disk, fs: FsKind) -> Option<String> {
 /// not store where its partition starts (or we fix the copy: FAT's and
 /// NTFS's "hidden sectors").
 fn move_unsupported(d: &Disk, sim: &DiskPreview, id: &str, fs: FsKind) -> Option<String> {
-    if d.is_windows() && fs != FsKind::Ntfs && fs != FsKind::HfsPlus {
+    if d.is_windows()
+        && fs != FsKind::Ntfs
+        && crate::commands::windows::moves_at_its_size(fs).is_none()
+    {
         return Some(format!(
-            "{} partitions can't be moved on Windows yet: only NTFS and HFS+ can.",
+            "{} partitions can't be moved on Windows yet: only NTFS, FAT16, FAT32, exFAT and HFS+ can.",
             fs.label()
         ));
     }
@@ -981,7 +984,13 @@ struct Range {
 }
 
 /// Why a partition that can only move keeps its size.
-fn size_fixed_reason(fs: FsKind, cluster: Option<u64>) -> String {
+fn size_fixed_reason(windows: bool, fs: FsKind, cluster: Option<u64>) -> String {
+    if let Some(why) = windows
+        .then(|| crate::commands::windows::moves_at_its_size(fs))
+        .flatten()
+    {
+        return why.into();
+    }
     match fs {
         FsKind::Fat16 | FsKind::Fat32 if cluster.is_some() => format!(
             "This {} partition uses {} clusters, so it can only be moved, not resized (resizing needs clusters of at least {}).",
@@ -989,7 +998,7 @@ fn size_fixed_reason(fs: FsKind, cluster: Option<u64>) -> String {
             cluster_words(cluster.unwrap_or(0)),
             if fs == FsKind::Fat32 { "4 KiB" } else { "1 KiB" },
         ),
-        FsKind::Exfat => "exFAT partitions can be moved but not resized: no tool can resize exFAT.".into(),
+        FsKind::Exfat => crate::commands::windows::EXFAT_FIXED_SIZE.into(),
         FsKind::HfsPlus => crate::commands::windows::HFS_FIXED_SIZE.into(),
         FsKind::Fat16 | FsKind::Fat32 => format!(
             "This {fs} partition can be moved but not resized: its clusters are smaller than the resizer supports ({}). It was made by another tool or an older version.",
@@ -1059,9 +1068,9 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
     };
     // exFAT can't be resized, but it can be moved at the same size; so
     // can FAT with clusters fatresize can't handle.
-    // HFS+ on Windows moves only too (no tool there resizes it).
+    // HFS+ and FAT on Windows move only too (no tool there resizes them).
     let fixed = p.fs == FsKind::Exfat
-        || (d.is_windows() && p.fs == FsKind::HfsPlus)
+        || (d.is_windows() && crate::commands::windows::moves_at_its_size(p.fs).is_some())
         || known.is_some_and(|l| l.move_only);
     let unread_unknown = unread && p.fs == FsKind::Unknown;
     if let Some(reason) = resize_unsupported(d, p.fs).filter(|_| !fixed && !unread_unknown) {
@@ -1089,7 +1098,9 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
     } else {
         known
     };
-    let size_reason = fixed.then(|| size_fixed_reason(p.fs, known.and_then(|l| l.cluster_size)));
+    let size_reason = fixed.then(|| {
+        size_fixed_reason(d.is_windows(), p.fs, known.and_then(|l| l.cluster_size))
+    });
     let limits = limits.ok_or(match p.fs {
         FsKind::Apfs | FsKind::HfsPlus => {
             "macOS did not report how far this partition can be resized. Rescan and try again."

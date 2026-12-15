@@ -235,7 +235,7 @@ fn windows_offers_only_what_it_can_do() {
         offset: None
     })
     .contains("partition table is not available on Windows"));
-    // exFAT neither resizes nor moves on Windows yet; NTFS does both.
+    // exFAT moves at its size on Windows; NTFS resizes and moves.
     let p = run(disk(PartitionScheme::Gpt), &[]);
     let info = |id: &str| {
         p.previews[0]
@@ -246,8 +246,8 @@ fn windows_offers_only_what_it_can_do() {
             .clone()
     };
     let exfat = info("Harddisk7Partition2");
-    assert!(!exfat.supports.resize && !exfat.supports.move_);
-    assert_eq!(exfat.size_action, None);
+    assert!(!exfat.supports.resize && exfat.supports.move_);
+    assert_eq!(exfat.size_action, Some(crate::supported::SizeAction::Move));
     assert!(exfat.supports.check && exfat.supports.mount);
     let ntfs = info("Harddisk7Partition1");
     assert!(ntfs.supports.resize && ntfs.supports.move_ && ntfs.supports.rename);
@@ -609,4 +609,99 @@ fn apfs_on_windows_can_only_be_deleted() {
     );
     let s = crate::supported::supported_on_windows(FsKind::Apfs);
     assert!(!s.format && !s.rename && !s.resize && !s.move_ && !s.check && !s.mount);
+}
+
+/// FAT16, FAT32 and exFAT move at their size on Windows: chkdsk (scan)
+/// before and after our verified copy, which sets FAT's hidden sectors
+/// and exFAT's partition offset; any other size is refused.
+#[test]
+fn fat_and_exfat_move_at_their_size_with_chkdsk_before_and_after() {
+    let to = FREE_AT;
+    for (fs, tag) in [
+        (FsKind::Exfat, "exfat"),
+        (FsKind::Fat32, "fat"),
+        (FsKind::Fat16, "fat"),
+    ] {
+        let mut d = disk(PartitionScheme::Gpt);
+        d.partitions[1].fs = fs;
+        let c = commands(d.clone(), resize(2, 300 * MIB, Some(to)));
+        assert_eq!(
+            c,
+            vec![
+                format!("windows-storage scan 7 {EXFAT_AT}"),
+                format!(
+                    "fusabit-write-table move {DISK} GPT {EXFAT_AT} {to} {} {tag}",
+                    300 * MIB
+                ),
+                format!("windows-storage scan 7 {to}"),
+            ],
+            "{fs:?}"
+        );
+        let e = run(d.clone(), &[resize(2, 400 * MIB, Some(to))])
+            .error
+            .unwrap()
+            .message;
+        assert!(e.contains("can be moved") || e.contains("moved at their size"), "{fs:?}: {e}");
+        let p = run(d, &[]);
+        let info = p.previews[0]
+            .resize
+            .iter()
+            .find(|r| r.partition == "Harddisk7Partition2")
+            .unwrap()
+            .clone();
+        assert!(info.supports.move_ && !info.supports.resize, "{fs:?}");
+        assert!(info.move_reason.is_none(), "{fs:?}");
+        assert_eq!(info.size_action, Some(crate::supported::SizeAction::Move));
+        assert!(info.size_reason.is_some());
+    }
+}
+
+#[test]
+fn interrupted_fat_exfat_and_hfs_moves_resume_and_are_checked() {
+    let to = FREE_AT;
+    for (fs, tag, check) in [
+        (FsKind::Exfat, "exfat", format!("windows-storage scan 7 {to}")),
+        (FsKind::Fat32, "fat", format!("windows-storage scan 7 {to}")),
+        (
+            FsKind::HfsPlus,
+            "-",
+            format!(r"fsck_hfs -n -f '\\.\PhysicalDrive7@{to}+{}'", 300 * MIB),
+        ),
+    ] {
+        let mut d = disk(PartitionScheme::Gpt);
+        d.partitions[1].fs = fs;
+        let cmds = crate::commands::resume_move(
+            &d,
+            &crate::ops::current_layout(&d),
+            EXFAT_AT,
+            to,
+            300 * MIB,
+            300 * MIB,
+            fs,
+        )
+        .unwrap();
+        let shown: Vec<String> = cmds.iter().map(ToolCommand::display).collect();
+        assert_eq!(
+            shown,
+            vec![
+                format!(
+                    "fusabit-write-table resume {DISK} GPT {EXFAT_AT} {to} {} {tag}",
+                    300 * MIB
+                ),
+                check,
+            ],
+            "{fs:?}"
+        );
+        // A record that says it grew is not one of ours for these.
+        assert!(crate::commands::resume_move(
+            &d,
+            &crate::ops::current_layout(&d),
+            EXFAT_AT,
+            to,
+            300 * MIB,
+            400 * MIB,
+            fs
+        )
+        .is_err());
+    }
 }

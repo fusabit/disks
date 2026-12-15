@@ -103,7 +103,8 @@ pub fn supported(fs: FsKind, unread: bool) -> Supported {
 
 /// What a partition on a Windows disk supports so far: Format (to exFAT,
 /// FAT32, FAT16 or NTFS: `NewFs::WINDOWS`), Rename (what `Set-Volume`
-/// names: NTFS, FAT, exFAT), Resize and Move (NTFS only), Mount (what
+/// names: NTFS, FAT, exFAT), Resize (NTFS) and Move (NTFS; HFS+, FAT and
+/// exFAT at their size), Mount (what
 /// Windows mounts: `commands::windows::mountable_on_windows`) and Check
 /// (`check::can_verify_on_windows`).
 pub fn supported_on_windows(fs: FsKind) -> Supported {
@@ -113,8 +114,9 @@ pub fn supported_on_windows(fs: FsKind) -> Supported {
         format: !matches!(fs, EfiSystem | Recovery | Unallocated | Apfs),
         rename: matches!(fs, Ntfs | Exfat | Fat32 | Fat16 | Fat12),
         resize: fs == Ntfs,
-        // HFS+ moves at its size (newfs_hfs/fsck_hfs, our copy).
-        move_: matches!(fs, Ntfs | HfsPlus),
+        // HFS+, FAT and exFAT move at their size (our verified copy,
+        // fsck_hfs or chkdsk before and after).
+        move_: matches!(fs, Ntfs | HfsPlus | Fat32 | Fat16 | Exfat),
         mount: crate::commands::windows::mountable_on_windows(fs),
         check: crate::check::can_verify_on_windows(fs),
     }

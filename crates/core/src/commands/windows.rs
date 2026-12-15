@@ -335,8 +335,8 @@ pub fn for_operation(
                 .iter()
                 .find(|p| p.id == *partition)
                 .ok_or_else(|| format!("{partition} is not on this disk."))?;
-            let hfs = p.fs == FsKind::HfsPlus;
-            if p.fs != FsKind::Ntfs && !hfs {
+            let fixed = moves_at_its_size(p.fs);
+            if p.fs != FsKind::Ntfs && fixed.is_none() {
                 return Err(format!(
                     "{} partitions can't be resized on Windows yet: only NTFS can.",
                     p.fs.label()
@@ -346,19 +346,24 @@ pub fn for_operation(
             let block = super::block_of(d);
             let size = *size / block * block;
             let current = p.size / block * block;
-            if hfs {
-                // HFS+ moves at its own size (nothing on Windows resizes
-                // it): checked by fsck_hfs before and after the copy.
+            if let Some(why) = fixed {
+                // HFS+, FAT and exFAT move at their own size (nothing on
+                // Windows resizes them): checked before and after the copy
+                // (fsck_hfs, chkdsk), the copy itself verified block by
+                // block, FAT's hidden sectors and exFAT's partition offset
+                // set to the new start.
                 let to = new_start.unwrap_or(from);
                 if size != current {
-                    return Err(HFS_FIXED_SIZE.into());
+                    return Err(why.into());
                 }
                 if to == from {
                     return Ok(vec![]);
                 }
                 let scheme = if mbr(before)? { "MBR" } else { "GPT" };
+                let tag = super::move_tag(p.fs)?;
+                let check = |at: u64| fixed_check(id, n, p.fs, at, p.size);
                 return Ok(vec![
-                    fsck_hfs(id, &device_arg(n, from, p.size), false),
+                    check(from),
                     ToolCommand {
                         program: Program::PartitionTable,
                         ..ToolCommand::new(
@@ -371,11 +376,11 @@ pub fn for_operation(
                                 &from.to_string(),
                                 &to.to_string(),
                                 &current.to_string(),
-                                "-",
+                                tag,
                             ],
                         )
                     },
-                    fsck_hfs(id, &device_arg(n, to, p.size), false),
+                    check(to),
                 ]);
             }
             let resize = |at: u64, to: u64| {
@@ -454,6 +459,36 @@ pub fn for_operation(
 pub const HFS_FIXED_SIZE: &str =
     "HFS+ partitions can't be resized on Windows (no tool there can); they can be moved at their size.";
 
+/// Why a FAT partition keeps its size on Windows.
+pub const FAT_FIXED_SIZE: &str =
+    "FAT partitions can't be resized on Windows yet (Windows can't, and the resizer isn't bundled there); they can be moved at their size.";
+
+/// Why an exFAT partition keeps its size (everywhere).
+pub const EXFAT_FIXED_SIZE: &str =
+    "exFAT partitions can be moved but not resized: no tool can resize exFAT.";
+
+/// File systems that move on Windows but keep their size, with the
+/// reason; `None` for the others (NTFS resizes and moves).
+pub fn moves_at_its_size(fs: FsKind) -> Option<&'static str> {
+    match fs {
+        FsKind::HfsPlus => Some(HFS_FIXED_SIZE),
+        FsKind::Fat16 | FsKind::Fat32 => Some(FAT_FIXED_SIZE),
+        FsKind::Exfat => Some(EXFAT_FIXED_SIZE),
+        _ => None,
+    }
+}
+
+/// The read-only check before and after a move (and of a resumed one's
+/// copy): `fsck_hfs -n` for HFS+, `scan` (chkdsk without changes, its
+/// exit code read; NTFS: `Repair-Volume -Scan`) for the others.
+fn fixed_check(id: &str, n: &str, fs: FsKind, at: u64, len: u64) -> ToolCommand {
+    if fs == FsKind::HfsPlus {
+        fsck_hfs(id, &device_arg(n, at, len), false)
+    } else {
+        storage(id, false, &["scan", n, &at.to_string()])
+    }
+}
+
 /// Windows has no tool that repairs a partition table.
 pub const REPAIR_TABLE: &str = "Repairing the partition table is not available on Windows.";
 
@@ -531,8 +566,9 @@ pub fn eject_disk(d: &Disk) -> Result<ToolCommand, String> {
 /// Finishes a move a disconnection interrupted (Windows): the partition
 /// is still listed at `from` (its table entry is moved last). The copy
 /// goes on from its progress record (`fusabit-write-table resume`, the
-/// volume at `from` locked for the whole copy), then the copy is scanned
-/// and, when the move also grew the partition, grown. Only NTFS moves on
+/// volume at `from` locked for the whole copy), then the copy is checked
+/// (chkdsk, `Repair-Volume -Scan` or `fsck_hfs`) and, when the move also
+/// grew an NTFS partition, grown. NTFS, FAT16/32, exFAT and HFS+ move on
 /// Windows.
 pub fn resume_move(
     d: &Disk,
@@ -545,13 +581,14 @@ pub fn resume_move(
     let id = d.id.as_str();
     let n = number_of(d)?;
     let block = super::block_of(d);
-    if fs != FsKind::Ntfs {
+    if fs != FsKind::Ntfs && moves_at_its_size(fs).is_none() {
         return Err(format!(
             "A move of {} can't be finished on Windows.",
             fs.label()
         ));
     }
-    if len == 0 || len % block != 0 || size < len {
+    let tag = super::move_tag(fs)?;
+    if len == 0 || len % block != 0 || size < len || (fs != FsKind::Ntfs && size != len) {
         return Err("The interrupted move's record is not valid.".into());
     }
     if !d
@@ -580,11 +617,11 @@ pub fn resume_move(
                 &from.to_string(),
                 &to.to_string(),
                 &len.to_string(),
-                "ntfs",
+                tag,
             ],
         )
     }];
-    cmds.push(storage(id, false, &["scan", &n, &to.to_string()]));
+    cmds.push(fixed_check(id, &n, fs, to, len));
     if size > len {
         cmds.push(storage(
             id,

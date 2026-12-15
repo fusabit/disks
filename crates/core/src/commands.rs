@@ -1127,7 +1127,7 @@ fn move_commands(
 }
 
 /// What `fusabit-write-table move` corrects in the boot sector.
-fn move_tag(fs: crate::FsKind) -> Result<&'static str, String> {
+pub(crate) fn move_tag(fs: crate::FsKind) -> Result<&'static str, String> {
     Ok(match fs {
         crate::FsKind::Fat16 | crate::FsKind::Fat32 => "fat",
         crate::FsKind::Ntfs => "ntfs",
