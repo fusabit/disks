@@ -224,11 +224,12 @@ fn windows_offers_only_what_it_can_do() {
     }
     let mut d = disk(PartitionScheme::Gpt);
     d.size = 64 * 1024 * MIB;
-    assert!(run(d, &[big])
-        .error
-        .unwrap()
-        .message
-        .contains("only up to 32 GB"));
+    // Over 32 GB: our own FAT32 formatter, then chkdsk.
+    let p = run(d, &[big]);
+    assert_eq!(p.error, None);
+    let c = &p.steps[0].commands;
+    assert!(c[1].starts_with(&format!("fusabit-write-table fat32 {DISK} GPT ")), "{c:?}");
+    assert!(c[2].starts_with("windows-storage scan 7 "), "{c:?}");
     assert!(e(Operation::Repair {
         disk: DISK.into(),
         partition: None,
@@ -704,4 +705,66 @@ fn interrupted_fat_exfat_and_hfs_moves_resume_and_are_checked() {
         )
         .is_err());
     }
+}
+
+/// FAT32 over 32 GB, which Windows refuses: our own formatter on exactly
+/// the partition (created, or formatted after a release and the type),
+/// then a read-only chkdsk; at most 32 GB stays Windows' Format-Volume.
+#[test]
+fn fat32_over_32_gb_uses_our_formatter_and_chkdsk() {
+    let mut d = disk(PartitionScheme::Gpt);
+    d.size = 64 * 1024 * MIB;
+    d.partitions[1].size = 40 * 1024 * MIB;
+    let big = 40 * 1024 * MIB;
+    let c = commands(
+        d.clone(),
+        Operation::FormatPartition {
+            disk: DISK.into(),
+            partition: "Harddisk7Partition2".into(),
+            offset: None,
+            fs: NewFs::Fat32,
+            name: "big".into(),
+        },
+    );
+    assert_eq!(
+        c,
+        vec![
+            format!("windows-storage release 7 {EXFAT_AT}"),
+            format!("windows-storage settype 7 {EXFAT_AT} '{GPT_BASIC_DATA}'"),
+            format!("fusabit-write-table fat32 {DISK} GPT {EXFAT_AT} {big} BIG"),
+            format!("windows-storage scan 7 {EXFAT_AT}"),
+        ]
+    );
+    // The fat32 command names its partition by its start, is a writing
+    // table command, and is refused over a locked partition.
+    let p = run(d.clone(), &[]);
+    let _ = p;
+    let cmd = ToolCommand {
+        program: Program::PartitionTable,
+        ..ToolCommand::new(
+            DISK,
+            true,
+            &["fat32", DISK, "GPT", &EXFAT_AT.to_string(), &big.to_string(), "BIG"],
+        )
+    };
+    assert_eq!(named_start(&cmd), Some(EXFAT_AT));
+    let mut locked = d.clone();
+    locked.partitions[1].locked = Some("test".into());
+    assert!(super::super::locked_conflict(&cmd, &locked).is_some());
+    assert!(super::super::locked_conflict(&cmd, &d).is_none());
+    assert!(cmd.change().unwrap().contains("as FAT32"));
+    // 32 GB or less: Windows formats it.
+    let mut small = disk(PartitionScheme::Gpt);
+    small.partitions[1].size = 300 * MIB;
+    let c = commands(
+        small,
+        Operation::FormatPartition {
+            disk: DISK.into(),
+            partition: "Harddisk7Partition2".into(),
+            offset: None,
+            fs: NewFs::Fat32,
+            name: "".into(),
+        },
+    );
+    assert!(c[1].starts_with("windows-storage format 7 "), "{c:?}");
 }

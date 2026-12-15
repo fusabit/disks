@@ -251,6 +251,13 @@ pub fn for_operation(
             if *fs == NewFs::HfsPlus {
                 return Ok(vec![add, newfs_hfs(id, &device_arg(n, start, len), &name)]);
             }
+            if our_fat32(*fs, len) {
+                return Ok(vec![
+                    add,
+                    fat32(id, mbr, start, len, &name),
+                    storage(id, false, &["scan", n, &s]),
+                ]);
+            }
             let fs_name = format_name(*fs)
                 .ok_or_else(|| format!("{} can't be made on Windows.", fs.kind().label()))?;
             Ok(vec![
@@ -291,6 +298,16 @@ pub fn for_operation(
                     storage(id, true, &["delete", n, &s]),
                     storage(id, true, &["add", n, &s, &l, &ty]),
                     newfs_hfs(id, &dev, &name),
+                ]);
+            }
+            let len = size_of(d, partition)?;
+            if our_fat32(*fs, len) {
+                let len = len / super::block_of(d) * super::block_of(d);
+                return Ok(vec![
+                    storage(id, true, &["release", n, &s]),
+                    storage(id, true, &["settype", n, &s, &ty]),
+                    fat32(id, mbr(before)?, start, len, &name),
+                    storage(id, false, &["scan", n, &s]),
                 ]);
             }
             let fs_name = format_name(*fs)
@@ -452,6 +469,31 @@ pub fn for_operation(
         Operation::Repair {
             partition: None, ..
         } => Err(REPAIR_TABLE.into()),
+    }
+}
+
+/// FAT32 over what Windows formats (32 GB) is made by our own formatter
+/// (`crate::fat32`, `fusabit-write-table fat32`), then checked with
+/// chkdsk (`scan`, read-only).
+fn our_fat32(fs: NewFs, len: u64) -> bool {
+    fs == NewFs::Fat32 && len > crate::ops::WINDOWS_FAT32_MAX
+}
+
+fn fat32(id: &str, mbr: bool, start: u64, len: u64, name: &str) -> ToolCommand {
+    ToolCommand {
+        program: Program::PartitionTable,
+        ..ToolCommand::new(
+            id,
+            true,
+            &[
+                "fat32",
+                id,
+                if mbr { "MBR" } else { "GPT" },
+                &start.to_string(),
+                &len.to_string(),
+                name,
+            ],
+        )
     }
 }
 
@@ -638,6 +680,13 @@ pub fn resume_move(
 /// the helper scans again before such a command, so `disk-io` checks it
 /// against the disk as it is then.
 pub fn named_start(cmd: &ToolCommand) -> Option<u64> {
+    if cmd.program == Program::PartitionTable {
+        // Our FAT32 format of a partition an `add` of the step just made.
+        return match cmd.args.first().map(String::as_str) {
+            Some("fat32") => cmd.args.get(3).and_then(|a| a.parse().ok()),
+            _ => None,
+        };
+    }
     if let Program::Bundled(_) = cmd.program {
         return cmd
             .args

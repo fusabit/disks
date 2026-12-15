@@ -52,6 +52,15 @@ pub(crate) enum TableOp<'a> {
     /// starts there (nothing next to it, unlike `diskutil eraseVolume
     /// free`, which also removes a helper partition such as Apple_Boot).
     Delete { start: u64 },
+    /// `fat32 <disk> <GPT|MBR> <start> <length> <label>`: our own FAT32
+    /// format (`fusabit_core::fat32`) of the partition that starts at
+    /// `start`, writing only inside its first `length` bytes; for what
+    /// Windows refuses (FAT32 over 32 GB).
+    Fat32 {
+        start: u64,
+        len: u64,
+        label: &'a str,
+    },
     /// `move <disk> <GPT|MBR> <from> <to> <length> <fat|ntfs|exfat|->`:
     /// copy the blocks the file system uses within `length` bytes of the
     /// partition at `from` to `to` (verified), then
@@ -99,7 +108,7 @@ pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<TableCmd<'a
         });
     }
     let (verb, target, scheme, rest) = match a[..] {
-        [verb @ ("add" | "edit" | "delete" | "move" | "resume"), target, scheme, ref rest @ ..] => {
+        [verb @ ("add" | "edit" | "delete" | "move" | "resume" | "fat32"), target, scheme, ref rest @ ..] => {
             (verb, target, scheme, rest)
         }
         _ => return Err(format!("unexpected table command: {}", cmd.display())),
@@ -137,6 +146,22 @@ pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<TableCmd<'a
                 kind: kind_of(kind)?,
                 name,
             }
+        }
+        ("fat32", [start, len, label]) => {
+            let (start, len) = (num(start)?, num(len)?);
+            check(start, len)?;
+            // Exactly one existing partition, and only inside it.
+            if !disk
+                .partitions
+                .iter()
+                .any(|p| p.offset == Some(start) && p.size >= len && p.fs != fusabit_core::FsKind::Unallocated)
+            {
+                return Err(format!("no partition of {} starts at byte {start} with {len} bytes", disk.id));
+            }
+            if fusabit_core::ops::NewFs::Fat32.normalise_name(label).as_deref() != Ok(*label) {
+                return Err(format!("{label:?} is not a FAT32 name"));
+            }
+            TableOp::Fat32 { start, len, label }
         }
         ("delete", [start]) => {
             let start = num(start)?;
@@ -251,6 +276,9 @@ pub fn write_table(
             .ok_or_else(|| ToolError::Refused(format!("{} is not a Windows disk", disk.id)))?;
         let start = match parsed.op {
             TableOp::New => None,
+            // What Windows mounted there (the old file system) is held off
+            // while the new one is written.
+            TableOp::Fat32 { start, .. } => Some(start),
             // A resumed move: the entry still names `from`, whatever
             // Windows mounted there meanwhile is held off too.
             TableOp::Move { from, .. } => Some(from),
@@ -474,6 +502,49 @@ pub fn write_table(
                 sparse.map_or(String::new(), |s| format!(" {s}"))
             )
         }
+        (_, &TableOp::Fat32 { start, len, label }) => {
+            let made = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let serial = u32::from_le_bytes(
+                random_guid().map_err(|e| io_error(e, "random serial", cmd))?[..4]
+                    .try_into()
+                    .unwrap(),
+            );
+            let volume = fusabit_core::fat32::Volume {
+                label,
+                serial,
+                hidden_sectors: start / b,
+                made,
+            };
+            let (layout, writes) =
+                fusabit_core::fat32::format(len, b, &volume).map_err(ToolError::Refused)?;
+            let zeros = vec![0u8; 1 << 20];
+            for w in &writes {
+                // Never outside the partition (core promises it; checked).
+                let end = w.offset.checked_add(w.data.len()).filter(|&e| e <= len);
+                if end.is_none() || w.offset % b != 0 || w.data.len() % b != 0 {
+                    return Err(failed(format!("a FAT32 write at byte {} is outside the partition", w.offset)));
+                }
+                match &w.data {
+                    fusabit_core::fat32::Data::Bytes(data) => write((start + w.offset) / b, data)?,
+                    fusabit_core::fat32::Data::Zeros(n) => {
+                        let mut done = 0;
+                        while done < *n {
+                            let take = (*n - done).min(zeros.len() as u64);
+                            write((start + w.offset + done) / b, &zeros[..take as usize])?;
+                            done += take;
+                        }
+                    }
+                }
+            }
+            format!(
+                "Formatted the partition at byte {start} of {} as FAT32 ({} clusters of {} bytes)",
+                disk.id,
+                layout.clusters,
+                layout.cluster_size()
+            )
+        }
         ("MBR", &TableOp::Delete { start }) if !mbr_primary_at(&read(0, b)?[..512], start / b) => {
             // A logical partition: unlinked from the chain of EBRs.
             let sector0 = read(0, b)?;
@@ -541,7 +612,9 @@ pub fn write_table(
                     kind,
                 ),
                 TableOp::Delete { start } => mbr_delete(&sector0[..512], start / b),
-                TableOp::Move { .. } | TableOp::New => unreachable!("handled above"),
+                TableOp::Move { .. } | TableOp::New | TableOp::Fat32 { .. } => {
+                    unreachable!("handled above")
+                }
             }
             .map_err(failed)?;
             sector0[..512].copy_from_slice(&new);
@@ -582,7 +655,9 @@ pub fn write_table(
                     )
                 }
                 TableOp::Delete { start } => gpt_delete(&primary, &entries, &backup, start / b),
-                TableOp::Move { .. } | TableOp::New => unreachable!("handled above"),
+                TableOp::Move { .. } | TableOp::New | TableOp::Fat32 { .. } => {
+                    unreachable!("handled above")
+                }
             }
             .map_err(failed)?;
             // Backup copy first, so the primary stays valid until the last
@@ -1086,7 +1161,7 @@ fn exfat_boot_checksum(b: &[u8]) -> u32 {
 
 fn describe(t: &TableCmd, disk: &Disk) -> String {
     match t.op {
-        TableOp::Move { .. } => String::new(),
+        TableOp::Move { .. } | TableOp::Fat32 { .. } => String::new(),
         TableOp::New => format!(
             "Wrote a new, empty {} partition table on {}",
             t.scheme, disk.id
@@ -1577,6 +1652,52 @@ mod tests {
             protection: fusabit_core::Protection::default(),
             table_locked: None,
         }
+    }
+
+    /// `fat32` formats exactly one listed partition, only inside it, with
+    /// a name FAT32 accepts as it is.
+    #[test]
+    fn fat32_format_is_validated() {
+        let mut d = disk(64 << 30, Some(512));
+        d.partitions.push(fusabit_core::Partition {
+            id: "disk5s1".into(),
+            offset: Some(1 << 20),
+            size: 40 << 30,
+            type_name: None,
+            filesystem: None,
+            fs: fusabit_core::FsKind::Ntfs,
+            display_name: String::new(),
+            volume_name: None,
+            free_space: None,
+            fs_block_size: None,
+            mount_point: None,
+            apfs_container: None,
+            resize_limits: None,
+            details_need_admin: false,
+            has_files: None,
+            locked: None,
+        });
+        let cmd = |args: &[&str]| ToolCommand {
+            program: fusabit_core::commands::Program::PartitionTable,
+            args: args.iter().map(|a| a.to_string()).collect(),
+            stdin: None,
+            disk: "disk5".into(),
+            writes: true,
+            optional: false,
+            ok_exit: &[0],
+        };
+        let p = |args: &[&str]| parse(&cmd(args), &d).map(|t| t.op == TableOp::Fat32 {
+            start: 1 << 20,
+            len: 40 << 30,
+            label: "BIG",
+        });
+        assert_eq!(p(&["fat32", "disk5", "GPT", "1048576", "42949672960", "BIG"]), Ok(true));
+        // Not a partition's start, longer than it, a name FAT32 would change.
+        assert!(p(&["fat32", "disk5", "GPT", "2097152", "42949672960", "BIG"]).is_err());
+        assert!(p(&["fat32", "disk5", "GPT", "1048576", "42949673472", "BIG"]).is_err());
+        assert!(p(&["fat32", "disk5", "GPT", "1048576", "42949672960", "big"]).is_err());
+        assert!(p(&["fat32", "disk5", "MBR", "1048576", "42949672960", "BIG"]).is_err());
+        assert!(p(&["fat32", "disk6", "GPT", "1048576", "42949672960", "BIG"]).is_err());
     }
 
     /// Windows reads a partition's first bytes (Apply's verification) in

@@ -165,7 +165,8 @@ impl NewFs {
     pub fn max_size(self) -> u64 {
         match self {
             NewFs::Fat16 => 2048 * MIB,
-            NewFs::Fat32 => 2 * TIB,
+            // 2^32 - 1 sectors of 512 bytes, whole MiB (`fat32::MAX_SIZE`).
+            NewFs::Fat32 => crate::fat32::MAX_SIZE,
             NewFs::Ext3 | NewFs::Ext2 => 16 * TIB,
             _ => u64::MAX,
         }
@@ -1463,22 +1464,22 @@ fn check_locks(op: &Operation, d: &Disk) -> Result<(), String> {
     }
 }
 
-/// The largest FAT32 file system Windows formats (`Format-Volume`).
+/// The largest FAT32 file system Windows formats (`Format-Volume`);
+/// larger ones are made by our own formatter (`fat32`).
 pub const WINDOWS_FAT32_MAX: u64 = 32 * 1024 * MIB;
 
 /// APFS on Windows: shown (name, size, space in use) and deletable only.
 pub const APFS_ON_WINDOWS: &str = "APFS partitions can only be deleted on Windows.";
 
 /// What Windows can't do yet, or does differently (`Disk::is_windows`):
-/// it makes only exFAT, FAT32 (at most 32 GB), FAT16 and NTFS, resizes
+/// it makes only exFAT, FAT32, FAT16, NTFS and HFS+, resizes
 /// and moves only NTFS, and has no repair yet. Nothing for other disks.
 fn check_windows(op: &Operation, d: &Disk) -> Result<(), String> {
     if !d.is_windows() {
         return Ok(());
     }
-    let size_of = |id: &str| d.partitions.iter().find(|p| p.id == id).map(|p| p.size);
-    let (fs, size) = match op {
-        Operation::CreatePartition { fs, size, .. } => (Some(*fs), Some(*size)),
+    let fs = match op {
+        Operation::CreatePartition { fs, .. } => Some(*fs),
         Operation::FormatPartition { fs, partition, .. } => {
             if d.partitions
                 .iter()
@@ -1486,7 +1487,7 @@ fn check_windows(op: &Operation, d: &Disk) -> Result<(), String> {
             {
                 return Err(APFS_ON_WINDOWS.into());
             }
-            (Some(*fs), size_of(partition))
+            Some(*fs)
         }
         Operation::RenamePartition { partition, .. } => {
             let fs = d
@@ -1500,7 +1501,7 @@ fn check_windows(op: &Operation, d: &Disk) -> Result<(), String> {
             if fs == Some(FsKind::HfsPlus) {
                 return Err("HFS+ partitions can't be renamed on Windows yet.".into());
             }
-            (None, None)
+            None
         }
         Operation::Repair {
             partition: None, ..
@@ -1517,7 +1518,7 @@ fn check_windows(op: &Operation, d: &Disk) -> Result<(), String> {
             }
             return Ok(());
         }
-        _ => (None, None),
+        _ => None,
     };
     if let Some(fs) = fs {
         if !NewFs::WINDOWS.contains(&fs) {
@@ -1526,12 +1527,8 @@ fn check_windows(op: &Operation, d: &Disk) -> Result<(), String> {
                 fs.kind().label()
             ));
         }
-        if fs == NewFs::Fat32 && size.is_some_and(|s| s > WINDOWS_FAT32_MAX) {
-            return Err(
-                "Windows formats FAT32 only up to 32 GB. Choose exFAT or NTFS for a partition this large."
-                    .into(),
-            );
-        }
+        // Over 32 GB Windows refuses FAT32; our own formatter
+        // (`fat32`) makes it then, up to FAT32's own limit (`max_size`).
     }
     Ok(())
 }

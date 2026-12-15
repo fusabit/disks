@@ -401,17 +401,14 @@ struct FsLimits {
     max: Option<u64>,
 }
 
-/// The file systems Windows can make (exFAT, FAT32, FAT16, NTFS), with
-/// their sizes; FAT32 up to what Windows formats. Pure.
+/// The file systems Windows can make (exFAT, FAT32, FAT16, NTFS, HFS+),
+/// with their sizes (FAT32 over 32 GB by our own formatter). Pure.
 #[tauri::command]
 fn new_fs_limits() -> Vec<FsLimits> {
     ops::NewFs::available(true)
         .iter()
         .map(|&fs| {
-            let mut max = fs.max_size();
-            if fs == ops::NewFs::Fat32 {
-                max = max.min(ops::WINDOWS_FAT32_MAX);
-            }
+            let max = fs.max_size();
             FsLimits {
                 fs,
                 min: fs.min_size(),

@@ -8,6 +8,7 @@ pub mod apfs;
 pub mod check;
 pub mod commands;
 pub mod estimate;
+pub mod fat32;
 pub mod fs_kind;
 pub mod model;
 pub mod ops;

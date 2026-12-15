@@ -347,6 +347,18 @@ impl ToolCommand {
                 "added a partition table entry on {d} at byte {start} ({})",
                 size(sz)
             ),
+            (Program::PartitionTable, ["fat32", _, _, start, len, name]) => format!(
+                "formatted the partition at {} from the start of the disk as FAT32 ({}), {}",
+                start
+                    .parse::<u64>()
+                    .map_or(start.to_string(), crate::units::format_bytes),
+                size(len),
+                if name.is_empty() {
+                    "no name".to_string()
+                } else {
+                    format!("named \u{201c}{name}\u{201d}")
+                }
+            ),
             (Program::PartitionTable, ["delete", d, _, start]) => {
                 format!("deleted the partition on {d} at byte {start} (its table entry)")
             }
@@ -1441,6 +1453,7 @@ fn table_extents(
             vec![(s, size.parse::<u64>().unwrap_or(1).max(1))]
         }
         ["delete", _, _, start] => vec![(num(start)?, 1)],
+        ["fat32", _, _, start, len, _] => vec![(num(start)?, num(len)?.max(1))],
         ["move" | "resume", _, _, from, to, len, ..] => {
             let len = num(len)?.max(1);
             vec![(num(from)?, len), (num(to)?, len)]

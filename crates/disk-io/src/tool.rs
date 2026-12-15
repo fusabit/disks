@@ -100,7 +100,7 @@ fn subcommand_writes(program: Program, args: &[String]) -> Option<bool> {
     let first = args.first()?.as_str();
     match program {
         Program::PartitionTable => {
-            return matches!(first, "new" | "add" | "edit" | "delete" | "move" | "resume")
+            return matches!(first, "new" | "add" | "edit" | "delete" | "move" | "resume" | "fat32")
                 .then_some(true)
         }
         Program::Bundled(tool) => return bundled_writes(tool, args),
