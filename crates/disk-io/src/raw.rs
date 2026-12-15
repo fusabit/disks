@@ -1197,6 +1197,23 @@ pub fn has_files(disk: &Disk, partition: &str, size: u64) -> Option<bool> {
     fusabit_core::alloc::has_files(&mut rd)
 }
 
+/// Windows: whether the file system of the partition at `start` (`size`
+/// bytes) holds files of its own (`fusabit_core::alloc::has_files`),
+/// read from the whole disk, inside that partition only. `None`: unknown
+/// or unreadable (needs administrator rights). Read-only.
+#[cfg(windows)]
+pub fn has_files_at(disk: &Disk, start: u64, size: u64) -> Option<bool> {
+    let b = block(disk);
+    let end = start.checked_add(size)?;
+    if start % b != 0 || end > disk.size || size < b {
+        return None;
+    }
+    let f = crate::win::open_disk_read(disk).ok()?;
+    same_device(device_geometry(&f), disk).ok()?;
+    let mut rd = area_reader(&f, start, size / b * b, b);
+    fusabit_core::alloc::has_files(&mut rd)
+}
+
 /// Reads the first block of a whole disk (where the MBR lives), read-only,
 /// for the partition-table structure check. Never writes.
 pub fn read_first_block(disk: &Disk) -> std::io::Result<Vec<u8>> {

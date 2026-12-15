@@ -168,6 +168,8 @@ export async function loadFsLimits(): Promise<void> {
 
 /** Smallest new partition per file system (core's `min_size`). */
 export const minSizeFor = (f: NewFs): number => fsLimits.get(f)?.min ?? 16 * MIB;
+/** Whether this platform can make `f` (Windows makes fewer than macOS). */
+export const canMake = (f: NewFs): boolean => fsLimits.size === 0 || fsLimits.has(f);
 /** Largest, or Infinity (core's `max_size`). */
 const maxSizeFor = (f: NewFs): number => fsLimits.get(f)?.max ?? Infinity;
 

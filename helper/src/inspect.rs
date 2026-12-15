@@ -28,9 +28,24 @@ pub fn details(d: &Disk) -> Vec<PartitionDetails> {
             volume_name: p.volume_name.clone(),
             free_space: p.free_space,
             resize_limits: p.resize_limits,
-            has_files: p.has_files,
+            has_files: files(d, p),
         })
         .collect()
+}
+
+/// Whether the partition holds files. Windows: the scan listed mounted
+/// volumes; unmounted ones are read from the device here, only when
+/// details are reported (never during every scan of an Apply).
+fn files(d: &Disk, p: &Partition) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        fusabit_disk_io::winprobe::has_files(d, p)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = d;
+        p.has_files
+    }
 }
 
 /// Puts details read earlier (by the helper, as root) into a fresh scan of

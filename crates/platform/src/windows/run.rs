@@ -6,7 +6,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use fusabit_core::Inventory;
+use fusabit_core::{FsKind, Inventory};
 
 use super::{build_inventory, parse_scan, Error};
 
@@ -71,5 +71,27 @@ pub fn discover() -> Result<Inventory, Error> {
         return Err(Error::Command(err.trim().to_string()));
     }
     let scan = parse_scan(&String::from_utf8_lossy(&out.stdout))?;
-    Ok(build_inventory(&scan))
+    let mut inv = build_inventory(&scan);
+    add_listed_files(&mut inv);
+    Ok(inv)
+}
+
+/// Mounted volumes (a drive letter or a mount folder) of partitions
+/// Windows does not lock: whether they hold files, by listing them
+/// (`Partition::has_files`, for "Recreate empty"). Unmounted ones can only
+/// be read from the device, which needs administrator rights: the helper
+/// does it (`disk_io::winprobe::has_files`).
+fn add_listed_files(inv: &mut Inventory) {
+    for d in &mut inv.disks {
+        for p in &mut d.partitions {
+            let listable = p.locked.is_none()
+                && matches!(
+                    p.fs,
+                    FsKind::Ntfs | FsKind::Exfat | FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32
+                );
+            if let (true, Some(mp)) = (listable, p.mount_point.as_deref()) {
+                p.has_files = crate::files::listed_has_files(std::path::Path::new(mp));
+            }
+        }
+    }
 }

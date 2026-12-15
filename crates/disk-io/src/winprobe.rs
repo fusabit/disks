@@ -106,6 +106,32 @@ pub fn enrich_windows(inv: &mut Inventory) {
     }
 }
 
+/// Whether an unmounted partition holds files (`Partition::has_files`),
+/// read from the device (administrator rights; read-only): FAT, exFAT,
+/// NTFS, HFS+ and ext2/3/4. A mounted one was listed by the scan
+/// (`fusabit_platform::files`); a locked one is never read.
+pub fn has_files(d: &Disk, p: &Partition) -> Option<bool> {
+    if p.has_files.is_some() || p.mount_point.is_some() || p.locked.is_some() {
+        return p.has_files;
+    }
+    let readable = matches!(
+        p.fs,
+        FsKind::Ext2
+            | FsKind::Ext3
+            | FsKind::Ext4
+            | FsKind::Ntfs
+            | FsKind::Fat12
+            | FsKind::Fat16
+            | FsKind::Fat32
+            | FsKind::Exfat
+            | FsKind::HfsPlus
+    );
+    if !readable {
+        return None;
+    }
+    crate::raw::has_files_at(d, p.offset?, p.size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

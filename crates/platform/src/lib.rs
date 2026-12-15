@@ -5,6 +5,7 @@
 //! Rust and compiles on every platform so it can be tested anywhere; only
 //! actually running `diskutil` or PowerShell is platform-specific.
 
+pub mod files;
 pub mod macos;
 pub mod windows;
 

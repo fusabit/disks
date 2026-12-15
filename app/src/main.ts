@@ -11,7 +11,7 @@ import { h } from "./dom";
 import { bestUsedFor, diskTitle, formatBytes, locationLabel, onWindows, protectionSummary, schemeLabel, setPlatform, UNALLOCATED } from "./format";
 import { icon } from "./icons";
 import { runIntro } from "./logo";
-import { applyChanges, canMoveAtAll, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, loadFsLimits, mountNow, ejectNow, newPartitionDialog, newTableDialog, renameDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
+import { applyChanges, canMake, canMoveAtAll, checkForErrors, confirmDiscard, discardMoveDialog, formatDialog, loadFsLimits, mountNow, ejectNow, newPartitionDialog, newTableDialog, renameDialog, resizeDialog, resumeMoveDialog, snapStep } from "./actions";
 import { currentTheme, initTheme, setThemePref, themeSwitch } from "./theme";
 import { createMenuBar } from "./menubar";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -952,7 +952,7 @@ const RECREATE: Partial<Record<FsKey, NewFs>> = {
 function recreateOf(d: Disk, part: Partition, info: ResizeInfo) {
   const fs = RECREATE[part.fs.key];
   const pending = queue.some((o) => o.disk === d.id && "partition" in o && o.partition === part.id);
-  if (!fs || part.hasFiles !== false || info.moveReason || pending || part.offset == null) return null;
+  if (!fs || !canMake(fs) || part.hasFiles !== false || info.moveReason || pending || part.offset == null) return null;
   const name = part.volumeName ?? "";
   const ops = (start: number, size: number): Operation[] => [
     { kind: "deletePartition", disk: d.id, partition: part.id, offset: part.offset },
