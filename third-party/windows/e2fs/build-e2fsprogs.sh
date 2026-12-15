@@ -7,7 +7,10 @@
 #
 #   build-e2fsprogs.sh <source dir, patched> <toolchain bin, /c/... form>
 #       <layer dir, C:/... form> <output dir> <sh.exe, no spaces>
-#       <dir with make.exe, /c/... form>
+#       <dir with make.exe, /c/... form> [<test-tools dir>]
+#
+# With a test-tools dir, debugfs is built there too: test-only (test
+# scripts put files on ext partitions and read them back), never bundled.
 #
 # Touches no disk: configure and make only compile.
 set -e
@@ -69,3 +72,14 @@ mkdir -p "$OUT"
 cp misc/mke2fs.exe misc/tune2fs.exe e2fsck/e2fsck.exe resize/resize2fs.exe "$OUT/"
 # e2label is tune2fs under another name, as in e2fsprogs' own install.
 cp misc/tune2fs.exe "$OUT/e2label.exe"
+
+TEST_OUT=$7
+if [ -n "$TEST_OUT" ]; then
+    x86_64-w64-mingw32-clang $FL -I lib -I ../lib -c "$LAYER/e2fs/fusabit-debugfs.c" -o fus/fusabit-debugfs.o
+    FL="$FL -include $LAYER/e2fs/fusabit-debugfs.h"
+    LD="$LD $(pwd -W)/fus/fusabit-debugfs.o"
+    m -C lib/ss
+    m -C debugfs debugfs
+    mkdir -p "$TEST_OUT"
+    cp debugfs/debugfs.exe "$TEST_OUT/"
+fi

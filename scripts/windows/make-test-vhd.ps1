@@ -1,6 +1,8 @@
 <#
 .SYNOPSIS
-Creates and attaches a 3 GB test VHDX for Fusabit Disks on Windows.
+Creates and attaches a 3 GB test VHDX for Fusabit Disks on Windows
+(-SizeMB for another size, e.g. 40960 for FAT32 over 32 GB; expandable,
+so only what is written takes space).
 
 .DESCRIPTION
 Run it in PowerShell opened with "Run as administrator" (attaching a VHD
@@ -33,7 +35,8 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\make-test-vhd.ps1 -Mbr
 #>
 param(
     [switch]$Mbr,
-    [switch]$NoLetters
+    [switch]$NoLetters,
+    [ValidateRange(2048, 65536)][int]$SizeMB = 3072
 )
 
 . (Join-Path $PSScriptRoot 'test-vhd-common.ps1')
@@ -48,9 +51,9 @@ if (Test-Path -LiteralPath $Vhd) {
 }
 New-Item -ItemType Directory -Force -Path $ScratchDir | Out-Null
 
-Write-Host "Creating $Vhd (3 GB, expandable)..."
+Write-Host "Creating $Vhd ($SizeMB MB, expandable)..."
 $dp = Join-Path $ScratchDir 'create-vhd.diskpart'
-"create vdisk file=`"$Vhd`" maximum=3072 type=expandable" | Set-Content -Encoding ascii -LiteralPath $dp
+"create vdisk file=`"$Vhd`" maximum=$SizeMB type=expandable" | Set-Content -Encoding ascii -LiteralPath $dp
 diskpart /s $dp | Out-Null
 $code = $LASTEXITCODE
 Remove-Item -LiteralPath $dp

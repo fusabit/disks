@@ -73,3 +73,6 @@ int gethostname(char *name, size_t len)
 int pipe(int fds[2]) { (void)fds; errno = ENOSYS; return -1; }
 int fork(void) { errno = ENOSYS; return -1; }
 int daemon(int nochdir, int noclose) { (void)nochdir; (void)noclose; errno = ENOSYS; return -1; }
+
+/* No child processes are ever started (fork fails). */
+int wait(int *status) { (void)status; errno = ECHILD; return -1; }

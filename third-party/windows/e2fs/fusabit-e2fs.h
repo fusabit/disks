@@ -76,14 +76,30 @@ typedef struct { int si_signo, si_code, si_errno; int si_pid; void *si_addr; } f
 #define SIGCHLD 17
 #endif
 #define siginfo_t fus_siginfo_t
+typedef unsigned long fus_sigset_t;
+#define sigset_t fus_sigset_t
+#ifndef SIG_BLOCK
+#define SIG_BLOCK 0
+#define SIG_UNBLOCK 1
+#define SIG_SETMASK 2
+#endif
+#ifndef SIGCONT
+#define SIGCONT 18
+#endif
+#ifndef SIGPIPE
+#define SIGPIPE 13
+#endif
 struct sigaction {
     void (*sa_handler)(int);
     void (*sa_sigaction)(int, siginfo_t *, void *);
     int sa_flags;
-    int sa_mask;
+    sigset_t sa_mask;
 };
 int sigaction(int sig, const struct sigaction *act, struct sigaction *old);
 #define sigemptyset(set) (*(set) = 0, 0)
+#define sigaddset(set, sig) (*(set) |= 1UL << (sig), 0)
+/* No signal masks on Windows: nothing is blocked. */
+#define sigprocmask(how, set, old) ((old) ? (*(sigset_t *)(old) = 0, 0) : 0)
 
 long random(void);
 void srandom(unsigned int seed);

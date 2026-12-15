@@ -24,12 +24,16 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\windows\build-fs-tools.ps1
 
 #
+# -TestTools also builds e2fsprogs' debugfs.exe into target\test-tools\bin\
+# (test-apply.ps1 puts files on ext partitions and reads them back with
+# it). Never bundled.
+#
 # -Bench also builds newfs_hfs-bench.exe into target\fs-tools\bench\: the
 # same tool, but a regular file is opened like a disk (unbuffered), so its
 # speed on a file shows what a disk would see. Never bundled.
 
 [CmdletBinding()]
-param([switch]$Clean, [switch]$Bench)
+param([switch]$Clean, [switch]$Bench, [switch]$TestTools)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -39,6 +43,7 @@ $Target = Join-Path $Root 'target'
 $Downloads = Join-Path $Target 'fs-tools-src'
 $Work = Join-Path $Target 'fs-tools-build'
 $Bin = Join-Path $Target 'fs-tools\bin'
+$TestBin = Join-Path $Target 'test-tools\bin'
 $Shared = Join-Path $Root 'third-party\windows'
 $Layer = Join-Path $Shared 'hfs'
 
@@ -181,9 +186,11 @@ Remove-Item Env:GIT_CEILING_DIRECTORIES
 if (-not (Select-String -Quiet -SimpleMatch 'FUSABIT' (Join-Path $E2Src 'lib\ext2fs\ext2_io.h'))) {
     throw "$e2patch was not applied"
 }
-$gitRoot = Split-Path (Split-Path (Get-Command git.exe).Source)
+# Git for Windows' root: git.exe is in cmd\, bin\ or mingw64\bin\ under it.
+$gitRoot = Split-Path (Get-Command git.exe).Source
+while ($gitRoot -and -not (Test-Path (Join-Path $gitRoot 'usr\bin\sh.exe'))) { $gitRoot = Split-Path $gitRoot }
+if (-not $gitRoot) { throw "Git for Windows' sh.exe (usr\bin\sh.exe) was not found" }
 $sh = Join-Path $gitRoot 'usr\bin\sh.exe'
-if (-not (Test-Path $sh)) { throw "Git for Windows' sh.exe was not found at $sh" }
 # mingw32-make needs a shell path without spaces.
 $shShort = (New-Object -ComObject Scripting.FileSystemObject).GetFile($sh).ShortPath -replace '\\', '/'
 $shim = Join-Path $Work 'shim'
@@ -194,8 +201,11 @@ function ConvertTo-Slash([string]$Path) { $Path -replace '\\', '/' }
 $savedPath = $env:PATH
 $env:PATH = (Join-Path $gitRoot 'usr\bin') + ';' + $env:PATH
 try {
-    & $sh (ConvertTo-Slash (Join-Path $Shared 'e2fs\build-e2fsprogs.sh')) (ConvertTo-Msys $E2Src) `
-        (ConvertTo-Msys (Join-Path $tc 'bin')) (ConvertTo-Slash $Shared) (ConvertTo-Slash $Bin) $shShort (ConvertTo-Msys $shim)
+    $e2args = @((ConvertTo-Slash (Join-Path $Shared 'e2fs\build-e2fsprogs.sh')), (ConvertTo-Msys $E2Src),
+        (ConvertTo-Msys (Join-Path $tc 'bin')), (ConvertTo-Slash $Shared), (ConvertTo-Slash $Bin), $shShort,
+        (ConvertTo-Msys $shim))
+    if ($TestTools) { $e2args += ConvertTo-Slash $TestBin }
+    & $sh @e2args
     if ($LASTEXITCODE -ne 0) { throw 'the e2fsprogs build failed' }
 } finally {
     $env:PATH = $savedPath
@@ -263,6 +273,24 @@ Invoke-E2 'resize2fs.exe' @($e2dev) | Out-Null
 $sb = Invoke-E2 'tune2fs.exe' @('-l', $e2dev)
 if ($sb -notmatch 'Block count:\s+65536') { throw "resize2fs did not grow to the range: $sb" }
 Invoke-E2 'e2fsck.exe' @('-f', '-n', $e2dev) | Out-Null
+if ($TestTools) {
+    # debugfs: a file written and read back must be the same.
+    $src = Join-Path $Work 'e2fs-file.bin'
+    $back = Join-Path $Work 'e2fs-file-back.bin'
+    $data = New-Object byte[] (3MB); (New-Object Random 7).NextBytes($data)
+    [IO.File]::WriteAllBytes($src, $data)
+    $dbg = Join-Path $TestBin 'debugfs.exe'
+    $ErrorActionPreference = 'Continue'
+    & $dbg -w -R "write $src f.bin" $e2dev 2>&1 | Out-Null
+    & $dbg -R "dump f.bin $back" $e2dev 2>&1 | Out-Null
+    $ErrorActionPreference = 'Stop'
+    if (-not (Test-Path $back) -or (Get-FileHash $src).Hash -ne (Get-FileHash $back).Hash) {
+        throw 'debugfs did not read back the file it wrote'
+    }
+    Remove-Item -Force $src, $back
+    Invoke-E2 'e2fsck.exe' @('-f', '-n', $e2dev) | Out-Null
+    Write-Host "$(Join-Path $TestBin 'debugfs.exe') (test only)"
+}
 $bytes = [IO.File]::ReadAllBytes($e2img)
 foreach ($range in @(@(0, 1MB), @(65MB, 80MB))) {
     for ($i = $range[0]; $i -lt $range[1]; $i += 4096) {

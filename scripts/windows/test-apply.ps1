@@ -9,6 +9,7 @@ helper writes to \\.\PhysicalDriveN, which needs administrator rights;
 agents never run this). Build the helper first:
 
   cargo build -p fusabit-helper
+  powershell -ExecutionPolicy Bypass -File scripts\windows\build-fs-tools.ps1 -TestTools
 
 The script attaches a fresh GPT test VHD (make-test-vhd.ps1), then runs
 target\debug\fusabit-helper.exe with requests exactly like the app's
@@ -31,12 +32,29 @@ with what was asked:
      (FUSABIT_TEST_MOVE_DELAY_MS slows the copy, debug builds only),
      other changes are refused, the move is resumed (file unchanged);
      a second interrupted move (HFS+) is discarded
- 10. eject: the VHD is detached, then attached again
- 11. new MBR table plus NTFS, FAT32 and FAT16 in one Apply
- 12. new GPT table plus exFAT filling the disk
+ 10. FAT32 and exFAT with test files: FAT32 moved right (interrupted,
+     resumed) and back, exFAT moved left; files unchanged, chkdsk clean;
+     resizing FAT32 refused
+ 11. ext4 (bundled e2fsprogs) with a 20 MB test file (put and read with
+     debugfs): create, rename, grow, shrink, move right (interrupted,
+     resumed), move left while growing, repair; format exFAT as ext3;
+     after each step the file is unchanged and e2fsck is clean
+ 12. Recreate empty: the helper reads an empty exFAT as without files
+     (and FAT32 and ext4 with their test files as with files), then
+     delete + create at a new start and size
+ 13. eject: the VHD is detached, then attached again
+ 14. new MBR table plus NTFS, FAT32, FAT16 and ext4 in one Apply
+ 15. new GPT table plus exFAT filling the disk
+ 16. FAT32 over 32 GB on a 40 GB expandable VHD (our own formatter):
+     create, chkdsk, a test file, format again
+
+The HFS+ format time (newfs_hfs on the VHD, from the helper log) is
+printed after step 7.
 
 At the end the VHD is detached and deleted (keep it with -Keep).
 Every step checks that the disk is attached from scratch\fusabit-test.vhdx.
+Needs target\test-tools\bin\debugfs.exe (build-fs-tools.ps1 -TestTools)
+and the bundled tools in target\fs-tools\bin.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File scripts\windows\test-apply.ps1
@@ -56,6 +74,13 @@ if (-not (Test-Path -LiteralPath $Helper)) {
     Stop-WithError "build the helper first: cargo build -p fusabit-helper"
 }
 
+$Debugfs = Join-Path $RepoRoot 'target\test-tools\bin\debugfs.exe'
+$E2label = Join-Path $RepoRoot 'target\fs-tools\bin\e2label.exe'
+foreach ($t in $Debugfs, $E2label, (Join-Path $RepoRoot 'target\fs-tools\bin\mke2fs.exe')) {
+    if (-not (Test-Path -LiteralPath $t)) {
+        Stop-WithError "$t is missing: run scripts\windows\build-fs-tools.ps1 -TestTools"
+    }
+}
 if (Get-TestDisk) {
     Stop-WithError "the test VHD is already attached; run scripts\windows\remove-test-vhd.ps1 first."
 }
@@ -324,6 +349,11 @@ try {
     $r = Invoke-Task @{ kind = 'check'; partition = (PartId $f) }
     $one = @(CheckItems $r)
     Expect ($one.Count -eq 1 -and $one[0].status -eq 'ok') "fsck_hfs: $($one.status)"
+    # How long newfs_hfs took on the VHD (its 1 MiB write-back cache).
+    $helperLog = Join-Path $env:ProgramData 'Fusabit Disks\Logs\helper.log'
+    $t = Select-String -LiteralPath $helperLog -Pattern 'time: command: newfs_hfs .*: (\d+) ms' -ErrorAction SilentlyContinue |
+        Select-Object -Last 2
+    foreach ($line in $t) { Write-Host "        newfs_hfs on the VHD: $($line.Matches[0].Groups[1].Value) ms" }
 
     # ---------------------------------------------------------------- 8
     Write-Host ""
@@ -408,8 +438,207 @@ try {
     Expect ((FsSoon (Part $exAt)) -eq 'exFAT') "exFAT again"
 
     # ---------------------------------------------------------------- 10
+    # Files whose checksums every move and resize must keep: on volumes
+    # Windows mounts through a drive letter, on ext through debugfs
+    # (test-only, target\test-tools\bin), given only the partition's bytes.
+    function LetterOf($p) {
+        $l = (Vol $p).DriveLetter
+        if (-not $l) {
+            $p | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction SilentlyContinue
+            Start-Sleep 2
+            $l = (Vol (Part $p.Offset)).DriveLetter
+        }
+        return $l
+    }
+    function New-TestBytes([int]$mb, [int]$seed) {
+        $b = New-Object byte[] ($mb * 1MB); (New-Object Random $seed).NextBytes($b); return , $b
+    }
+    function Put-File($p, [string]$name, [int]$mb, [int]$seed) {
+        if (-not $p) { return $null }
+        $l = LetterOf $p
+        if (-not $l) { return $null }
+        [IO.File]::WriteAllBytes("${l}:\$name", (New-TestBytes $mb $seed))
+        return (Get-FileHash -LiteralPath "${l}:\$name").Hash
+    }
+    function Hash-Of($p, [string]$name) {
+        if (-not $p) { return $null }
+        $l = LetterOf $p
+        if (-not $l) { return $null }
+        return (Get-FileHash -LiteralPath "${l}:\$name" -ErrorAction SilentlyContinue).Hash
+    }
+    function DevOf($p) { "\\.\PhysicalDrive$n@$($p.Offset)+$($p.Size)" }
+    # debugfs parses its command line on spaces: a folder without any.
+    $ExtFiles = Join-Path $ScratchDir 'ext-files'
+    New-Item -ItemType Directory -Force -Path $ExtFiles | Out-Null
+    function Invoke-Tool([string]$exe, [string[]]$arguments) {
+        Assert-TestDisk $n
+        $ErrorActionPreference = 'Continue'
+        $out = & $exe @arguments 2>&1 | Out-String
+        $ErrorActionPreference = 'Stop'
+        return $out
+    }
+    function Put-ExtFile($p, [string]$name, [int]$mb, [int]$seed) {
+        if (-not $p) { return $null }
+        $src = Join-Path $ExtFiles $name
+        [IO.File]::WriteAllBytes($src, (New-TestBytes $mb $seed))
+        Invoke-Tool $Debugfs @('-w', '-R', "write $src $name", (DevOf $p)) | Out-Null
+        $h = (Get-FileHash -LiteralPath $src).Hash
+        Remove-Item -LiteralPath $src
+        return $h
+    }
+    function Hash-ExtFile($p, [string]$name) {
+        if (-not $p) { return $null }
+        $dst = Join-Path $ExtFiles "back-$name"
+        Remove-Item -LiteralPath $dst -ErrorAction SilentlyContinue
+        Invoke-Tool $Debugfs @('-R', "dump $name $dst", (DevOf $p)) | Out-Null
+        if (-not (Test-Path -LiteralPath $dst)) { return $null }
+        $h = (Get-FileHash -LiteralPath $dst).Hash
+        Remove-Item -LiteralPath $dst
+        return $h
+    }
+    # The helper's own check of one partition: 'ok', 'problems' or 'notChecked'.
+    function CheckOf($p) {
+        if (-not $p) { return 'missing' }
+        $r = Invoke-Task @{ kind = 'check'; partition = (PartId $p) }
+        $one = @(CheckItems $r)
+        if ($one.Count -ne 1) { return "no result (exit $($r.Code))" }
+        return [string]$one[0].status
+    }
+    # What the helper reads from the partition itself (Inspect).
+    function DetailsOf($p) {
+        if (-not $p) { return $null }
+        $r = Invoke-Task @{ kind = 'inspect' }
+        return @($r.Events | Where-Object { $_.type -eq 'details' } | ForEach-Object { $_.partitions }) |
+            Where-Object { $_.offset -eq $p.Offset } | Select-Object -First 1
+    }
+
+    $last = Parts | Select-Object -Last 1
+    $F = [long]([math]::Ceiling(($last.Offset + $last.Size) / $MiB) * $MiB)
+    $room = (Get-Disk -Number $n).Size - $MiB - $F
+    Expect ($room -ge 1300 * $MiB) "room for steps 10-12 after the last partition ($([math]::Floor($room / $MiB)) MiB at $($F / $MiB) MiB)"
+
+    Apply "10. FAT32 (300 MiB) and exFAT (100 MiB) for moves" @(
+        @{ kind = 'createPartition'; disk = $DiskId; offset = $F; size = 300 * $MiB; fs = 'fat32'; name = 'MOVE FAT32' },
+        @{ kind = 'createPartition'; disk = $DiskId; offset = $F + 400 * $MiB; size = 100 * $MiB; fs = 'exfat'; name = 'Move exFAT' }
+    )
+    $fatHash = Put-File (Part $F) 'fat.bin' 12 11
+    $exHash = Put-File (Part ($F + 400 * $MiB)) 'exfat.bin' 6 12
+    Expect ($fatHash -and $exHash) "test files on FAT32 and exFAT"
+
     Write-Host ""
-    Write-Host "10. Eject the VHD"
+    Write-Host "10a. Interrupted move: FAT32 50 MiB right, helper killed, resumed"
+    $p = Part $F
+    $killed = Interrupt-Move @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $F; size = $p.Size; newStart = $F + 50 * $MiB })
+    Expect $killed "the helper was killed in the middle of the move"
+    $r = Invoke-Task @{ kind = 'resumeMove' }
+    Expect (Finished $r) "the move was resumed (exit $($r.Code))"
+    Start-Sleep 2
+    $p = Part ($F + 50 * $MiB)
+    Expect ($p -and $p.Size -eq 300 * $MiB -and (FsSoon $p) -eq 'FAT32' -and (LabelOf $p) -eq 'MOVE FAT32') "FAT32 now 50 MiB later, same size and name"
+    Expect ((Hash-Of $p 'fat.bin') -eq $fatHash) "the FAT32 test file is unchanged"
+    Expect ((CheckOf $p) -eq 'ok') "chkdsk of the moved FAT32: clean"
+    Expect ((MoveRecords).Count -eq 0) "the progress record is gone"
+
+    $e = Part ($F + 400 * $MiB)
+    Apply "10b. Move exFAT 50 MiB left" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $e); offset = $e.Offset; size = $e.Size; newStart = $F + 350 * $MiB })
+    $e = Part ($F + 350 * $MiB)
+    Expect ($e -and $e.Size -eq 100 * $MiB -and (FsSoon $e) -eq 'exFAT') "exFAT now 50 MiB earlier, same size"
+    Expect ((Hash-Of $e 'exfat.bin') -eq $exHash) "the exFAT test file is unchanged"
+    Expect ((CheckOf $e) -eq 'ok') "chkdsk of the moved exFAT: clean"
+
+    $p = Part ($F + 50 * $MiB)
+    Apply "10c. Move FAT32 back left" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $p.Offset; size = $p.Size; newStart = $F })
+    $p = Part $F
+    Expect ($p -and (FsSoon $p) -eq 'FAT32') "FAT32 back at its start"
+    Expect ((Hash-Of $p 'fat.bin') -eq $fatHash) "the FAT32 test file is unchanged"
+    $r = Invoke-Helper @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $F; size = 200 * $MiB })
+    Expect ($r.Code -eq 2) "resizing FAT32 is refused (moves only on Windows; exit $($r.Code))"
+
+    # ---------------------------------------------------------------- 11
+    $X = $F + 500 * $MiB
+    Apply "11. ext4 300 MiB (bundled mke2fs)" @(
+        @{ kind = 'createPartition'; disk = $DiskId; offset = $X; size = 300 * $MiB; fs = 'ext4'; name = 'linux' }
+    )
+    $x = Part $X
+    Expect ($x -and $x.Size -eq 300 * $MiB -and $x.GptType -eq '{0fc63daf-8483-4772-8e79-3d69d8477de4}') "ext4 partition, 300 MiB, Linux type ($(Describe @($x)))"
+    Expect ((CheckOf $x) -eq 'ok') "e2fsck -n: clean"
+    $det = DetailsOf $x
+    Expect ($det -and $det.fs -eq 'ext4' -and $det.volumeName -eq 'linux') "the helper reads it as ext4 named linux ($($det.fs) '$($det.volumeName)')"
+    $extHash = Put-ExtFile $x 'ext.bin' 20 13
+    Expect ((Hash-ExtFile $x 'ext.bin') -eq $extHash) "a 20 MB test file on it (debugfs)"
+
+    Apply "11a. Rename ext4" @(@{ kind = 'renamePartition'; disk = $DiskId; partition = (PartId $x); offset = $X; name = 'renamed' })
+    $label = (Invoke-Tool $E2label @((DevOf (Part $X)))).Trim()
+    Expect ($label -eq 'renamed') "e2label reads renamed ($label)"
+
+    Apply "11b. Grow ext4 to 400 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $X)); offset = $X; size = 400 * $MiB })
+    $x = Part $X
+    Expect ($x -and $x.Size -eq 400 * $MiB) "partition 400 MiB ($($x.Size))"
+    $sb = Invoke-Tool (Join-Path $RepoRoot 'target\fs-tools\bin\tune2fs.exe') @('-l', (DevOf $x))
+    $blocks = if ($sb -match 'Block count:\s+(\d+)') { [long]$Matches[1] } else { 0 }
+    $bsize = if ($sb -match 'Block size:\s+(\d+)') { [long]$Matches[1] } else { 0 }
+    Expect ($blocks * $bsize -eq 400 * $MiB) "the file system fills it ($($blocks * $bsize))"
+    Expect ((Hash-ExtFile $x 'ext.bin') -eq $extHash) "the ext test file is unchanged"
+    Expect ((CheckOf $x) -eq 'ok') "e2fsck -n: clean"
+
+    Apply "11c. Shrink ext4 to 250 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $x); offset = $X; size = 250 * $MiB })
+    $x = Part $X
+    Expect ($x -and $x.Size -eq 250 * $MiB) "partition 250 MiB ($($x.Size))"
+    Expect ((Hash-ExtFile $x 'ext.bin') -eq $extHash) "the ext test file is unchanged"
+    Expect ((CheckOf $x) -eq 'ok') "e2fsck -n: clean"
+
+    Write-Host ""
+    Write-Host "11d. Interrupted move: ext4 100 MiB right, helper killed, resumed"
+    $killed = Interrupt-Move @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $x); offset = $X; size = $x.Size; newStart = $X + 100 * $MiB })
+    Expect $killed "the helper was killed in the middle of the move"
+    $r = Invoke-Task @{ kind = 'resumeMove' }
+    Expect (Finished $r) "the move was resumed (exit $($r.Code))"
+    Start-Sleep 2
+    $x = Part ($X + 100 * $MiB)
+    Expect ($x -and $x.Size -eq 250 * $MiB) "ext4 now 100 MiB later, same size"
+    Expect ((Hash-ExtFile $x 'ext.bin') -eq $extHash) "the ext test file is unchanged"
+    Expect ((CheckOf $x) -eq 'ok') "e2fsck -n: clean"
+
+    Apply "11e. Move ext4 back left while growing to 300 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $x); offset = $x.Offset; size = 300 * $MiB; newStart = $X })
+    $x = Part $X
+    Expect ($x -and $x.Size -eq 300 * $MiB) "ext4 at its start, 300 MiB"
+    Expect ((Hash-ExtFile $x 'ext.bin') -eq $extHash) "the ext test file is unchanged"
+    Expect ((CheckOf $x) -eq 'ok') "e2fsck -n: clean"
+    Apply "11f. Repair ext4" @(@{ kind = 'repair'; disk = $DiskId; partition = (PartId $x); offset = $X })
+    Expect ((Hash-ExtFile (Part $X) 'ext.bin') -eq $extHash) "the ext test file is unchanged"
+
+    $exfat = Part $exAt
+    Apply "11g. Format the exFAT 'Again' as ext3, unnamed" @(@{ kind = 'formatPartition'; disk = $DiskId; partition = (PartId $exfat); offset = $exAt; fs = 'ext3'; name = '' })
+    $f = Part $exAt
+    $det = DetailsOf $f
+    Expect ($f -and $f.Size -eq $exfat.Size -and $det.fs -eq 'ext3') "ext3, same start and size ($($det.fs))"
+    Expect ((CheckOf $f) -eq 'ok') "e2fsck -n: clean"
+
+    # ---------------------------------------------------------------- 12
+    $E = $F + 1000 * $MiB
+    Apply "12. Recreate empty: an empty exFAT 100 MiB" @(
+        @{ kind = 'createPartition'; disk = $DiskId; offset = $E; size = 100 * $MiB; fs = 'exfat'; name = 'EMPTY' }
+    )
+    $det = DetailsOf (Part $E)
+    Expect ($det -and $det.hasFiles -eq $false) "the helper reads it as without files (hasFiles $($det.hasFiles))"
+    $det = DetailsOf (Part $F)
+    Expect ($det -and $det.hasFiles -eq $true) "the FAT32 with the test file has files (hasFiles $($det.hasFiles))"
+    $det = DetailsOf (Part $X)
+    Expect ($det -and $det.hasFiles -eq $true) "the ext4 with the test file has files (hasFiles $($det.hasFiles))"
+    $e = Part $E
+    # What the app queues for "Recreate empty": delete, then the same file
+    # system and name at the new start and size.
+    Apply "12a. Recreate it 50 MiB earlier, 150 MiB" @(
+        @{ kind = 'deletePartition'; disk = $DiskId; partition = (PartId $e); offset = $E },
+        @{ kind = 'createPartition'; disk = $DiskId; offset = $E - 50 * $MiB; size = 150 * $MiB; fs = 'exfat'; name = 'EMPTY'; start = $E - 50 * $MiB }
+    )
+    $e = Part ($E - 50 * $MiB)
+    Expect ($e -and $e.Size -eq 150 * $MiB -and (FsSoon $e) -eq 'exFAT' -and (LabelOf $e) -eq 'EMPTY') "exFAT EMPTY at the new start, 150 MiB"
+    Expect (-not (Part $E)) "nothing left at the old start"
+
+    # ---------------------------------------------------------------- 13
+    Write-Host ""
+    Write-Host "13. Eject the VHD"
     $r = Invoke-Task @{ kind = 'eject' }
     Start-Sleep 2
     Expect ((Finished $r) -and -not (Get-TestDisk)) "the VHD is detached (exit $($r.Code))"
@@ -422,22 +651,26 @@ try {
     Assert-TestDisk $n
     $DiskId = "PhysicalDrive$n"
 
-    # ---------------------------------------------------------------- 11
-    Apply "11. New MBR table + NTFS 300 MiB, FAT32 300 MiB, FAT16 100 MiB" @(
+    # ---------------------------------------------------------------- 14
+    Apply "14. New MBR table + NTFS 300 MiB, FAT32 300 MiB, FAT16 100 MiB, ext4 100 MiB" @(
         @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = 'mbr' },
         @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = 300 * $MiB; fs = 'ntfs'; name = 'MBR NTFS' },
         @{ kind = 'createPartition'; disk = $DiskId; offset = 301 * $MiB; size = 300 * $MiB; fs = 'fat32'; name = 'MBR FAT32' },
-        @{ kind = 'createPartition'; disk = $DiskId; offset = 601 * $MiB; size = 100 * $MiB; fs = 'fat16'; name = 'MBR FAT16' }
+        @{ kind = 'createPartition'; disk = $DiskId; offset = 601 * $MiB; size = 100 * $MiB; fs = 'fat16'; name = 'MBR FAT16' },
+        @{ kind = 'createPartition'; disk = $DiskId; offset = 701 * $MiB; size = 100 * $MiB; fs = 'ext4'; name = 'mbr ext4' }
     )
     Expect ([string](Get-Disk -Number $n).PartitionStyle -eq 'MBR') "the disk is MBR"
     $ps = @(Parts)
-    Expect ($ps.Count -eq 3) "three partitions ($($ps.Count))"
+    Expect ($ps.Count -eq 4) "four partitions ($($ps.Count))"
     Expect ((FsOf (Part (1 * $MiB))) -eq 'NTFS') "NTFS at 1 MiB"
     Expect ((FsOf (Part (301 * $MiB))) -eq 'FAT32') "FAT32 at 301 MiB"
     Expect ((FsOf (Part (601 * $MiB))) -eq 'FAT') "FAT16 at 601 MiB"
+    $x = Part (701 * $MiB)
+    Expect ($x -and [int]$x.MbrType -eq 0x83) "ext4 at 701 MiB, MBR type 0x83"
+    Expect ((CheckOf $x) -eq 'ok') "e2fsck -n: clean"
 
-    # ---------------------------------------------------------------- 12
-    Apply "12. New GPT table + exFAT filling the disk" @(
+    # ---------------------------------------------------------------- 15
+    Apply "15. New GPT table + exFAT filling the disk" @(
         @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = 'gpt' },
         @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = 2 * $MiB * 1000; fs = 'exfat'; name = 'Whole' }
     )
@@ -451,12 +684,42 @@ try {
     $fs = if ($p) { FsSoon $p } else { '' }
     Expect ($fs -eq 'exFAT') "it is exFAT ($fs)"
 
+    # ---------------------------------------------------------------- 16
+    Write-Host ""
+    Write-Host "16. FAT32 over 32 GB (our own formatter) on a 40 GB expandable VHD"
+    & (Join-Path $PSScriptRoot 'remove-test-vhd.ps1') | Out-Null
+    & (Join-Path $PSScriptRoot 'make-test-vhd.ps1') -NoLetters -SizeMB 40960
+    if ($LASTEXITCODE -ne 0) { throw "make-test-vhd.ps1 -SizeMB 40960 failed" }
+    $n = [int](Get-TestDisk).Number
+    Assert-TestDisk $n
+    $DiskId = "PhysicalDrive$n"
+    $big = 34 * 1024 * $MiB
+    Apply "16a. New GPT table + FAT32 34 GiB" @(
+        @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = 'gpt' },
+        @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = $big; fs = 'fat32'; name = 'BIG FAT32' }
+    )
+    $p = Part $MiB
+    $fs = if ($p) { FsSoon $p } else { '' }
+    Expect ($p -and $p.Size -eq $big -and $fs -eq 'FAT32') "FAT32, 34 GiB, at 1 MiB ($fs, $($p.Size))"
+    $v = Vol (Part $MiB)
+    Expect ($v -and $v.Size -gt 33 * 1024 * $MiB -and $v.FileSystemLabel -eq 'BIG FAT32') "Windows mounts it: $([math]::Round($v.Size / 1GB, 1)) GB, named $($v.FileSystemLabel)"
+    Expect ((CheckOf (Part $MiB)) -eq 'ok') "chkdsk: clean"
+    $bigHash = Put-File (Part $MiB) 'big.bin' 16 21
+    Expect ($bigHash -and (Hash-Of (Part $MiB) 'big.bin') -eq $bigHash) "a 16 MB test file written and read back"
+    $p = Part $MiB
+    Apply "16b. Format it again as FAT32" @(@{ kind = 'formatPartition'; disk = $DiskId; partition = (PartId $p); offset = $MiB; fs = 'fat32'; name = 'BIG AGAIN' })
+    $p = Part $MiB
+    $fs = if ($p) { FsSoon $p } else { '' }
+    Expect ($fs -eq 'FAT32' -and (LabelOf (Part $MiB)) -eq 'BIG AGAIN' -and $p.Size -eq $big) "FAT32 named BIG AGAIN, same size"
+    Expect ((CheckOf (Part $MiB)) -eq 'ok') "chkdsk: clean"
+
     # ------------------------------------------------------------ end
 } finally {
     # Always, also after a failed check or an error: no VHD left attached
     # (unless -Keep), and no request folder left behind.
     Remove-Item Env:FUSABIT_TEST_MOVE_DELAY_MS -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $ScratchDir 'ext-files') -Recurse -Force -ErrorAction SilentlyContinue
     if (-not $Keep -and (Test-Path -LiteralPath $Vhd)) {
         & (Join-Path $PSScriptRoot 'remove-test-vhd.ps1') | Out-Null
         if (Get-TestDisk) { Write-Host "error: the test VHD is still attached: run scripts\windows\remove-test-vhd.ps1" -ForegroundColor Red }

@@ -503,6 +503,9 @@ int fus_open(const char *path, int flags, ...)
     }
     char file[1024];
     uint64_t off, len;
+    /* POSIX's empty device (e2fsck keeps descriptors 0-2 taken with it). */
+    if (strcmp(path, "/dev/null") == 0)
+        path = "NUL";
     if (!parse_spec(path, file, sizeof file, &off, &len))
         return _open(path, flags | O_BINARY, mode);
 
