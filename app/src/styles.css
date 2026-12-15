@@ -868,7 +868,11 @@ code.raw { font-size: 11.5px; }
 }
 .dialog.wide { width: min(560px, calc(100vw - 48px)); }
 .dialog-title { font-size: 17px; margin: 0; padding: 18px 20px 4px; }
-.dialog-body { padding: 8px 20px 4px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.dialog-body { padding: 8px 20px 4px; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 12px; overflow-wrap: anywhere; }
+/* Long texts (paths, GUIDs, tool output) wrap; nothing scrolls sideways. */
+.dialog-body > *, .step > * { min-width: 0; }
+.error-block { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.error-block .output { font-size: 12px; }
 .dialog-body p { margin: 0; }
 .dialog-buttons { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 20px 18px; }
 .dialog-buttons:empty { padding: 6px; }
@@ -973,6 +977,7 @@ select.input { padding-right: 6px; }
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-all;
+  overflow-x: hidden;
   -webkit-user-select: text;
   user-select: text;
 }
@@ -1008,9 +1013,12 @@ select.input { padding-right: 6px; }
   color: var(--danger-text);
   font-size: 12.5px;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
   -webkit-user-select: text;
   user-select: text;
 }
+.step-error-text { margin: 0; }
 
 /* ------------------------------------------------------------ context menu */
 

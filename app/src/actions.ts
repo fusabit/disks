@@ -4,6 +4,7 @@
 
 import { api, onProgress, type Progress } from "./api";
 import { h } from "./dom";
+import { errorBlock } from "./details";
 import { diskTitle, formatBytes } from "./format";
 import type { CheckItem, CheckStatus, Disk, FsKey, FsKind, Inventory, NewFs, NewPlacement, Operation, Partition, PendingMove, Plan, ResizeInfo, TableScheme } from "./types";
 import { openDialog, type Dialog } from "./ui";
@@ -1301,7 +1302,12 @@ function stepItem(summary: string): { li: HTMLElement; set: (s: StepState, error
     icon.replaceChildren(statusIcon(state));
     label.textContent = `${STATE_LABEL[state]}: `;
     li.querySelector(".step-error")?.remove();
-    if (error) li.append(h("div", { class: "step-error", role: "alert" }, error));
+    if (error) {
+      const block = errorBlock(error, "step-error-text");
+      block.classList.add("step-error");
+      block.setAttribute("role", "alert");
+      li.append(block);
+    }
   };
   set("pending");
   return { li, set };
@@ -1461,7 +1467,7 @@ export function applyChanges(opts: {
               h("ul", {}, ...r.changes.map((c) => h("li", {}, `Step ${c.step + 1}: ${c.change}`))),
             )
           : null;
-        const notes = r.notes.map((n) => h("p", { class: "muted" }, n));
+        const notes = r.notes.map((n) => errorBlock(n, "muted"));
         const listOf = (title: string, from: number, to: number) =>
           to > from
             ? h(
@@ -1534,7 +1540,7 @@ export function applyChanges(opts: {
       })
       .catch((e) => {
         // Refused before anything ran (e.g. the disk changed since planning).
-        dialog.setBody(h("p", { class: "result bad" }, "Nothing was applied. Nothing on the disk was changed."), h("p", { class: "error-text" }, String(e)));
+        dialog.setBody(h("p", { class: "result bad" }, "Nothing was applied. Nothing on the disk was changed."), errorBlock(String(e)));
       })
       .finally(() => {
         void stop.then((f) => f());
@@ -1598,7 +1604,7 @@ async function releaseNow(opts: {
   const failed = (e: unknown) =>
     openDialog({
       title: opts.failTitle,
-      body: [h("p", { class: "error-text" }, String(e))],
+      body: [errorBlock(String(e))],
       buttons: [{ label: "Close", kind: "primary", autofocus: true }],
     });
   let r;
@@ -1707,7 +1713,7 @@ export function resumeMoveDialog(opts: {
         const changed = r.changes.length
           ? h("section", { class: "apply-group" }, h("h3", {}, "What was changed"), h("ul", {}, ...r.changes.map((c) => h("li", {}, c.change))))
           : null;
-        const notes = r.notes.map((n) => h("p", { class: "muted" }, n));
+        const notes = r.notes.map((n) => errorBlock(n, "muted"));
         if (r.cancelled) {
           step.set("skipped");
           dialog.setBody(h("p", { class: "result bad" }, "Cancelled. Nothing was changed; the move can still be resumed."));
@@ -1729,7 +1735,7 @@ export function resumeMoveDialog(opts: {
       })
       .catch((e) => {
         step.set("skipped");
-        dialog.setBody(h("p", { class: "result bad" }, "Nothing was changed."), h("p", { class: "error-text" }, String(e)));
+        dialog.setBody(h("p", { class: "result bad" }, "Nothing was changed."), errorBlock(String(e)));
       })
       .finally(() => {
         void stop.then((f) => f());
