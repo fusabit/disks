@@ -105,6 +105,14 @@ function Chkdsk([string]$mp, [bool]$fix) {
   $out = @('N', 'N', 'N') | & $exe @a 2>&1
   $code = $LASTEXITCODE
   $out | ForEach-Object { [Console]::Error.WriteLine("$_") }
+  ChkdskResult $code $fix ($out -join "`n")
+}
+# What chkdsk's exit code means. 3 also means it could not open or lock
+# the volume at all: that is not a finding about the file system.
+function ChkdskResult([int]$code, [bool]$fix, [string]$text) {
+  if ($code -eq 3 -and $text -match 'cannot (open|lock)|in use by another process|could not be (opened|locked)') {
+    return "CheckFailed (chkdsk could not open the volume; it may be in use)"
+  }
   switch ($code) {
     0 { 'NoErrorsFound' }
     1 { if ($fix) { 'NoErrorsFound' } else { 'ErrorsFound' } }
@@ -113,6 +121,31 @@ function Chkdsk([string]$mp, [bool]$fix) {
     3 { 'ErrorsFound' }
     default { "CheckFailed (chkdsk exit $code)" }
   }
+}
+# The read-only check of the volume mounted at $mp. NTFS on a fixed disk:
+# Windows' online scan (Repair-Volume -Scan), which needs a volume
+# snapshot. Removable media have none ("A snapshot error occurred while
+# scanning this drive", StorageWMI 43012), and FAT and exFAT never: chkdsk
+# without /f then checks it, read-only, with the volume mounted only for
+# this check.
+function ReadOnlyCheck([string]$mp) {
+  $fs = (Get-Volume -Partition (Part)).FileSystem
+  if ($fs -eq 'NTFS' -and -not (Opt 'REMOVABLE')) {
+    try { return (Repair-Volume -InputObject (Get-Volume -Partition (Part)) -Scan) }
+    catch { [Console]::Error.WriteLine("The online scan is not available on this volume ($_); checking it with chkdsk, read-only, instead.") }
+  }
+  Chkdsk $mp $false
+}
+# The repair of the volume mounted at $mp (released first: no app has it
+# open). NTFS on a fixed disk: Repair-Volume -OfflineScanAndFix; if that
+# can't run (removable media), and for FAT and exFAT: chkdsk /f /x.
+function Fix([string]$mp) {
+  $fs = (Get-Volume -Partition (Part)).FileSystem
+  if ($fs -eq 'NTFS' -and -not (Opt 'REMOVABLE')) {
+    try { return (Repair-Volume -InputObject (Get-Volume -Partition (Part)) -OfflineScanAndFix) }
+    catch { [Console]::Error.WriteLine("Repair-Volume is not available on this volume ($_); repairing it with chkdsk /f instead.") }
+  }
+  Chkdsk $mp $true
 }
 function SetType($p, [string]$t) {
   if ($t.StartsWith('{')) {
@@ -169,28 +202,20 @@ Mounted { Resize-Partition -InputObject (Part) -Size $size }
 "#
         }
         "scan" => {
-            // NTFS: Windows' online scan; FAT and exFAT: chkdsk without
-            // changes (Repair-Volume -Scan is NTFS only).
+            // NTFS: Windows' online scan where it can run; otherwise, and
+            // for FAT and exFAT, chkdsk without changes (`ReadOnlyCheck`).
             r#"
-$r = Mounted { param($mp)
-  if ((Get-Volume -Partition (Part)).FileSystem -eq 'NTFS') {
-    Repair-Volume -InputObject (Get-Volume -Partition (Part)) -Scan
-  } else { Chkdsk $mp $false }
-}
+$r = Mounted { param($mp) ReadOnlyCheck $mp }
 "$r"
 if ("$r" -ne 'NoErrorsFound') { exit 1 }
 "#
         }
         "repair" => {
             // The volume was released (locked, so no app has it open);
-            // NTFS: Repair-Volume -OfflineScanAndFix (chkdsk /f); FAT and
-            // exFAT: chkdsk /f /x.
+            // NTFS on a fixed disk: Repair-Volume -OfflineScanAndFix
+            // (chkdsk /f); otherwise chkdsk /f /x (`Fix`).
             r#"
-$r = Mounted { param($mp)
-  if ((Get-Volume -Partition (Part)).FileSystem -eq 'NTFS') {
-    Repair-Volume -InputObject (Get-Volume -Partition (Part)) -OfflineScanAndFix
-  } else { Chkdsk $mp $true }
-}
+$r = Mounted { param($mp) Fix $mp }
 "$r"
 if ("$r" -ne 'NoErrorsFound') { exit 1 }
 "#
@@ -663,6 +688,83 @@ function Remove-PartitionAccessPath { param($InputObject, $AccessPath, $Confirm)
         let (ok, _, _) = run(r"\\?\Volume{x}\", "C:", "", false);
         assert!(!ok, "never C:");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The check falls back to a read-only chkdsk when the online scan
+    /// can't run (no snapshot: removable media), and goes straight to it on
+    /// removable media and for FAT/exFAT; the repair likewise. Fake
+    /// cmdlets, nothing runs on a volume.
+    #[test]
+    fn checks_fall_back_to_a_read_only_chkdsk() {
+        let ps = system_root().join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if !ps.exists() {
+            return;
+        }
+        let fake = r#"
+$ErrorActionPreference = 'Stop'
+function Part { 'p' }
+function Opt([string]$name) { [Environment]::GetEnvironmentVariable("FUSABIT_O_$name") }
+function Get-Volume { param($Partition) [pscustomobject]@{ FileSystem = $env:T_FS } }
+function Repair-Volume { param($InputObject, [switch]$Scan, [switch]$OfflineScanAndFix)
+  if ($env:T_SNAPSHOT) { throw 'A snapshot error occurred while scanning this drive. Run an offline scan and fix.' }
+  if ($Scan) { 'NoErrorsFound (online scan)' } else { 'NoErrorsFound (offline fix)' } }
+function Chkdsk([string]$mp, [bool]$fix) { "chkdsk fix=$fix" }
+"#;
+        let funcs = &PRELUDE[PRELUDE.find("# What chkdsk's exit code means").unwrap()
+            ..PRELUDE.find("function SetType").unwrap()];
+        let run = |call: &str, fs: &str, removable: bool, snapshot: bool| {
+            let out = Command::new(&ps)
+                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!("{fake}{funcs}\n{call}"))
+                .env("T_FS", fs)
+                .env("T_SNAPSHOT", if snapshot { "1" } else { "" })
+                .env("FUSABIT_O_REMOVABLE", if removable { "1" } else { "" })
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            (
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let check = "ReadOnlyCheck 'Z:\\'";
+        assert_eq!(
+            run(check, "NTFS", false, false).0,
+            "NoErrorsFound (online scan)"
+        );
+        let (out, err) = run(check, "NTFS", false, true);
+        assert_eq!(out, "chkdsk fix=False");
+        assert!(err.contains("read-only"), "{err}");
+        assert_eq!(run(check, "NTFS", true, false).0, "chkdsk fix=False");
+        assert_eq!(run(check, "FAT32", false, false).0, "chkdsk fix=False");
+        assert_eq!(run(check, "exFAT", true, false).0, "chkdsk fix=False");
+        let fix = "Fix 'Z:\\'";
+        assert_eq!(
+            run(fix, "NTFS", false, false).0,
+            "NoErrorsFound (offline fix)"
+        );
+        assert_eq!(run(fix, "NTFS", false, true).0, "chkdsk fix=True");
+        assert_eq!(run(fix, "NTFS", true, false).0, "chkdsk fix=True");
+        assert_eq!(run(fix, "exFAT", false, false).0, "chkdsk fix=True");
+        // chkdsk's exit codes.
+        let res = |code: i32, fix: bool, text: &str| {
+            run(
+                &format!("ChkdskResult {code} ${fix} '{text}'"),
+                "FAT32",
+                false,
+                false,
+            )
+            .0
+        };
+        assert_eq!(res(0, false, ""), "NoErrorsFound");
+        assert_eq!(res(3, false, "Errors found."), "ErrorsFound");
+        assert!(res(3, false, "Cannot open volume for direct access.").starts_with("CheckFailed"));
+        assert_eq!(res(1, true, ""), "NoErrorsFound");
+        assert_eq!(res(1, false, ""), "ErrorsFound");
     }
 
     #[test]
