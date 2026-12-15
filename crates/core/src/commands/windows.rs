@@ -167,6 +167,88 @@ fn ext_shrink(d: &Disk, n: &str, scheme: &str, at: u64, len: u64, size: u64) -> 
     ]
 }
 
+/// `fatresize -f -s <bytes>`: resizes only the FAT file system on the one
+/// partition it is given (the bundled build never touches a partition
+/// table; `-n` is refused by `disk-io`), keeping its type and its hidden
+/// sectors.
+fn fatresize(disk: &str, dev: &str, size: u64) -> ToolCommand {
+    bundled(
+        disk,
+        super::FsTool::Fatresize,
+        true,
+        &["-f", "-s", &size.to_string(), dev],
+    )
+}
+
+/// Resize and/or move of a FAT16/FAT32 partition from `from` (listed
+/// `listed` bytes) to `to`, `size` bytes, like on the Mac: chkdsk without
+/// changes first (`scan`: a damaged FAT is never resized, the failure
+/// stops the step before anything is written); shrink: fatresize, then
+/// the table entry; move: our verified copy (hidden sectors set to the
+/// new start), checked again; grow: the entry first, then fatresize fills
+/// it; chkdsk again at the end.
+fn fat_resize_move(
+    d: &Disk,
+    n: &str,
+    listed: u64,
+    from: u64,
+    to: u64,
+    size: u64,
+) -> Result<Vec<ToolCommand>, String> {
+    let id = d.id.as_str();
+    let block = super::block_of(d);
+    let current = listed / block * block;
+    if size == current && to == from {
+        return Ok(vec![]);
+    }
+    let scheme = super::disk_scheme(d)?;
+    let scan = |at: u64| storage(id, false, &["scan", n, &at.to_string()]);
+    let mut cmds = vec![scan(from)];
+    let mut len = current;
+    if size < current {
+        cmds.push(fatresize(id, &device_arg(n, from, listed), size));
+        cmds.push(super::table_edit(d, scheme, from, Some(size), None));
+        len = size;
+    }
+    if to != from {
+        let tag = super::move_tag(FsKind::Fat32)?;
+        cmds.push(ToolCommand {
+            program: Program::PartitionTable,
+            ..ToolCommand::new(
+                id,
+                true,
+                &[
+                    "move",
+                    id,
+                    scheme,
+                    &from.to_string(),
+                    &to.to_string(),
+                    &len.to_string(),
+                    tag,
+                ],
+            )
+        });
+    }
+    if to != from && size > len {
+        // The copy is checked before it grows.
+        cmds.push(scan(to));
+    }
+    if size > len {
+        cmds.extend(fat_grow(d, n, scheme, to, size));
+    }
+    cmds.push(scan(to));
+    Ok(cmds)
+}
+
+/// Grows a FAT file system at `at` to `size` bytes: the table entry
+/// first, then fatresize fills it.
+fn fat_grow(d: &Disk, n: &str, scheme: &str, at: u64, size: u64) -> Vec<ToolCommand> {
+    vec![
+        super::table_edit(d, scheme, at, Some(size), None),
+        fatresize(&d.id, &device_arg(n, at, size), size),
+    ]
+}
+
 /// `fsck_hfs -f`: read-only with `-n`, repairing with `-y`.
 pub fn fsck_hfs(disk: &str, dev: &str, repair: bool) -> ToolCommand {
     let mode = if repair { "-y" } else { "-n" };
@@ -494,9 +576,10 @@ pub fn for_operation(
                 .ok_or_else(|| format!("{partition} is not on this disk."))?;
             let fixed = moves_at_its_size(p.fs);
             let ext = super::is_ext(p.fs);
-            if p.fs != FsKind::Ntfs && !ext && fixed.is_none() {
+            let fat = super::is_resizable_fat(p.fs);
+            if p.fs != FsKind::Ntfs && !ext && !fat && fixed.is_none() {
                 return Err(format!(
-                    "{} partitions can't be resized on Windows yet: only NTFS and ext2/3/4 can.",
+                    "{} partitions can't be resized on Windows yet: only NTFS, ext2/3/4, FAT16 and FAT32 can.",
                     p.fs.label()
                 ));
             }
@@ -542,6 +625,9 @@ pub fn for_operation(
                 ]);
             }
             let to = new_start.unwrap_or(from);
+            if fat {
+                return fat_resize_move(d, n, p.size, from, to, size);
+            }
             if ext {
                 // ext2/3/4 like on the Mac: resized in place with our table
                 // writer and resize2fs; a move checks (read-only), shrinks
@@ -719,20 +805,17 @@ fn fat32(id: &str, mbr: bool, start: u64, len: u64, name: &str) -> ToolCommand {
 pub const HFS_FIXED_SIZE: &str =
     "HFS+ partitions can't be resized on Windows (no tool there can); they can be moved at their size.";
 
-/// Why a FAT partition keeps its size on Windows.
-pub const FAT_FIXED_SIZE: &str =
-    "FAT partitions can't be resized on Windows yet (Windows can't, and the resizer isn't bundled there); they can be moved at their size.";
-
 /// Why an exFAT partition keeps its size (everywhere).
 pub const EXFAT_FIXED_SIZE: &str =
     "exFAT partitions can be moved but not resized: no tool can resize exFAT.";
 
 /// File systems that move on Windows but keep their size, with the
-/// reason; `None` for the others (NTFS resizes and moves).
+/// reason; `None` for the others (NTFS, ext2/3/4 and FAT16/32 resize and
+/// move; a FAT with clusters too small for fatresize moves only, like on
+/// the Mac: `ResizeLimits::move_only`).
 pub fn moves_at_its_size(fs: FsKind) -> Option<&'static str> {
     match fs {
         FsKind::HfsPlus => Some(HFS_FIXED_SIZE),
-        FsKind::Fat16 | FsKind::Fat32 => Some(FAT_FIXED_SIZE),
         FsKind::Exfat => Some(EXFAT_FIXED_SIZE),
         _ => None,
     }
@@ -834,7 +917,7 @@ pub fn eject_disk(d: &Disk) -> Result<ToolCommand, String> {
 /// goes on from its progress record (`fusabit-write-table resume`, the
 /// volume at `from` locked for the whole copy), then the copy is checked
 /// (chkdsk, `Repair-Volume -Scan` or `fsck_hfs`) and, when the move also
-/// grew an NTFS or ext partition, grown. NTFS, ext2/3/4, FAT16/32, exFAT
+/// grew an NTFS, ext or FAT partition, grown. NTFS, ext2/3/4, FAT16/32, exFAT
 /// and HFS+ move on Windows.
 pub fn resume_move(
     d: &Disk,
@@ -847,7 +930,7 @@ pub fn resume_move(
     let id = d.id.as_str();
     let n = number_of(d)?;
     let block = super::block_of(d);
-    let grows = fs == FsKind::Ntfs || super::is_ext(fs);
+    let grows = fs == FsKind::Ntfs || super::is_ext(fs) || super::is_resizable_fat(fs);
     if !grows && moves_at_its_size(fs).is_none() {
         return Err(format!(
             "A move of {} can't be finished on Windows.",
@@ -891,6 +974,9 @@ pub fn resume_move(
     cmds.push(read_only_check(id, &n, fs, to, len));
     if size > len && super::is_ext(fs) {
         cmds.extend(ext_grow(d, &n, scheme, to, size));
+    } else if size > len && super::is_resizable_fat(fs) {
+        cmds.extend(fat_grow(d, &n, scheme, to, size));
+        cmds.push(read_only_check(id, &n, fs, to, size));
     } else if size > len {
         cmds.push(storage(
             id,

@@ -2,3 +2,4 @@
 third-party/patches/*.patch -text
 # Run by Git for Windows' sh: LF only, also on a Windows checkout.
 third-party/windows/e2fs/*.sh text eol=lf
+third-party/windows/parted/*.sh text eol=lf

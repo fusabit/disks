@@ -1,0 +1,50 @@
+Changes to GNU parted 3.6 for Fusabit Disks, by FUSA Management, 2026.
+Selects the Windows device backend (third-party/windows/parted/
+parted-windows.c) on Windows, and keeps a FAT file system's "hidden
+sectors" (its partition offset) when it is resized inside its own
+partition, as in parted-3.6-darwin.patch. Licensed like GNU parted: GNU
+General Public License version 3 or later. See third-party/NOTICES.md.
+
+--- a/libparted/architecture.c
++++ b/libparted/architecture.c
+@@ -31,6 +31,9 @@
+ #ifdef linux
+ 	extern PedArchitecture ped_linux_arch;
+ 	const PedArchitecture* arch = &ped_linux_arch;
++#elif defined(_WIN32)
++	extern PedArchitecture ped_windows_arch;
++	const PedArchitecture* arch = &ped_windows_arch;
+ #elif defined(__BEOS__)
+ 	extern PedArchitecture ped_beos_arch;
+ 	const PedArchitecture* arch = &ped_beos_arch;
+--- a/libparted/fs/r/fat/bootsector.c
++++ b/libparted/fs/r/fat/bootsector.c
+@@ -319,7 +319,11 @@
+
+ 	bs->secs_track = PED_CPU_TO_LE16 (fs_info->sectors_per_track);
+ 	bs->heads = PED_CPU_TO_LE16 (fs_info->heads);
+-	bs->hidden = PED_CPU_TO_LE32 (fs->geom->start);
++	/* A file system on its own partition device starts at sector 0 of
++	   that device: keep the partition's offset that is already there
++	   (Fusabit Disks resizes FAT on partition devices). */
++	if (fs->geom->start != 0 || bs->hidden == 0)
++		bs->hidden = PED_CPU_TO_LE32 (fs->geom->start);
+
+ 	if (fs_info->fat_type == FAT_TYPE_FAT32) {
+ 		bs->fat_length = 0;
+--- a/libparted/labels/atari.c
++++ b/libparted/labels/atari.c
+@@ -40,6 +40,13 @@
+ #include <locale.h>
+ #include <stdint.h>
+ #include <ctype.h>
++#ifdef _WIN32
++/* The UCRT has the same calls under its own names. */
++#define locale_t _locale_t
++#define newlocale(mask, name, base) _create_locale (LC_ALL, (name))
++#define freelocale _free_locale
++#define isalnum_l _isalnum_l
++#endif
+ #include <stddef.h>
+ 
+ #include "pt-tools.h"

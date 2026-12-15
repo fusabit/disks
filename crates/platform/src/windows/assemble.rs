@@ -360,6 +360,22 @@ fn partition(scan: &Scan, p: &WinPartition) -> Partition {
         has_files: None,
         locked: None,
     };
+    // FAT16/FAT32: estimated like on the Mac from the space in use and the
+    // cluster size Windows reports (fatresize keeps or halves clusters);
+    // the helper reads the real limits from the boot sector and the FAT
+    // (`disk_io::winprobe`) and refuses at Apply what they don't allow.
+    if matches!(fs, FsKind::Fat16 | FsKind::Fat32) {
+        let seen = Partition {
+            free_space: part
+                .free_space
+                .or_else(|| vol.and_then(|v| v.size_remaining)),
+            fs_block_size: part
+                .fs_block_size
+                .or_else(|| vol.and_then(|v| v.allocation_unit_size).filter(|&b| b > 0)),
+            ..part.clone()
+        };
+        part.resize_limits = fusabit_core::probe::estimated_limits(&seen);
+    }
     part.display_name = partition_display_name(&part);
     part
 }

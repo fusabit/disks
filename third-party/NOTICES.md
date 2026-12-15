@@ -158,3 +158,33 @@ llvm-mingw 20261202 (UCRT, x86_64), statically linked.
   [licenses/e2fsprogs-libet-MIT.txt](licenses/e2fsprogs-libet-MIT.txt), and
   the LGPL v2 in [licenses/ntfs-3g-COPYING.LIB.txt](licenses/ntfs-3g-COPYING.LIB.txt).
   Runtime linked into them: as for the HFS+ tools above.
+
+## Windows: fatresize 1.1.0 with GNU parted 3.6
+
+Program (Windows only, `fs-tools\` in the install folder):
+`fatresize.exe` (FAT16/FAT32 resize), with libparted and
+libparted-fs-resize linked in statically, as on the Mac. A separate
+executable, started as its own process, never linked into Fusabit Disks.
+Built by `scripts\windows\build-fs-tools.ps1` (configure and make through
+[windows/parted/build-fatresize.sh](windows/parted/build-fatresize.sh))
+with llvm-mingw 20261202 (UCRT, x86_64), statically linked.
+
+- Sources: the same archives as above (SHA-256 as listed there).
+- Changes: [patches/parted-3.6-windows.patch](patches/parted-3.6-windows.patch)
+  (selects our Windows device backend, keeps a FAT's hidden sectors as on
+  the Mac, the UCRT's names for the locale calls of the Atari label code),
+  [patches/fatresize-1.1.0-fs-only.patch](patches/fatresize-1.1.0-fs-only.patch)
+  (as on the Mac), our device backend
+  [windows/parted/parted-windows.c](windows/parted/parted-windows.c) (on
+  the shared device layer [windows/fusabit-dev.c](windows/fusabit-dev.c):
+  every read and write limited to one partition's byte range,
+  `\\.\PhysicalDriveN@start+length`; lists no disks, never writes a
+  partition table), [windows/parted/](windows/parted/) (`fusabit-parted.c`:
+  random GUIDs, `getline`, `getpagesize`; stand-in headers), and
+  libparted built with GCC's bitfield layout (`-mno-ms-bitfields`), as on
+  Linux and macOS.
+- Licence: GNU General Public License version 3 or later:
+  [licenses/parted-COPYING.txt](licenses/parted-COPYING.txt), authors in
+  [licenses/parted-AUTHORS.txt](licenses/parted-AUTHORS.txt) and
+  [licenses/fatresize-AUTHORS.txt](licenses/fatresize-AUTHORS.txt).
+  Runtime linked into it: as for the HFS+ tools above.

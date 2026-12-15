@@ -405,7 +405,8 @@ fn run_windows(
 /// Windows: a bundled tool gets exactly one device argument, one
 /// partition of this disk as `\\.\PhysicalDriveN@start+length` with the
 /// start and length Windows lists for it (the tools' layer never goes
-/// outside that range); only the HFS+ tools and e2fsprogs run there.
+/// outside that range); only the HFS+ tools, e2fsprogs and fatresize run
+/// there.
 fn check_windows_bundled(tool: FsTool, cmd: &ToolCommand, disk: &Disk) -> Result<(), ToolError> {
     use fusabit_core::commands::windows::{disk_number, parse_device_arg};
     let refuse = |why: String| Err(ToolError::Refused(why));
@@ -839,6 +840,32 @@ mod tests {
         assert!(check(&tool(FsTool::NewfsHfs, true, &["-v", &dev, &dev]), &d, DEV).is_err());
         assert!(check(&tool(FsTool::Mkntfs, true, &[&dev]), &d, DEV).is_err());
         assert!(check(&tool(FsTool::NewfsHfs, true, &["-N", &dev]), &d, DEV).is_err());
+        // fatresize: only the file system on that one partition; never
+        // its partition-table mode (-n), never another range.
+        d.partitions[0].fs = fusabit_core::FsKind::Fat32;
+        let size = (1u64 << 27).to_string();
+        check(
+            &tool(FsTool::Fatresize, true, &["-f", "-s", &size, &dev]),
+            &d,
+            DEV,
+        )
+        .unwrap();
+        assert!(check(
+            &tool(
+                FsTool::Fatresize,
+                true,
+                &["-f", "-n", "1", "-s", &size, &dev]
+            ),
+            &d,
+            DEV
+        )
+        .is_err());
+        assert!(check(
+            &tool(FsTool::Fatresize, true, &["-f", "-s", &size, &longer]),
+            &d,
+            DEV
+        )
+        .is_err());
     }
 
     #[test]

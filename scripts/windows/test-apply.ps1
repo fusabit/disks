@@ -33,8 +33,9 @@ with what was asked:
      other changes are refused, the move is resumed (file unchanged);
      a second interrupted move (HFS+) is discarded
  10. FAT32 and exFAT with test files: FAT32 moved right (interrupted,
-     resumed) and back, exFAT moved left; files unchanged, chkdsk clean;
-     resizing FAT32 refused
+     resumed) and back, exFAT moved left; FAT32 shrunk, grown and shrunk
+     again (bundled fatresize), too small refused; files unchanged,
+     chkdsk clean
  11. ext4 (bundled e2fsprogs) with a 20 MB test file (put and read with
      debugfs): create, rename, grow, shrink, move right (interrupted,
      resumed), move left while growing, repair; format exFAT as ext3;
@@ -76,7 +77,7 @@ if (-not (Test-Path -LiteralPath $Helper)) {
 
 $Debugfs = Join-Path $RepoRoot 'target\test-tools\bin\debugfs.exe'
 $E2label = Join-Path $RepoRoot 'target\fs-tools\bin\e2label.exe'
-foreach ($t in $Debugfs, $E2label, (Join-Path $RepoRoot 'target\fs-tools\bin\mke2fs.exe')) {
+foreach ($t in $Debugfs, $E2label, (Join-Path $RepoRoot 'target\fs-tools\bin\mke2fs.exe'), (Join-Path $RepoRoot 'target\fs-tools\bin\fatresize.exe')) {
     if (-not (Test-Path -LiteralPath $t)) {
         Stop-WithError "$t is missing: run scripts\windows\build-fs-tools.ps1 -TestTools"
     }
@@ -594,8 +595,19 @@ try {
     $p = Part $Base
     Expect ($p -and (FsSoon $p) -eq 'FAT32') "FAT32 back at its start"
     Expect (Same (Hash-Of $p 'fat.bin') $fatHash) "the FAT32 test file is unchanged"
+    # FAT32 resize with the bundled fatresize (chkdsk before and after).
     $r = Invoke-Helper @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $Base; size = 200 * $MiB })
-    Expect ($r.Code -eq 2) "resizing FAT32 is refused (moves only on Windows; exit $($r.Code))"
+    Expect ($r.Code -eq 2) "shrinking FAT32 below its smallest size is refused (exit $($r.Code))"
+    foreach ($step in @(@('10d. Shrink FAT32 to 280 MiB', 280), @('10e. Grow FAT32 to 340 MiB', 340), @('10f. Shrink FAT32 back to 300 MiB', 300))) {
+        $p = Part $Base
+        $null = Apply $step[0] @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $Base; size = $step[1] * $MiB })
+        $p = Part $Base
+        $v = Vol $p
+        Expect ($p -and $p.Size -eq $step[1] * $MiB -and (FsSoon $p) -eq 'FAT32') "FAT32 is $($step[1]) MiB ($($p.Size))"
+        Expect ($v -and $v.Size -gt ($step[1] - 4) * $MiB -and $v.Size -le $step[1] * $MiB) "the file system fills it ($($v.Size))"
+        Expect (Same (Hash-Of $p 'fat.bin') $fatHash) "the FAT32 test file is unchanged"
+        Expect ((CheckOf $p) -eq 'ok') "chkdsk of the resized FAT32: clean"
+    }
 
     # ---------------------------------------------------------------- 11
     $ExtAt = $Base + 500 * $MiB

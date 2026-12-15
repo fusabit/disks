@@ -244,10 +244,15 @@ fn run(args: &[String], invoker: u32, log: &mut Log) -> u8 {
         fusabit_disk_io::winguard::recover(&fusabit_helper::execute::guard_dir());
         fusabit_disk_io::winletter::sweep_mount_folders();
     }
-    let inv = match discover() {
+    #[allow(unused_mut)]
+    let mut inv = match discover() {
         Ok(i) => i,
         Err(e) => return refuse(log, format!("Could not scan the disks: {e}")),
     };
+    // Windows: FAT's real resize limits on the disks the request names,
+    // so the queue is planned against them.
+    #[cfg(windows)]
+    fusabit_disk_io::winprobe::enrich_fat(&mut inv, &req.disks);
 
     // Interrupted moves: kept on this Mac (root: for physical disks; the
     // user: for disk images), never on the disk being changed.

@@ -85,6 +85,28 @@ pub fn enrich_windows_disks(inv: &mut Inventory, disks: &[String]) {
     enrich_where(inv, |d| disks.iter().any(|id| id == &d.id));
 }
 
+/// FAT16/FAT32 on the named disks (those a request changes): the real
+/// resize limits from each boot sector and FAT (`raw::fat_limits_at`), in
+/// place of what the scan estimated from Windows' figures. Read-only;
+/// needs administrator rights (without them nothing changes). Only these
+/// disks: a large FAT is megabytes to read.
+pub fn enrich_fat(inv: &mut Inventory, disks: &[String]) {
+    for d in inv.disks.iter_mut().filter(|d| disks.contains(&d.id)) {
+        for i in 0..d.partitions.len() {
+            let p = &d.partitions[i];
+            if !matches!(p.fs, FsKind::Fat16 | FsKind::Fat32) || p.locked.is_some() {
+                continue;
+            }
+            let (Some(start), size) = (p.offset, p.size) else {
+                continue;
+            };
+            if let Some(l) = crate::raw::fat_limits_at(d, start, size) {
+                d.partitions[i].resize_limits = Some(l);
+            }
+        }
+    }
+}
+
 fn enrich_where(inv: &mut Inventory, wanted: impl Fn(&Disk) -> bool) {
     for d in inv.disks.iter_mut().filter(|d| wanted(d)) {
         let block = crate::raw::block(d);

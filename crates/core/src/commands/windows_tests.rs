@@ -643,17 +643,14 @@ fn apfs_on_windows_can_only_be_deleted() {
     assert!(!s.format && !s.rename && !s.resize && !s.move_ && !s.check && !s.mount);
 }
 
-/// FAT16, FAT32 and exFAT move at their size on Windows: chkdsk (scan)
-/// before and after our verified copy, which sets FAT's hidden sectors
-/// and exFAT's partition offset; any other size is refused.
+/// exFAT moves at its size on Windows: chkdsk (scan) before and after our
+/// verified copy, which sets its partition offset; any other size is
+/// refused.
 #[test]
-fn fat_and_exfat_move_at_their_size_with_chkdsk_before_and_after() {
+fn exfat_moves_at_its_size_with_chkdsk_before_and_after() {
     let to = FREE_AT;
-    for (fs, tag) in [
-        (FsKind::Exfat, "exfat"),
-        (FsKind::Fat32, "fat"),
-        (FsKind::Fat16, "fat"),
-    ] {
+    let (fs, tag) = (FsKind::Exfat, "exfat");
+    {
         let mut d = disk(PartitionScheme::Gpt);
         d.partitions[1].fs = fs;
         let c = commands(d.clone(), resize(2, 300 * MIB, Some(to)));
@@ -700,7 +697,6 @@ fn interrupted_fat_exfat_and_hfs_moves_resume_and_are_checked() {
             "exfat",
             format!("windows-storage scan 7 {to}"),
         ),
-        (FsKind::Fat32, "fat", format!("windows-storage scan 7 {to}")),
         (
             FsKind::HfsPlus,
             "-",
@@ -743,6 +739,146 @@ fn interrupted_fat_exfat_and_hfs_moves_resume_and_are_checked() {
         )
         .is_err());
     }
+}
+
+fn with_fat(fs: FsKind, cluster: u64) -> Disk {
+    let mut d = disk(PartitionScheme::Gpt);
+    d.partitions[1].fs = fs;
+    let info = crate::probe::FatInfo {
+        kind: fs,
+        cluster_size: cluster,
+        size: 300 * MIB,
+        sector_size: 512,
+        reserved_sectors: if fs == FsKind::Fat32 { 32 } else { 1 },
+        fats: 2,
+        root_entries: if fs == FsKind::Fat32 { 0 } else { 512 },
+    };
+    d.partitions[1].resize_limits = crate::probe::fat_limits(&info, 20 * MIB);
+    d
+}
+
+/// FAT16 and FAT32 resize on Windows with the bundled fatresize, like on
+/// the Mac: chkdsk without changes (scan) first; shrink: the file system,
+/// then the entry; grow: the entry, then the file system; chkdsk again
+/// at the end. Never the partition table through fatresize.
+#[test]
+fn fat_resizes_with_fatresize_checked_before_and_after() {
+    let dev = |len: u64| format!(r"'\\.\PhysicalDrive7@{EXFAT_AT}+{len}'");
+    for (fs, cluster) in [(FsKind::Fat32, 4096), (FsKind::Fat16, 8192)] {
+        let d = with_fat(fs, cluster);
+        let shrink = commands(d.clone(), resize(2, 280 * MIB, None));
+        assert_eq!(
+            shrink,
+            vec![
+                format!("windows-storage scan 7 {EXFAT_AT}"),
+                format!("fatresize -f -s {} {}", 280 * MIB, dev(300 * MIB)),
+                format!(
+                    "fusabit-write-table edit {DISK} GPT {EXFAT_AT} {} -",
+                    280 * MIB
+                ),
+                format!("windows-storage scan 7 {EXFAT_AT}"),
+            ],
+            "{fs:?}"
+        );
+        let grow = commands(d.clone(), resize(2, 400 * MIB, None));
+        assert_eq!(
+            grow,
+            vec![
+                format!("windows-storage scan 7 {EXFAT_AT}"),
+                format!(
+                    "fusabit-write-table edit {DISK} GPT {EXFAT_AT} {} -",
+                    400 * MIB
+                ),
+                format!("fatresize -f -s {} {}", 400 * MIB, dev(400 * MIB)),
+                format!("windows-storage scan 7 {EXFAT_AT}"),
+            ],
+            "{fs:?}"
+        );
+        assert!(grow.iter().chain(&shrink).all(|c| !c.contains(" -n ")));
+        let info = run(d, &[]).previews[0]
+            .resize
+            .iter()
+            .find(|r| r.partition == "Harddisk7Partition2")
+            .unwrap()
+            .clone();
+        assert!(info.supports.resize && info.supports.move_, "{fs:?}");
+        assert_eq!(
+            info.size_action,
+            Some(crate::supported::SizeAction::ResizeMove)
+        );
+        assert!(info.size_reason.is_none(), "{fs:?}");
+    }
+}
+
+/// A FAT move on Windows: checked, shrunk first, our verified copy (hidden
+/// sectors set to the new start), checked again, grown last.
+#[test]
+fn fat_moves_and_resizes_like_on_the_mac() {
+    let to = FREE_AT;
+    let d = with_fat(FsKind::Fat32, 4096);
+    assert_eq!(
+        commands(d.clone(), resize(2, 300 * MIB, Some(to))),
+        vec![
+            format!("windows-storage scan 7 {EXFAT_AT}"),
+            format!(
+                "fusabit-write-table move {DISK} GPT {EXFAT_AT} {to} {} fat",
+                300 * MIB
+            ),
+            format!("windows-storage scan 7 {to}"),
+        ]
+    );
+    assert_eq!(
+        commands(d.clone(), resize(2, 400 * MIB, Some(to))),
+        vec![
+            format!("windows-storage scan 7 {EXFAT_AT}"),
+            format!(
+                "fusabit-write-table move {DISK} GPT {EXFAT_AT} {to} {} fat",
+                300 * MIB
+            ),
+            format!("windows-storage scan 7 {to}"),
+            format!("fusabit-write-table edit {DISK} GPT {to} {} -", 400 * MIB),
+            format!(
+                r"fatresize -f -s {} '\\.\PhysicalDrive7@{to}+{}'",
+                400 * MIB,
+                400 * MIB
+            ),
+            format!("windows-storage scan 7 {to}"),
+        ]
+    );
+    // An interrupted move that also grew: resumed, checked, grown, checked.
+    let cmds = crate::commands::resume_move(
+        &d,
+        &crate::ops::current_layout(&d),
+        EXFAT_AT,
+        to,
+        300 * MIB,
+        400 * MIB,
+        FsKind::Fat32,
+    )
+    .unwrap();
+    let shown: Vec<String> = cmds.iter().map(ToolCommand::display).collect();
+    assert_eq!(shown.len(), 5, "{shown:?}");
+    assert!(shown[1] == format!("windows-storage scan 7 {to}"));
+    assert!(shown[3].starts_with("fatresize -f -s "));
+}
+
+/// A FAT32 with 512-byte clusters (fatresize can't resize it) only moves,
+/// as on the Mac; a size change is refused with the reason.
+#[test]
+fn fat_with_tiny_clusters_only_moves_on_windows() {
+    let d = with_fat(FsKind::Fat32, 512);
+    let e = run(d.clone(), &[resize(2, 280 * MIB, None)])
+        .error
+        .unwrap()
+        .message;
+    assert!(e.contains("clusters"), "{e}");
+    let info = run(d, &[]).previews[0]
+        .resize
+        .iter()
+        .find(|r| r.partition == "Harddisk7Partition2")
+        .unwrap()
+        .clone();
+    assert_eq!(info.size_action, Some(crate::supported::SizeAction::Move));
 }
 
 /// FAT32 over 32 GB, which Windows refuses: our own formatter on exactly

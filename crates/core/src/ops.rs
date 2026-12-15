@@ -896,8 +896,8 @@ pub fn safe_minimum(os_minimum: u64) -> u64 {
 }
 
 /// Why a partition with this file system can't be resized, if it can't.
-/// Windows resizes NTFS (`Resize-Partition`) and ext2/3/4 (the bundled
-/// resize2fs).
+/// Windows resizes NTFS (`Resize-Partition`), ext2/3/4 (the bundled
+/// resize2fs) and FAT16/FAT32 (the bundled fatresize).
 fn resize_unsupported(d: &Disk, fs: FsKind) -> Option<String> {
     if d.is_windows() && fs == FsKind::HfsPlus {
         return Some(crate::commands::windows::HFS_FIXED_SIZE.into());
@@ -905,11 +905,17 @@ fn resize_unsupported(d: &Disk, fs: FsKind) -> Option<String> {
     if d.is_windows()
         && !matches!(
             fs,
-            FsKind::Ntfs | FsKind::Exfat | FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4
+            FsKind::Ntfs
+                | FsKind::Exfat
+                | FsKind::Ext2
+                | FsKind::Ext3
+                | FsKind::Ext4
+                | FsKind::Fat16
+                | FsKind::Fat32
         )
     {
         return Some(format!(
-            "{} partitions can't be resized on Windows yet: only NTFS and ext2/3/4 can.",
+            "{} partitions can't be resized on Windows yet: only NTFS, ext2/3/4, FAT16 and FAT32 can.",
             fs.label()
         ));
     }
@@ -940,7 +946,12 @@ fn move_unsupported(d: &Disk, sim: &DiskPreview, id: &str, fs: FsKind) -> Option
     if d.is_windows()
         && !matches!(
             fs,
-            FsKind::Ntfs | FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4
+            FsKind::Ntfs
+                | FsKind::Ext2
+                | FsKind::Ext3
+                | FsKind::Ext4
+                | FsKind::Fat16
+                | FsKind::Fat32
         )
         && crate::commands::windows::moves_at_its_size(fs).is_none()
     {
@@ -1085,7 +1096,7 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
     };
     // exFAT can't be resized, but it can be moved at the same size; so
     // can FAT with clusters fatresize can't handle.
-    // HFS+ and FAT on Windows move only too (no tool there resizes them).
+    // HFS+ on Windows moves only too (no tool there resizes it).
     let fixed = p.fs == FsKind::Exfat
         || (d.is_windows() && crate::commands::windows::moves_at_its_size(p.fs).is_some())
         || known.is_some_and(|l| l.move_only);

@@ -32,7 +32,13 @@
       "../../third-party/licenses/e2fsprogs-libuuid-COPYING.txt": "third-party/licenses/e2fsprogs-libuuid-COPYING.txt",
       "../../third-party/licenses/e2fsprogs-libet-MIT.txt": "third-party/licenses/e2fsprogs-libet-MIT.txt",
       "../../third-party/licenses/ntfs-3g-COPYING.LIB.txt": "third-party/licenses/ntfs-3g-COPYING.LIB.txt",
-      "../../third-party/patches/e2fsprogs-1.47.4-windows.patch": "third-party/patches/e2fsprogs-1.47.4-windows.patch"
+      "../../third-party/patches/e2fsprogs-1.47.4-windows.patch": "third-party/patches/e2fsprogs-1.47.4-windows.patch",
+      "../../target/fs-tools/bin/fatresize.exe": "fs-tools/fatresize.exe",
+      "../../third-party/licenses/parted-COPYING.txt": "third-party/licenses/parted-COPYING.txt",
+      "../../third-party/licenses/parted-AUTHORS.txt": "third-party/licenses/parted-AUTHORS.txt",
+      "../../third-party/licenses/fatresize-AUTHORS.txt": "third-party/licenses/fatresize-AUTHORS.txt",
+      "../../third-party/patches/parted-3.6-windows.patch": "third-party/patches/parted-3.6-windows.patch",
+      "../../third-party/patches/fatresize-1.1.0-fs-only.patch": "third-party/patches/fatresize-1.1.0-fs-only.patch"
     },
     "windows": {
       "webviewInstallMode": { "type": "embedBootstrapper" },

@@ -6,6 +6,8 @@
 #   target\fs-tools\bin\fsck_hfs.exe    HFS+ check (-n) and repair (-y)
 #   target\fs-tools\bin\mke2fs.exe, e2fsck.exe, resize2fs.exe, tune2fs.exe,
 #       e2label.exe                     ext2/3/4 (e2fsprogs 1.47.4)
+#   target\fs-tools\bin\fatresize.exe   FAT16/FAT32 resize (fatresize 1.1.0
+#                                       with GNU parted 3.6's libparted)
 #
 # Source: Apple's diskdev_cmds 540.1 as Debian's hfsprogs ships it
 # (ported to Linux, "540.1.linux3"), with our Windows layers:
@@ -16,8 +18,11 @@
 # third-party\patches\e2fsprogs-1.47.4-windows.patch and
 # third-party\windows\e2fs\ (its POSIX I/O on the same device layer),
 # configured and made by e2fs\build-e2fsprogs.sh through Git for Windows'
-# sh. Compiler: llvm-mingw (clang, mingw-w64, UCRT), downloaded once into
-# target\toolchains\.
+# sh. GNU parted 3.6 and fatresize 1.1.0 (the Mac's pinned archives) with
+# third-party\patches\parted-3.6-windows.patch, fatresize-1.1.0-fs-only.patch
+# and third-party\windows\parted\ (a libparted device backend on the same
+# device layer), made by parted\build-fatresize.sh. Compiler: llvm-mingw
+# (clang, mingw-w64, UCRT), downloaded once into target\toolchains\.
 #
 # Needs no administrator rights and touches no disk. Run from the
 # repository root:
@@ -62,6 +67,17 @@ $E2fs = @{
     Name = 'e2fsprogs-1.47.4'
     Url = 'https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.gz'
     Sha256 = 'da274408bebbfd13a5a2fc3cfc66e3ffff17c48534673aa67f88d49b99123b96'
+}
+# The same pinned sources as the Mac build (scripts/build-fs-tools.sh).
+$Parted = @{
+    Name = 'parted-3.6'
+    Url = 'https://ftp.gnu.org/gnu/parted/parted-3.6.tar.xz'
+    Sha256 = '3b43dbe33cca0f9a18601ebab56b7852b128ec1a3df3a9b30ccde5e73359e612'
+}
+$Fatresize = @{
+    Name = 'fatresize-1.1.0'
+    Url = 'https://github.com/ya-mouse/fatresize/archive/refs/tags/v1.1.0.tar.gz'
+    Sha256 = '9232bc354b6c49a9e695e071bfd2d62ec79cdf4bc84928fcf1967fa39b75c33e'
 }
 
 $Tar = Join-Path $env:SystemRoot 'System32\tar.exe'
@@ -211,6 +227,43 @@ try {
     $env:PATH = $savedPath
 }
 
+# fatresize with GNU parted's libparted: unpacked fresh, patched,
+# configured and made with Git's sh (parted\build-fatresize.sh).
+$ptxz = Get-Pinned $Parted 'parted-3.6.tar.xz'
+$frtgz = Get-Pinned $Fatresize 'fatresize-1.1.0.tar.gz'
+foreach ($a in @($ptxz, $frtgz)) {
+    & $Tar -xf $a -C $Work
+    if ($LASTEXITCODE -ne 0) { throw "could not unpack $a" }
+}
+$PartedSrc = Join-Path $Work $Parted.Name
+$FrSrc = Join-Path $Work $Fatresize.Name
+# git apply needs the patches byte for byte (LF), whatever the checkout's
+# line endings are: applied from LF copies.
+function Invoke-PatchLf([string]$Dir, [string]$Patch) {
+    $text = [IO.File]::ReadAllText($Patch) -replace "`r`n", "`n"
+    $copy = Join-Path $Work ([IO.Path]::GetFileName($Patch))
+    [IO.File]::WriteAllText($copy, $text, (New-Object Text.UTF8Encoding $false))
+    $env:GIT_CEILING_DIRECTORIES = $Work
+    & git -C $Dir apply --whitespace=nowarn $copy
+    $code = $LASTEXITCODE
+    Remove-Item Env:GIT_CEILING_DIRECTORIES
+    if ($code -ne 0) { throw "could not apply $Patch" }
+}
+Invoke-PatchLf $PartedSrc (Join-Path $Root 'third-party\patches\parted-3.6-windows.patch')
+Invoke-PatchLf $FrSrc (Join-Path $Root 'third-party\patches\fatresize-1.1.0-fs-only.patch')
+if (-not (Select-String -Quiet -SimpleMatch 'ped_windows_arch' (Join-Path $PartedSrc 'libparted\architecture.c'))) {
+    throw 'parted-3.6-windows.patch was not applied'
+}
+$env:PATH = (Join-Path $gitRoot 'usr\bin') + ';' + $env:PATH
+try {
+    & $sh (ConvertTo-Slash (Join-Path $Shared 'parted\build-fatresize.sh')) (ConvertTo-Msys $PartedSrc) `
+        (ConvertTo-Msys $FrSrc) (ConvertTo-Msys (Join-Path $tc 'bin')) (ConvertTo-Slash $Shared) `
+        (ConvertTo-Slash $Bin) $shShort (ConvertTo-Msys $shim)
+    if ($LASTEXITCODE -ne 0) { throw 'the fatresize build failed' }
+} finally {
+    $env:PATH = $savedPath
+}
+
 # The shared device layer, tested on a scratch file (never a disk):
 # random reads and writes through its cache must match a copy in memory,
 # nothing outside the range may change, an unclosed write survives exit.
@@ -225,7 +278,8 @@ Remove-Item -Force $testImg
 
 # Only Windows' own DLLs.
 $allowed = '^(kernel32|bcrypt|advapi32|ntdll|api-ms-win-crt-[a-z0-9-]+|ucrtbase)\.dll$'
-$Tools = 'newfs_hfs.exe', 'fsck_hfs.exe', 'mke2fs.exe', 'e2fsck.exe', 'resize2fs.exe', 'tune2fs.exe', 'e2label.exe'
+$Tools = 'newfs_hfs.exe', 'fsck_hfs.exe', 'mke2fs.exe', 'e2fsck.exe', 'resize2fs.exe', 'tune2fs.exe', 'e2label.exe',
+    'fatresize.exe'
 foreach ($exe in $Tools) {
     $path = Join-Path $Bin $exe
     $dlls = & $Objdump -p $path | Select-String 'DLL Name: (.+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() }
@@ -298,4 +352,40 @@ foreach ($range in @(@(0, 1MB), @(65MB, 80MB))) {
     }
 }
 Remove-Item -Force $e2img
-Write-Host 'Done. Licences: third-party\NOTICES.md (APSL 2.0, BlocksRuntime MIT, e2fsprogs GPL-2.0 with LGPL/BSD/MIT libraries).'
+
+# fatresize on a scratch file given like a partition: a FAT32 made by our
+# own formatter (crates\core\examples\fat32_image.rs) is shrunk, read,
+# grown back and read again; it keeps its hidden sectors, and every byte
+# outside the range stays as it was.
+$cargo = (Get-Command cargo.exe -ErrorAction SilentlyContinue)
+if (-not $cargo) { throw 'cargo is needed for the fatresize test (it makes the FAT32 image)' }
+& $cargo.Source build --quiet -p fusabit-core --example fat32_image --manifest-path (Join-Path $Root 'Cargo.toml')
+if ($LASTEXITCODE -ne 0) { throw 'could not build the fat32_image example' }
+$fatImg = Join-Path $Work 'fat-test.img'
+$fs = [IO.File]::Create($fatImg)
+for ($i = 0; $i -lt 320; $i++) { $fs.Write($mark, 0, $mark.Length) }
+$fs.Close()
+$fatLen = 300MB
+& (Join-Path $Target 'debug\examples\fat32_image.exe') $fatImg 1048576 $fatLen
+if ($LASTEXITCODE -ne 0) { throw 'could not make the FAT32 test image' }
+$frDev = "$fatImg@1048576+$fatLen"
+function Get-FatSize([string]$Dev) {
+    $out = Invoke-E2 'fatresize.exe' @('-i', $Dev)
+    if ($out -notmatch 'FAT: fat32' -or $out -notmatch 'Cur size: (\d+)') { throw "fatresize -i did not read the FAT32: $out" }
+    [uint64]$Matches[1]
+}
+if ((Get-FatSize $frDev) -ne $fatLen) { throw 'the FAT32 test image has the wrong size' }
+Invoke-E2 'fatresize.exe' @('-f', '-s', "$(280MB)", $frDev) | Out-Null
+if ((Get-FatSize "$fatImg@1048576+$(280MB)") -ne 280MB) { throw 'fatresize did not shrink the FAT32 to 280 MB' }
+Invoke-E2 'fatresize.exe' @('-f', '-s', "$fatLen", $frDev) | Out-Null
+if ((Get-FatSize $frDev) -ne $fatLen) { throw 'fatresize did not grow the FAT32 back to 300 MB' }
+$bytes = [IO.File]::ReadAllBytes($fatImg)
+if ([BitConverter]::ToUInt32($bytes, 1048576 + 28) -ne 2048) { throw 'fatresize changed the hidden sectors' }
+if ([BitConverter]::ToUInt32($bytes, 1048576 + 32) -ne $fatLen / 512) { throw 'the boot sector does not give the new size' }
+foreach ($range in @(@(0, 1MB), @(301MB, 320MB))) {
+    for ($i = $range[0]; $i -lt $range[1]; $i += 4096) {
+        if ($bytes[$i] -ne 0xAA -or $bytes[$i + 4095] -ne 0xAA) { throw "fatresize wrote outside its range at $i" }
+    }
+}
+Remove-Item -Force $fatImg
+Write-Host 'Done. Licences: third-party\NOTICES.md (APSL 2.0, BlocksRuntime MIT, e2fsprogs GPL-2.0 with LGPL/BSD/MIT libraries, fatresize and GNU parted GPL-3.0).'

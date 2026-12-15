@@ -1312,6 +1312,35 @@ pub fn has_files_at(disk: &Disk, start: u64, size: u64) -> Option<bool> {
     fusabit_core::alloc::has_files(&mut rd)
 }
 
+/// Windows: a FAT16/FAT32 file system's real resize limits
+/// (`fusabit_core::probe::fat_limits`): its type and clusters from its boot
+/// sector, the space in use from its FAT (`fusabit_core::alloc`), read
+/// from the whole disk inside the partition at `start` (`size` bytes).
+/// `None`: not FAT16/FAT32, or unreadable (needs administrator rights).
+/// Read-only.
+#[cfg(windows)]
+pub fn fat_limits_at(disk: &Disk, start: u64, size: u64) -> Option<fusabit_core::ResizeLimits> {
+    let b = block(disk);
+    let end = start.checked_add(size)?;
+    if start % b != 0 || end > disk.size || size < b {
+        return None;
+    }
+    let f = crate::win::open_disk_read(disk).ok()?;
+    same_device(device_geometry(&f), disk).ok()?;
+    let len = size / b * b;
+    let mut rd = area_reader(&f, start, len, b);
+    let info = fusabit_core::probe::parse_fat(&rd(0, 512).ok()?)?;
+    if !matches!(
+        info.kind,
+        fusabit_core::FsKind::Fat16 | fusabit_core::FsKind::Fat32
+    ) {
+        return None;
+    }
+    let (_, ranges) = fusabit_core::alloc::used_ranges(len, &mut rd).ok()?;
+    let used: u64 = ranges.iter().map(|(a, z)| z.saturating_sub(*a)).sum();
+    fusabit_core::probe::fat_limits(&info, used.min(size))
+}
+
 /// Reads the first block of a whole disk (where the MBR lives), read-only,
 /// for the partition-table structure check. Never writes.
 pub fn read_first_block(disk: &Disk) -> std::io::Result<Vec<u8>> {

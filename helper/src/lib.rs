@@ -102,6 +102,8 @@ pub fn discover_disks(disks: &[String], detail: Detail) -> Result<Inventory, Str
     let mut inv = fusabit_platform::windows::discover().map_err(|e| e.to_string())?;
     if detail == Detail::Full {
         fusabit_disk_io::winprobe::enrich_windows(&mut inv);
+        // Before a resize: FAT's real limits.
+        fusabit_disk_io::winprobe::enrich_fat(&mut inv, disks);
     } else {
         fusabit_disk_io::winprobe::enrich_windows_disks(&mut inv, disks);
     }
