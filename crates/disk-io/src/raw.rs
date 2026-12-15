@@ -813,9 +813,17 @@ fn table_id(sector0: &[u8], sector1: &[u8], scheme: &str) -> [u8; 16] {
 /// so a chunk the record calls done is really on the disk. Disks that
 /// don't support it are not asked again; a disk that went away fails the
 /// read-back right after.
+///
+/// Windows: the disk is opened write-through, which reaches the device but
+/// not past its own write cache (a USB stick set to "Better performance",
+/// or any disk with write caching on). FlushFileBuffers on the disk's
+/// handle sends it SYNCHRONIZE CACHE, so the read-back that follows
+/// compares what is on the medium.
 #[cfg(windows)]
-fn flush_device(_f: &File) {
-    // `sync_all` (FlushFileBuffers) asks the disk to write its cache.
+fn flush_device(f: &File) {
+    if let Err(e) = f.sync_all() {
+        eprintln!("fusabit-helper: the disk did not confirm its cache was written: {e}");
+    }
 }
 
 #[cfg(unix)]

@@ -46,6 +46,10 @@ pub struct Saved {
     /// Automount was on, and this guard turned it off.
     pub automount_off: bool,
     pub paths: Vec<SavedPaths>,
+    /// Policy bits this guard set (removable media: no AutoPlay for
+    /// removable drives while the run lasts).
+    #[serde(default)]
+    pub policies: Vec<crate::winpolicy::Bits>,
 }
 
 /// A volume's drive letters and mount folders before the run.
@@ -286,6 +290,44 @@ fn put_back(saved: &Saved) {
             eprintln!("fusabit-helper: could not turn automount on again: {e}");
         }
     }
+    for n in undo_policies(saved) {
+        eprintln!("fusabit-helper: {n}");
+    }
+}
+
+/// Takes away the policy bits the guard set.
+fn undo_policies(saved: &Saved) -> Vec<String> {
+    let mut notes = Vec::new();
+    for b in saved.policies.iter().rev() {
+        let absent = crate::winpolicy::absent_value(&b.name);
+        if let Err(e) = crate::winpolicy::undo(b, absent) {
+            notes.push(format!("The {} policy could not be put back: {e}", b.name));
+        }
+    }
+    notes
+}
+
+/// On removable media Windows may give a new volume a drive letter even
+/// with automount off, and Explorer would offer AutoPlay ("You need to
+/// format the disk") for a partition half made: removable drives get no
+/// AutoPlay while the run lasts (only the bit we add, taken away at the
+/// end).
+fn removable_policies(n: u32) -> Vec<crate::winpolicy::Bits> {
+    if !win::removable_media(n).unwrap_or(false) {
+        return Vec::new();
+    }
+    let name = crate::winpolicy::NO_DRIVE_TYPE_AUTORUN;
+    match crate::winpolicy::plan(
+        name,
+        crate::winpolicy::REMOVABLE_TYPE,
+        crate::winpolicy::absent_value(name),
+    ) {
+        Ok(b) => vec![b],
+        Err(e) => {
+            eprintln!("fusabit-helper: could not read the {name} policy: {e}");
+            Vec::new()
+        }
+    }
 }
 
 /// At the helper's start: puts back what a guard of an earlier run that
@@ -330,9 +372,15 @@ impl Guard {
                 })
                 .filter(|s| !s.paths.is_empty())
                 .collect(),
+            policies: removable_policies(n),
         };
         // The record first: whatever happens next can be put back.
         write_marker(&marker, &saved).map_err(|e| format!("{}: {e}", marker.display()))?;
+        for b in &saved.policies {
+            if let Err(e) = crate::winpolicy::apply(b, crate::winpolicy::absent_value(&b.name)) {
+                eprintln!("fusabit-helper: could not turn AutoPlay off for removable drives: {e}");
+            }
+        }
         if auto {
             if let Err(e) = set_automount(false) {
                 let _ = std::fs::remove_file(&marker);
@@ -440,6 +488,7 @@ impl Guard {
                 notes.push(format!("Automount could not be turned on again: {e}"));
             }
         }
+        notes.extend(undo_policies(&s.saved));
         s.done = true;
         let _ = std::fs::remove_file(&self.marker);
         notes
@@ -500,6 +549,7 @@ mod tests {
         let saved = Saved {
             disk: 7,
             automount_off: false,
+            policies: Vec::new(),
             paths: vec![SavedPaths {
                 start: 1 << 20,
                 // No such volume: putting back does nothing.
@@ -517,6 +567,14 @@ mod tests {
             "recovered records are removed"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record from before policies were kept still reads.
+    #[test]
+    fn older_records_read() {
+        let old = r#"{"disk":3,"automountOff":true,"paths":[]}"#;
+        let s: Saved = serde_json::from_str(old).unwrap();
+        assert!(s.automount_off && s.policies.is_empty());
     }
 
     #[test]
