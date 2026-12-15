@@ -42,3 +42,7 @@ document.addEventListener("keydown", (e) => {
   }
 });
 document.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// Windows: tell the app the page is up (its window test waits for it;
+// macOS has no such command).
+if (inApp) void api.aboutReady().catch(() => undefined);

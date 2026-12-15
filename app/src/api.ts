@@ -49,6 +49,8 @@ export const api = {
   openLink: (which: "website" | "repository") => invoke<void>("open_link", { which }),
   /** Windows: the About window (on macOS the native menu opens it). */
   openAbout: () => invoke<void>("open_about"),
+  /** Windows: the About page has loaded (the app's window test waits for it). */
+  aboutReady: () => invoke<void>("about_ready"),
 };
 
 export interface Progress {

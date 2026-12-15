@@ -12,7 +12,7 @@
 //! No native menu: the UI draws its own menu bar inside the window
 //! (`app/src/menubar.ts`).
 //!
-//! The pure commands (`plan_operations`, `queue_add`, …) and the report
+//! The pure commands (`plan_operations`, `queue_add`, â€¦) and the report
 //! types are the same as in `macos.rs`; keep them in step.
 
 use std::collections::HashMap;
@@ -659,22 +659,71 @@ fn open_link(which: String) -> Result<(), String> {
 }
 
 /// The About window (the menu bar inside the window asks for it; on the
-/// Mac the native menu opens it).
+/// Mac the native menu opens it). `async`: a window made in a synchronous
+/// command deadlocks WebView2 on Windows (the window stayed white, could
+/// not be closed and outlived the app).
 #[tauri::command]
-fn open_about(app: tauri::AppHandle) {
+async fn open_about(app: tauri::AppHandle) {
+    show_about(&app);
+}
+
+/// Opens (or brings forward) the About window. Esc and Ctrl+W close it
+/// from a script that runs before the page's own, so they work even if
+/// the page fails to load; X and Alt+F4 are the native title bar's.
+fn show_about(app: &tauri::AppHandle) {
     use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
     if let Some(w) = app.get_webview_window("about") {
         let _ = w.set_focus();
         return;
     }
-    let _ = WebviewWindowBuilder::new(&app, "about", WebviewUrl::App("about.html".into()))
+    let built = WebviewWindowBuilder::new(app, "about", WebviewUrl::App("about.html".into()))
         .title("About Fusabit Disks")
         .inner_size(340.0, 400.0)
         .resizable(false)
         .minimizable(false)
         .maximizable(false)
+        .closable(true)
         .center()
+        .initialization_script(ABOUT_CLOSE_KEYS)
         .build();
+    if let Err(e) = built {
+        eprintln!("fusabit: the About window could not be opened: {e}");
+    }
+}
+
+/// Esc and Ctrl+W close the About window, without the page's own code.
+const ABOUT_CLOSE_KEYS: &str = r#"
+document.addEventListener("keydown", function (e) {
+  if (e.key === "Escape" || ((e.key === "w" || e.key === "W") && e.ctrlKey)) {
+    e.preventDefault();
+    var t = window.__TAURI_INTERNALS__;
+    if (t) t.invoke("close_about");
+  }
+}, true);
+"#;
+
+/// Closes the About window (its Esc and Ctrl+W).
+#[tauri::command]
+async fn close_about(app: tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window("about") {
+        let _ = w.destroy();
+    }
+}
+
+/// The About page has loaded (only `--window-test` waits for it).
+#[tauri::command]
+fn about_ready() {
+    ABOUT_READY.store(true, Ordering::SeqCst);
+}
+
+static ABOUT_READY: AtomicBool = AtomicBool::new(false);
+
+/// Whether closing this window quits the app: the main window does, and
+/// with it every other window (About) and a running helper is asked to
+/// stop after its current step. No window outlives the app.
+pub fn closing_quits(label: &str) -> bool {
+    label == "main"
 }
 
 /// No native menu on Windows: the menu bar inside the window (`menubar.ts`)
@@ -717,7 +766,7 @@ pub fn self_check() -> i32 {
     i32::from(!ok)
 }
 
-pub fn run() {
+fn builder() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
         .manage(AppState::default())
         .setup(|app| {
@@ -730,6 +779,18 @@ pub fn run() {
             });
             Ok(())
         })
+        .on_window_event(|window, event| {
+            use tauri::Manager;
+            if closing_quits(window.label())
+                && matches!(
+                    event,
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                )
+            {
+                helper_client::stop_running();
+                window.app_handle().exit(0);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             list_disks_quick,
             list_disks,
@@ -737,6 +798,8 @@ pub fn run() {
             app_info,
             open_link,
             open_about,
+            close_about,
+            about_ready,
             set_menu_state,
             plan_operations,
             queue_add,
@@ -754,6 +817,93 @@ pub fn run() {
             set_mounted,
             eject_disk,
         ])
+}
+
+pub fn run() {
+    builder()
         .run(tauri::generate_context!())
         .expect("error while running Fusabit Disks");
+}
+
+/// `fusabit-disks.exe --window-test`: the app starts as usual, opens the
+/// About window, waits for its page, closes it like its X button, opens it
+/// again, then closes the main window like its X button. The process must
+/// end by itself with exit code 0 (every window closed); a page that never
+/// loads, an About window that stays, or a process still running 20 s
+/// after the main window closed is a failure (exit 1, the reason on
+/// stderr). Touches no disk (scripts/windows/build-windows.ps1).
+pub fn window_test() -> i32 {
+    use std::time::{Duration, Instant};
+    use tauri::Manager;
+    fn fail(why: &str) -> ! {
+        eprintln!("window-test: FAIL: {why}");
+        std::process::exit(1)
+    }
+    fn main_window(h: &AppHandle) -> tauri::WebviewWindow {
+        h.get_webview_window("main").unwrap_or_else(|| fail("no main window"))
+    }
+    fn wait(what: &str, secs: u64, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while !done() {
+            if Instant::now() > end {
+                fail(what);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let app = builder()
+        .build(tauri::generate_context!())
+        .expect("error while building Fusabit Disks");
+    let handle = app.handle().clone();
+    std::thread::spawn(move || {
+        let h = &handle;
+        wait("the main window did not open", 30, || h.get_webview_window("main").is_some());
+        // The page's scripts need a moment after the window appears.
+        std::thread::sleep(Duration::from_secs(3));
+        for round in 1..=2 {
+            ABOUT_READY.store(false, Ordering::SeqCst);
+            // Through the command the menu bar calls, from the main page.
+            let _ = main_window(h).eval("window.__TAURI_INTERNALS__.invoke('open_about')");
+            wait("the About page did not load", 30, || ABOUT_READY.load(Ordering::SeqCst));
+            if round == 1 {
+                // Like its X button.
+                let w = h.get_webview_window("about").unwrap_or_else(|| fail("no About window"));
+                let _ = w.close();
+                wait("the About window did not close", 10, || {
+                    h.get_webview_window("about").is_none()
+                });
+            }
+        }
+        // The About window stays open; closing the main window must end
+        // everything.
+        let _ = main_window(h).close();
+        std::thread::sleep(Duration::from_secs(20));
+        fail("the app was still running 20 s after its main window closed");
+    });
+    app.run(|_, event| {
+        if let tauri::RunEvent::Exit = event {
+            eprintln!("window-test: ok");
+        }
+    });
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_main_window_quits_the_app() {
+        assert!(closing_quits("main"));
+        assert!(!closing_quits("about"));
+    }
+
+    #[test]
+    fn about_close_keys_need_no_page_code() {
+        // Runs before the page: Esc and Ctrl+W, through the app's own
+        // command, never the page's modules.
+        assert!(ABOUT_CLOSE_KEYS.contains("Escape"));
+        assert!(ABOUT_CLOSE_KEYS.contains("close_about"));
+        assert!(!ABOUT_CLOSE_KEYS.contains("import"));
+    }
 }

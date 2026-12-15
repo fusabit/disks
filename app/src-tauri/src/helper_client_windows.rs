@@ -122,6 +122,34 @@ fn user_sid() -> Result<String, String> {
 /// A new private folder for one request, removed when dropped.
 struct WorkDir(PathBuf);
 
+/// The private folder of the request the helper is running now, if any:
+/// quitting the app asks it to stop after its current step
+/// ([`stop_running`]).
+static RUNNING: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// The app is quitting: a running helper is asked to stop after the step
+/// it is on (never during one: a format, resize or move is never cut
+/// off), exactly like "Stop after this step". A read-only check ends on
+/// its own.
+pub fn stop_running() {
+    let dir = RUNNING.lock().map(|g| g.clone()).unwrap_or(None);
+    if let Some(dir) = dir {
+        if let Err(e) = File::create(dir.join("stop")) {
+            eprintln!("fusabit: could not tell the helper to stop: {e}");
+        }
+    }
+}
+
+/// Clears [`RUNNING`] when the run ends, however it ends.
+struct Running;
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Ok(mut g) = RUNNING.lock() {
+            *g = None;
+        }
+    }
+}
+
 impl WorkDir {
     fn new() -> Result<WorkDir, String> {
         let base = std::env::var_os("LOCALAPPDATA")
@@ -288,6 +316,10 @@ pub fn run(
         Ok(h) => h,
         Err(done) => return done,
     };
+    if let Ok(mut g) = RUNNING.lock() {
+        *g = Some(dir.0.clone());
+    }
+    let _running = Running;
 
     let mut reader = EventReader {
         path: events,

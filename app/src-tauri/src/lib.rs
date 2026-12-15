@@ -25,4 +25,4 @@ mod windows;
 #[cfg(not(windows))]
 pub use macos::{run, self_check};
 #[cfg(windows)]
-pub use windows::{run, self_check};
+pub use windows::{run, self_check, window_test};

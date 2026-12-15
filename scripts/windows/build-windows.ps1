@@ -12,6 +12,10 @@ release), then checks:
     outside the repository and started with an empty environment, finds
     them next to itself (`fusabit-disks.exe --self-check`; touches no
     disk).
+  - the windows close as they must (`fusabit-disks.exe --window-test`,
+    FUSABIT_IMAGES_ONLY=1, touches no disk): the About page loads, the
+    About window closes, and closing the main window ends the process
+    with the About window still open.
 Then prints the setup's path and SHA-256. Needs no administrator rights;
 nothing is installed.
 
@@ -133,6 +137,24 @@ try {
         $failed = $true
     }
 } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+# Windows: About loads and closes; closing the main window ends everything.
+$psi = New-Object Diagnostics.ProcessStartInfo $App, '--window-test'
+$psi.UseShellExecute = $false
+$psi.RedirectStandardError = $true
+$psi.EnvironmentVariables['FUSABIT_IMAGES_ONLY'] = '1'
+$p = [Diagnostics.Process]::Start($psi)
+$err = $p.StandardError.ReadToEndAsync()
+if (-not $p.WaitForExit(90000)) {
+    $p.Kill()
+    Write-Host "  FAIL  window test: the app did not end within 90 s" -ForegroundColor Red
+    $failed = $true
+} elseif ($p.ExitCode -eq 0 -and $err.Result -match 'window-test: ok') {
+    Write-Host "  ok    About loads and closes; closing the main window ends the app (window test)" -ForegroundColor Green
+} else {
+    Write-Host "  FAIL  window test exit $($p.ExitCode): $($err.Result.Trim())" -ForegroundColor Red
+    $failed = $true
+}
 
 $setup = Get-ChildItem (Join-Path $Release 'bundle\nsis') -Filter '*-setup.exe' |
     Sort-Object LastWriteTime | Select-Object -Last 1
