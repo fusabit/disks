@@ -483,7 +483,6 @@ fn check_win_storage(cmd: &ToolCommand, disk: &Disk) -> Result<(), ToolError> {
         ["format", _, start, fs, _, t] => {
             starts(start).is_some() && ["NTFS", "FAT32", "exFAT", "FAT"].contains(&fs) && types(t)
         }
-        ["settype", _, start, t] => starts(start).is_some() && types(t),
         ["resize", _, start, size] => {
             starts(start).is_some() && size.parse::<u64>().is_ok_and(|n| n > 0)
         }

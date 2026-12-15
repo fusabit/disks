@@ -185,7 +185,7 @@ fn size_of(d: &Disk, partition: &str) -> Result<u64, String> {
 /// arguments each takes after the verb. The first two arguments are
 /// always the disk number and the partition's start in bytes ("all" for
 /// `release` of every volume on the disk).
-pub const VERBS: [(&str, usize); 12] = [
+pub const VERBS: [(&str, usize); 11] = [
     // add <disk> <start> <size> <GPT type|MBR type>
     ("add", 4),
     // format <disk> <start> <NTFS|FAT32|exFAT|FAT> <label> <type>
@@ -208,8 +208,6 @@ pub const VERBS: [(&str, usize); 12] = [
     ("unmount", 2),
     // eject <disk> all: every volume released, then the disk detached
     ("eject", 2),
-    // settype <disk> <start> <GPT type|MBR type> (before a bundled format)
-    ("settype", 3),
 ];
 
 /// The disk number in `PhysicalDriveN`.
@@ -341,11 +339,7 @@ pub fn for_operation(
                 ]);
             }
             if our_fat32(*fs, len) {
-                return Ok(vec![
-                    add,
-                    fat32(id, mbr, start, len, &name),
-                    storage(id, false, &["scan", n, &s]),
-                ]);
+                return Ok(big_fat32(d, n, mbr, start, len, &name, vec![]));
             }
             let fs_name = format_name(*fs)
                 .ok_or_else(|| format!("{} can't be made on Windows.", fs.kind().label()))?;
@@ -397,13 +391,12 @@ pub fn for_operation(
             }
             let len = size_of(d, partition)?;
             if our_fat32(*fs, len) {
-                let len = len / super::block_of(d) * super::block_of(d);
-                return Ok(vec![
+                // Made again where it was, like HFS+ and ext above.
+                let first = vec![
                     storage(id, true, &["release", n, &s]),
-                    storage(id, true, &["settype", n, &s, &ty]),
-                    fat32(id, mbr(before)?, start, len, &name),
-                    storage(id, false, &["scan", n, &s]),
-                ]);
+                    storage(id, true, &["delete", n, &s]),
+                ];
+                return Ok(big_fat32(d, n, mbr(before)?, start, len, &name, first));
             }
             let fs_name = format_name(*fs)
                 .ok_or_else(|| format!("{} can't be made on Windows.", fs.kind().label()))?;
@@ -623,6 +616,39 @@ pub fn for_operation(
 /// chkdsk (`scan`, read-only).
 fn our_fat32(fs: NewFs, len: u64) -> bool {
     fs == NewFs::Fat32 && len > crate::ops::WINDOWS_FAT32_MAX
+}
+
+/// A FAT32 partition of `len` bytes at `start` made by our formatter,
+/// after `first`. While Windows' automount is off (the helper's guard), a
+/// new basic-data partition gets an offline volume: it can't be locked
+/// (its extents can't even be read), yet Windows refuses writes to its
+/// sectors through the disk ("The device is not ready", os error 21). So
+/// the entry is made with the Linux type, for which Windows makes no
+/// volume (as for ext and HFS+), the file system is written, and only then
+/// does our table writer give the entry its FAT32 type (basic data, MBR
+/// 0x0C); then chkdsk checks it (`scan`, read-only).
+fn big_fat32(
+    d: &Disk,
+    n: &str,
+    mbr: bool,
+    start: u64,
+    len: u64,
+    name: &str,
+    first: Vec<ToolCommand>,
+) -> Vec<ToolCommand> {
+    let id = d.id.as_str();
+    let len = len / super::block_of(d) * super::block_of(d);
+    let (s, l) = (start.to_string(), len.to_string());
+    let linux = if mbr { "131" } else { GPT_LINUX };
+    let scheme = if mbr { "MBR" } else { "GPT" };
+    let mut cmds = first;
+    cmds.extend([
+        storage(id, true, &["add", n, &s, &l, linux]),
+        fat32(id, mbr, start, len, name),
+        super::table_edit(d, scheme, start, None, Some(crate::table::EntryKind::Fat32)),
+        storage(id, false, &["scan", n, &s]),
+    ]);
+    cmds
 }
 
 fn fat32(id: &str, mbr: bool, start: u64, len: u64, name: &str) -> ToolCommand {
@@ -935,7 +961,6 @@ pub fn change(cmd: &ToolCommand, d_label: impl Fn(&str) -> String) -> Option<Str
         ["label", _, s, ""] => format!("removed the name of {}", at(s)),
         ["label", _, s, name] => format!("renamed {} to “{name}”", at(s)),
         ["resize", _, s, len] => format!("resized {} to {}", at(s), size(len)),
-        ["settype", ..] => return None,
         ["repair", _, s] => format!("repaired the file system of {}", at(s)),
         ["mount", _, s] => format!("gave {} a drive letter", at(s)),
         ["unmount", _, s] => format!("removed the drive letter of {}", at(s)),

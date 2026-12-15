@@ -167,8 +167,10 @@ function Apply([string]$what, [object[]]$Operations) {
     }
     $r = Invoke-Helper $Operations
     $fin = $r.Events | Where-Object { $_.type -eq 'finished' } | Select-Object -Last 1
-    Expect ($r.Code -eq 0 -and $fin -and -not $fin.error) "Apply finished (exit $($r.Code))"
+    $ok = $r.Code -eq 0 -and $fin -and -not $fin.error
+    Expect $ok "Apply finished (exit $($r.Code))"
     Start-Sleep -Seconds 2
+    return [bool]$ok
 }
 
 function Parts { @(Get-Partition -DiskNumber $n | Sort-Object Offset) }
@@ -222,7 +224,7 @@ try {
     # ---------------------------------------------------------------- 2
     $exfat = ByLabel 'Test exFAT'
     $fat = ByLabel 'TEST FAT32'
-    Apply "2. Rename exFAT, format FAT32 as NTFS" @(
+    $null = Apply "2. Rename exFAT, format FAT32 as NTFS" @(
         @{ kind = 'renamePartition'; disk = $DiskId; partition = (PartId $exfat); offset = $exfat.Offset; name = 'Renamed' },
         @{ kind = 'formatPartition'; disk = $DiskId; partition = (PartId $fat); offset = $fat.Offset; fs = 'ntfs'; name = 'Fmt NTFS' }
     )
@@ -234,7 +236,7 @@ try {
     # ---------------------------------------------------------------- 3
     $linux = Parts | Where-Object { $_.GptType -eq '{0fc63daf-8483-4772-8e79-3d69d8477de4}' } | Select-Object -First 1
     $free = $linux.Offset
-    Apply "3. Delete the Linux partition; FAT16 (100 MB) and exFAT (60 MB) in its space" @(
+    $null = Apply "3. Delete the Linux partition; FAT16 (100 MB) and exFAT (60 MB) in its space" @(
         @{ kind = 'deletePartition'; disk = $DiskId; partition = (PartId $linux); offset = $linux.Offset },
         @{ kind = 'createPartition'; disk = $DiskId; offset = $free; size = 100 * $MiB; fs = 'fat16'; name = 'NEW FAT16' },
         @{ kind = 'createPartition'; disk = $DiskId; offset = $free + 100 * $MiB; size = 60 * $MiB; fs = 'exfat'; name = 'New exFAT' }
@@ -245,7 +247,7 @@ try {
     Expect ($b -and (FsOf $b) -eq 'exFAT' -and $b.Size -eq 60 * $MiB) "exFAT right after it, 60 MiB ($(FsOf $b), $($b.Size))"
     Expect (-not (Parts | Where-Object { $_.GptType -eq '{0fc63daf-8483-4772-8e79-3d69d8477de4}' })) "the Linux partition is gone"
     # Free space after NTFS for step 4.
-    Apply "   (delete them again: room for the NTFS steps)" @(
+    $null = Apply "   (delete them again: room for the NTFS steps)" @(
         @{ kind = 'deletePartition'; disk = $DiskId; partition = (PartId $b); offset = $b.Offset },
         @{ kind = 'deletePartition'; disk = $DiskId; partition = (PartId $a); offset = $a.Offset }
     )
@@ -269,17 +271,17 @@ try {
         [IO.File]::WriteAllBytes($file, $bytes)
         $hash = (Get-FileHash -LiteralPath $file).Hash
     }
-    Apply "4a. Grow NTFS to 500 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $ntfs); offset = $at; size = 500 * $MiB })
+    $null = Apply "4a. Grow NTFS to 500 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $ntfs); offset = $at; size = 500 * $MiB })
     $p = Part $at
     Expect ($p.Size -eq 500 * $MiB -and (Vol $p).Size -gt 450 * $MiB) "partition 500 MiB, volume fills it ($($p.Size), $((Vol $p).Size))"
-    Apply "4b. Shrink NTFS to 350 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $at; size = 350 * $MiB })
+    $null = Apply "4b. Shrink NTFS to 350 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $at; size = 350 * $MiB })
     $p = Part $at
     Expect ($p.Size -eq 350 * $MiB) "partition 350 MiB ($($p.Size))"
     $to = $at + 200 * $MiB
-    Apply "4c. Move NTFS 200 MiB right" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $at; size = 350 * $MiB; newStart = $to })
+    $null = Apply "4c. Move NTFS 200 MiB right" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $at; size = 350 * $MiB; newStart = $to })
     $p = Part $to
     Expect ($p -and $p.Size -eq 350 * $MiB -and (FsOf $p) -eq 'NTFS') "NTFS now starts 200 MiB later, same size"
-    Apply "4d. Move it back left" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $to; size = 350 * $MiB; newStart = $at })
+    $null = Apply "4d. Move it back left" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $to; size = 350 * $MiB; newStart = $at })
     $p = Part $at
     Expect ($p -and (FsOf $p) -eq 'NTFS' -and (LabelOf $p) -eq 'Test NTFS') "NTFS back at its start, label kept"
     if ($hash) {
@@ -311,7 +313,7 @@ try {
     $r = Invoke-Task @{ kind = 'check'; partition = (PartId $exfat) }
     $one = @(CheckItems $r)
     Expect ((Finished $r) -and $one.Count -eq 1 -and $one[0].status -eq 'ok') "exFAT alone: $($one.status)"
-    Apply "5b. Repair exFAT" @(@{ kind = 'repair'; disk = $DiskId; partition = (PartId $exfat); offset = $exfat.Offset })
+    $null = Apply "5b. Repair exFAT" @(@{ kind = 'repair'; disk = $DiskId; partition = (PartId $exfat); offset = $exfat.Offset })
     Expect ((LabelOf (Part $exfat.Offset)) -eq 'Renamed') "exFAT is still there, named Renamed"
 
     # ---------------------------------------------------------------- 6
@@ -332,7 +334,7 @@ try {
     $HfsType = '{48465300-0000-11aa-aa11-00306543ecac}'
     $ntfs = ByLabel 'Test NTFS'
     $hfsAt = $ntfs.Offset + $ntfs.Size
-    Apply "7. HFS+ 200 MiB after NTFS" @(
+    $null = Apply "7. HFS+ 200 MiB after NTFS" @(
         @{ kind = 'createPartition'; disk = $DiskId; offset = $hfsAt; size = 200 * $MiB; fs = 'hfsPlus'; name = 'Mac HFS' }
     )
     $h = Part $hfsAt
@@ -340,7 +342,7 @@ try {
     $r = Invoke-Task @{ kind = 'check'; partition = (PartId $h) }
     $one = @(CheckItems $r)
     Expect ((Finished $r) -and $one.Count -eq 1 -and $one[0].status -eq 'ok' -and $one[0].output -match 'appears to be OK') "fsck_hfs: $($one.status)"
-    Apply "7b. Move HFS+ 100 MiB right" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $h); offset = $hfsAt; size = 200 * $MiB; newStart = $hfsAt + 100 * $MiB })
+    $null = Apply "7b. Move HFS+ 100 MiB right" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $h); offset = $hfsAt; size = 200 * $MiB; newStart = $hfsAt + 100 * $MiB })
     $h = Part ($hfsAt + 100 * $MiB)
     Expect ($h -and $h.Size -eq 200 * $MiB -and $h.GptType -eq $HfsType) "HFS+ now starts 100 MiB later, same size"
     $r = Invoke-Task @{ kind = 'check'; partition = (PartId $h) }
@@ -352,7 +354,7 @@ try {
     Expect ($r.Code -eq 2) "renaming HFS+ is refused (exit $($r.Code))"
     $exfat = ByLabel 'Renamed'
     $exAt = $exfat.Offset
-    Apply "7c. Format exFAT as HFS+" @(@{ kind = 'formatPartition'; disk = $DiskId; partition = (PartId $exfat); offset = $exAt; fs = 'hfsPlus'; name = 'Fmt HFS' })
+    $null = Apply "7c. Format exFAT as HFS+" @(@{ kind = 'formatPartition'; disk = $DiskId; partition = (PartId $exfat); offset = $exAt; fs = 'hfsPlus'; name = 'Fmt HFS' })
     $f = Part $exAt
     Expect ($f -and $f.GptType -eq $HfsType -and $f.Size -eq $exfat.Size) "HFS+ type, same start and size"
     $r = Invoke-Task @{ kind = 'check'; partition = (PartId $f) }
@@ -377,7 +379,7 @@ try {
     Expect ($r.Code -eq 2) "formatting APFS is refused (exit $($r.Code))"
     $r = Invoke-Helper @(@{ kind = 'renamePartition'; disk = $DiskId; partition = (PartId $a); offset = $apfsAt; name = 'X' })
     Expect ($r.Code -eq 2) "renaming APFS is refused (exit $($r.Code))"
-    Apply "8b. Delete APFS" @(@{ kind = 'deletePartition'; disk = $DiskId; partition = (PartId $a); offset = $apfsAt })
+    $null = Apply "8b. Delete APFS" @(@{ kind = 'deletePartition'; disk = $DiskId; partition = (PartId $a); offset = $apfsAt })
     Expect (-not (Part $apfsAt)) "the APFS partition is gone"
 
     # ---------------------------------------------------------------- 9
@@ -441,7 +443,7 @@ try {
     $r = Invoke-Task @{ kind = 'discardMove' }
     Expect ((Finished $r) -and (MoveRecords).Count -eq 0) "discarded: the record is gone (exit $($r.Code))"
     $exfat = Part $exAt
-    Apply "9c. Changes are allowed again (format the HFS+ at the exFAT's place as exFAT)" @(
+    $null = Apply "9c. Changes are allowed again (format the HFS+ at the exFAT's place as exFAT)" @(
         @{ kind = 'formatPartition'; disk = $DiskId; partition = (PartId $exfat); offset = $exAt; fs = 'exfat'; name = 'Again' }
     )
     Expect ((FsSoon (Part $exAt)) -eq 'exFAT') "exFAT again"
@@ -466,14 +468,22 @@ try {
         if (-not $p) { return $null }
         $l = LetterOf $p
         if (-not $l) { return $null }
-        [IO.File]::WriteAllBytes("${l}:\$name", (New-TestBytes $mb $seed))
-        return (Get-FileHash -LiteralPath "${l}:\$name").Hash
+        # A volume Windows can't read (no file system) fails the check
+        # that uses it, never the whole test.
+        try {
+            [IO.File]::WriteAllBytes("${l}:\$name", (New-TestBytes $mb $seed))
+            return (Get-FileHash -LiteralPath "${l}:\$name" -ErrorAction Stop).Hash
+        } catch {
+            Write-Host "        could not write ${l}:\${name}: $($_.Exception.Message.Trim())"
+            return $null
+        }
     }
     function Hash-Of($p, [string]$name) {
         if (-not $p) { return $null }
         $l = LetterOf $p
         if (-not $l) { return $null }
-        return (Get-FileHash -LiteralPath "${l}:\$name" -ErrorAction SilentlyContinue).Hash
+        try { return (Get-FileHash -LiteralPath "${l}:\$name" -ErrorAction Stop).Hash }
+        catch { return $null }
     }
     # Equal and not empty: a missing partition or file never counts as the same.
     function Same($a, $b) { return [bool]$a -and [bool]$b -and $a -eq $b }
@@ -528,7 +538,7 @@ try {
     $room = (Get-Disk -Number $n).Size - $MiB - $Base
     Expect ($room -ge 1300 * $MiB) "room for steps 10-12 after the last partition ($([math]::Floor($room / $MiB)) MiB at $($Base / $MiB) MiB)"
 
-    Apply "10. FAT32 (300 MiB) and exFAT (100 MiB) for moves" @(
+    $null = Apply "10. FAT32 (300 MiB) and exFAT (100 MiB) for moves" @(
         @{ kind = 'createPartition'; disk = $DiskId; offset = $Base; size = 300 * $MiB; fs = 'fat32'; name = 'MOVE FAT32' },
         @{ kind = 'createPartition'; disk = $DiskId; offset = $Base + 400 * $MiB; size = 100 * $MiB; fs = 'exfat'; name = 'Move exFAT'; start = $Base + 400 * $MiB }
     )
@@ -551,14 +561,14 @@ try {
     Expect ((MoveRecords).Count -eq 0) "the progress record is gone"
 
     $e = Part ($Base + 400 * $MiB)
-    Apply "10b. Move exFAT 50 MiB left" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $e); offset = $e.Offset; size = $e.Size; newStart = $Base + 350 * $MiB })
+    $null = Apply "10b. Move exFAT 50 MiB left" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $e); offset = $e.Offset; size = $e.Size; newStart = $Base + 350 * $MiB })
     $e = Part ($Base + 350 * $MiB)
     Expect ($e -and $e.Size -eq 100 * $MiB -and (FsSoon $e) -eq 'exFAT') "exFAT now 50 MiB earlier, same size"
     Expect (Same (Hash-Of $e 'exfat.bin') $exHash) "the exFAT test file is unchanged"
     Expect ((CheckOf $e) -eq 'ok') "chkdsk of the moved exFAT: clean"
 
     $p = Part ($Base + 50 * $MiB)
-    Apply "10c. Move FAT32 back left" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $p.Offset; size = $p.Size; newStart = $Base })
+    $null = Apply "10c. Move FAT32 back left" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $p.Offset; size = $p.Size; newStart = $Base })
     $p = Part $Base
     Expect ($p -and (FsSoon $p) -eq 'FAT32') "FAT32 back at its start"
     Expect (Same (Hash-Of $p 'fat.bin') $fatHash) "the FAT32 test file is unchanged"
@@ -567,7 +577,7 @@ try {
 
     # ---------------------------------------------------------------- 11
     $ExtAt = $Base + 500 * $MiB
-    Apply "11. ext4 300 MiB (bundled mke2fs)" @(
+    $null = Apply "11. ext4 300 MiB (bundled mke2fs)" @(
         @{ kind = 'createPartition'; disk = $DiskId; offset = $ExtAt; size = 300 * $MiB; fs = 'ext4'; name = 'linux'; start = $ExtAt }
     )
     $x = Part $ExtAt
@@ -578,11 +588,11 @@ try {
     $extHash = Put-ExtFile $x 'ext.bin' 20 13
     Expect (Same (Hash-ExtFile $x 'ext.bin') $extHash) "a 20 MB test file on it (debugfs)"
 
-    Apply "11a. Rename ext4" @(@{ kind = 'renamePartition'; disk = $DiskId; partition = (PartId $x); offset = $ExtAt; name = 'renamed' })
+    $null = Apply "11a. Rename ext4" @(@{ kind = 'renamePartition'; disk = $DiskId; partition = (PartId $x); offset = $ExtAt; name = 'renamed' })
     $label = (Invoke-Tool $E2label @((DevOf (Part $ExtAt)))).Trim()
     Expect ($label -eq 'renamed') "e2label reads renamed ($label)"
 
-    Apply "11b. Grow ext4 to 400 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $ExtAt)); offset = $ExtAt; size = 400 * $MiB })
+    $null = Apply "11b. Grow ext4 to 400 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $ExtAt)); offset = $ExtAt; size = 400 * $MiB })
     $x = Part $ExtAt
     Expect ($x -and $x.Size -eq 400 * $MiB) "partition 400 MiB ($($x.Size))"
     $sb = Invoke-Tool (Join-Path $RepoRoot 'target\fs-tools\bin\tune2fs.exe') @('-l', (DevOf $x))
@@ -592,7 +602,7 @@ try {
     Expect (Same (Hash-ExtFile $x 'ext.bin') $extHash) "the ext test file is unchanged"
     Expect ((CheckOf $x) -eq 'ok') "e2fsck -n: clean"
 
-    Apply "11c. Shrink ext4 to 250 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $x); offset = $ExtAt; size = 250 * $MiB })
+    $null = Apply "11c. Shrink ext4 to 250 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $x); offset = $ExtAt; size = 250 * $MiB })
     $x = Part $ExtAt
     Expect ($x -and $x.Size -eq 250 * $MiB) "partition 250 MiB ($($x.Size))"
     Expect (Same (Hash-ExtFile $x 'ext.bin') $extHash) "the ext test file is unchanged"
@@ -610,16 +620,16 @@ try {
     Expect (Same (Hash-ExtFile $x 'ext.bin') $extHash) "the ext test file is unchanged"
     Expect ((CheckOf $x) -eq 'ok') "e2fsck -n: clean"
 
-    Apply "11e. Move ext4 back left while growing to 300 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $x); offset = $x.Offset; size = 300 * $MiB; newStart = $ExtAt })
+    $null = Apply "11e. Move ext4 back left while growing to 300 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $x); offset = $x.Offset; size = 300 * $MiB; newStart = $ExtAt })
     $x = Part $ExtAt
     Expect ($x -and $x.Size -eq 300 * $MiB) "ext4 at its start, 300 MiB"
     Expect (Same (Hash-ExtFile $x 'ext.bin') $extHash) "the ext test file is unchanged"
     Expect ((CheckOf $x) -eq 'ok') "e2fsck -n: clean"
-    Apply "11f. Repair ext4" @(@{ kind = 'repair'; disk = $DiskId; partition = (PartId $x); offset = $ExtAt })
+    $null = Apply "11f. Repair ext4" @(@{ kind = 'repair'; disk = $DiskId; partition = (PartId $x); offset = $ExtAt })
     Expect (Same (Hash-ExtFile (Part $ExtAt) 'ext.bin') $extHash) "the ext test file is unchanged"
 
     $exfat = Part $exAt
-    Apply "11g. Format the exFAT 'Again' as ext3, unnamed" @(@{ kind = 'formatPartition'; disk = $DiskId; partition = (PartId $exfat); offset = $exAt; fs = 'ext3'; name = '' })
+    $null = Apply "11g. Format the exFAT 'Again' as ext3, unnamed" @(@{ kind = 'formatPartition'; disk = $DiskId; partition = (PartId $exfat); offset = $exAt; fs = 'ext3'; name = '' })
     $f = Part $exAt
     $det = DetailsOf $f
     Expect ($f -and $f.Size -eq $exfat.Size -and $det.fs -eq 'ext3') "ext3, same start and size ($($det.fs))"
@@ -627,7 +637,7 @@ try {
 
     # ---------------------------------------------------------------- 12
     $EmptyAt = $Base + 1000 * $MiB
-    Apply "12. Recreate empty: an empty exFAT 100 MiB" @(
+    $null = Apply "12. Recreate empty: an empty exFAT 100 MiB" @(
         @{ kind = 'createPartition'; disk = $DiskId; offset = $EmptyAt; size = 100 * $MiB; fs = 'exfat'; name = 'EMPTY'; start = $EmptyAt }
     )
     $det = DetailsOf (Part $EmptyAt)
@@ -639,7 +649,7 @@ try {
     $e = Part $EmptyAt
     # What the app queues for "Recreate empty": delete, then the same file
     # system and name at the new start and size.
-    Apply "12a. Recreate it 50 MiB earlier, 150 MiB" @(
+    $null = Apply "12a. Recreate it 50 MiB earlier, 150 MiB" @(
         @{ kind = 'deletePartition'; disk = $DiskId; partition = (PartId $e); offset = $EmptyAt },
         @{ kind = 'createPartition'; disk = $DiskId; offset = $EmptyAt - 50 * $MiB; size = 150 * $MiB; fs = 'exfat'; name = 'EMPTY'; start = $EmptyAt - 50 * $MiB }
     )
@@ -663,7 +673,7 @@ try {
     $DiskId = "PhysicalDrive$n"
 
     # ---------------------------------------------------------------- 14
-    Apply "14. New MBR table + NTFS 300 MiB, FAT32 300 MiB, FAT16 100 MiB, ext4 100 MiB" @(
+    $null = Apply "14. New MBR table + NTFS 300 MiB, FAT32 300 MiB, FAT16 100 MiB, ext4 100 MiB" @(
         @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = 'mbr' },
         @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = 300 * $MiB; fs = 'ntfs'; name = 'MBR NTFS' },
         @{ kind = 'createPartition'; disk = $DiskId; offset = 301 * $MiB; size = 300 * $MiB; fs = 'fat32'; name = 'MBR FAT32' },
@@ -681,7 +691,7 @@ try {
     Expect ((CheckOf $x) -eq 'ok') "e2fsck -n: clean"
 
     # ---------------------------------------------------------------- 15
-    Apply "15. New GPT table + exFAT filling the disk" @(
+    $null = Apply "15. New GPT table + exFAT filling the disk" @(
         @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = 'gpt' },
         @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = 2 * $MiB * 1000; fs = 'exfat'; name = 'Whole' }
     )
@@ -705,26 +715,35 @@ try {
     Assert-TestDisk $n
     $DiskId = "PhysicalDrive$n"
     $big = 34 * 1024 * $MiB
-    Apply "16a. New GPT table + FAT32 34 GiB" @(
+    $made = Apply "16a. New GPT table + FAT32 34 GiB" @(
         @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = 'gpt' },
         @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = $big; fs = 'fat32'; name = 'BIG FAT32' }
     )
     $p = Part $MiB
     $fs = if ($p) { FsSoon $p } else { '' }
-    Expect ($p -and $p.Size -eq $big -and $fs -eq 'FAT32') "FAT32, 34 GiB, at 1 MiB ($fs, $($p.Size))"
+    $made = $made -and $p -and $p.Size -eq $big -and $fs -eq 'FAT32'
+    Expect $made "FAT32, 34 GiB, at 1 MiB ($fs, $($p.Size))"
+    if (-not $made) {
+        Fail "16b-16c skipped: there is no usable FAT32 partition (see the failure above)"
+    } else {
     $v = Vol (Part $MiB)
     Expect ($v -and $v.Size -gt 33 * 1024 * $MiB -and $v.FileSystemLabel -eq 'BIG FAT32') "Windows mounts it: $([math]::Round($v.Size / 1GB, 1)) GB, named $($v.FileSystemLabel)"
     Expect ((CheckOf (Part $MiB)) -eq 'ok') "chkdsk: clean"
     $bigHash = Put-File (Part $MiB) 'big.bin' 16 21
     Expect (Same (Hash-Of (Part $MiB) 'big.bin') $bigHash) "a 16 MB test file written and read back"
     $p = Part $MiB
-    Apply "16b. Format it again as FAT32" @(@{ kind = 'formatPartition'; disk = $DiskId; partition = (PartId $p); offset = $MiB; fs = 'fat32'; name = 'BIG AGAIN' })
+    $null = Apply "16b. Format it again as FAT32" @(@{ kind = 'formatPartition'; disk = $DiskId; partition = (PartId $p); offset = $MiB; fs = 'fat32'; name = 'BIG AGAIN' })
     $p = Part $MiB
     $fs = if ($p) { FsSoon $p } else { '' }
     Expect ($fs -eq 'FAT32' -and (LabelOf (Part $MiB)) -eq 'BIG AGAIN' -and $p.Size -eq $big) "FAT32 named BIG AGAIN, same size"
     Expect ((CheckOf (Part $MiB)) -eq 'ok') "chkdsk: clean"
+    }
 
     # ------------------------------------------------------------ end
+} catch {
+    # An error in the script itself: reported as a failure, then the VHD
+    # is removed and the summary printed like after any failed check.
+    Fail "the test stopped: $($_.Exception.Message.Trim()) (test-apply.ps1 line $($_.InvocationInfo.ScriptLineNumber))"
 } finally {
     # Always, also after a failed check or an error: no VHD left attached
     # (unless -Keep), and no request folder left behind.

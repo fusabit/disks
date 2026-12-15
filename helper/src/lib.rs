@@ -93,14 +93,17 @@ pub fn discover() -> Result<Inventory, String> {
     Ok(inv)
 }
 
-/// Windows: the same full scan (it reads no device, so there is nothing
-/// to leave out).
+/// Windows: the same scan. `Layout` reads the partitions Windows does not
+/// mount only on the disks being changed (a step's verification must see
+/// an ext label `tune2fs` just wrote); `Full` reads them on every disk.
 #[cfg(windows)]
 pub fn discover_disks(disks: &[String], detail: Detail) -> Result<Inventory, String> {
     let started = std::time::Instant::now();
     let mut inv = fusabit_platform::windows::discover().map_err(|e| e.to_string())?;
     if detail == Detail::Full {
         fusabit_disk_io::winprobe::enrich_windows(&mut inv);
+    } else {
+        fusabit_disk_io::winprobe::enrich_windows_disks(&mut inv, disks);
     }
     log::time(
         &format!("scan of {} ({detail:?})", disks.join(", ")),

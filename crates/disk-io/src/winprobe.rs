@@ -49,7 +49,10 @@ pub fn identify(start: &[u8]) -> Found {
 pub fn apply(p: &mut Partition, found: Found) {
     let Some(fs) = found.fs else { return };
     p.fs = fs;
-    if found.name.is_some() {
+    // ext's label is only ever known from its superblock: a label removed
+    // (`tune2fs -L ''`) leaves no name. Other file systems keep the name
+    // Windows gave.
+    if found.name.is_some() || matches!(fs, FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4) {
         p.volume_name = found.name;
     }
     if let Some(used) = found.used {
@@ -72,7 +75,18 @@ pub fn apply(p: &mut Partition, found: Found) {
 /// in use (`fusabit_core::apfs`). Read-only, whole blocks of the disk,
 /// inside the partition.
 pub fn enrich_windows(inv: &mut Inventory) {
-    for d in &mut inv.disks {
+    enrich_where(inv, |_| true);
+}
+
+/// [`enrich_windows`] for the named disks only: the scans between and
+/// after an Apply's steps, so a step's verification sees what the step
+/// wrote (an ext label set by `tune2fs`, which Windows never reads).
+pub fn enrich_windows_disks(inv: &mut Inventory, disks: &[String]) {
+    enrich_where(inv, |d| disks.iter().any(|id| id == &d.id));
+}
+
+fn enrich_where(inv: &mut Inventory, wanted: impl Fn(&Disk) -> bool) {
+    for d in inv.disks.iter_mut().filter(|d| wanted(d)) {
         let block = crate::raw::block(d);
         for i in 0..d.partitions.len() {
             let p = &d.partitions[i];
@@ -221,6 +235,21 @@ mod tests {
         hfs[1024 + 48..1024 + 52].copy_from_slice(&900u32.to_be_bytes());
         let f = identify(&hfs);
         assert_eq!((f.fs, f.used), (Some(FsKind::HfsPlus), Some(100 * 4096)));
+    }
+
+    #[test]
+    fn a_new_ext_label_replaces_the_old_one_and_an_empty_one_removes_it() {
+        // What a step's scan sees after `tune2fs -L`: the verification of
+        // a rename compares this name.
+        let mut p = unknown(1 << 30);
+        apply(&mut p, identify(&ext_head("linux", 0x40, 1000, 10)));
+        assert_eq!(p.volume_name.as_deref(), Some("linux"));
+        apply(&mut p, identify(&ext_head("renamed", 0x40, 1000, 10)));
+        assert_eq!(p.volume_name.as_deref(), Some("renamed"));
+        assert_eq!(p.label(), Some("renamed"));
+        apply(&mut p, identify(&ext_head("", 0x40, 1000, 10)));
+        assert_eq!(p.volume_name, None);
+        assert_eq!(p.display_name, "No name");
     }
 
     #[test]

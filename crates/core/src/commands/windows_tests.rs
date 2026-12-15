@@ -228,11 +228,21 @@ fn windows_offers_only_what_it_can_do() {
     let p = run(d, &[big]);
     assert_eq!(p.error, None);
     let c = &p.steps[0].commands;
+    // Made with the Linux type (no offline volume), written, retyped.
+    assert!(
+        c[0].starts_with("windows-storage add 7 ") && c[0].ends_with(&format!("'{GPT_LINUX}'")),
+        "{c:?}"
+    );
     assert!(
         c[1].starts_with(&format!("fusabit-write-table fat32 {DISK} GPT ")),
         "{c:?}"
     );
-    assert!(c[2].starts_with("windows-storage scan 7 "), "{c:?}");
+    assert!(
+        c[2].starts_with(&format!("fusabit-write-table edit {DISK} GPT "))
+            && c[2].ends_with(" - fat32"),
+        "{c:?}"
+    );
+    assert!(c[3].starts_with("windows-storage scan 7 "), "{c:?}");
     assert!(e(Operation::Repair {
         disk: DISK.into(),
         partition: None,
@@ -739,9 +749,15 @@ fn fat32_over_32_gb_uses_our_formatter_and_chkdsk() {
     assert_eq!(
         c,
         vec![
+            // Windows would give a basic-data entry an offline volume
+            // (automount off) and refuse our writes to it ("The device is
+            // not ready"): made again with the Linux type, which gets no
+            // volume, written, then typed FAT32 by our table writer.
             format!("windows-storage release 7 {EXFAT_AT}"),
-            format!("windows-storage settype 7 {EXFAT_AT} '{GPT_BASIC_DATA}'"),
+            format!("windows-storage delete 7 {EXFAT_AT}"),
+            format!("windows-storage add 7 {EXFAT_AT} {big} '{GPT_LINUX}'"),
             format!("fusabit-write-table fat32 {DISK} GPT {EXFAT_AT} {big} BIG"),
+            format!("fusabit-write-table edit {DISK} GPT {EXFAT_AT} - fat32"),
             format!("windows-storage scan 7 {EXFAT_AT}"),
         ]
     );
