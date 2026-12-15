@@ -299,12 +299,10 @@ pub fn write_table(
                 )))
             }
         };
-        crate::win::lock_volumes(n, start).map_err(|e| match e {
+        crate::winbusy::lock_volumes_waiting(n, start).map_err(|e| match e {
             crate::win::LockError::InUse(v) => ToolError::Busy {
                 command: cmd.display(),
-                output: format!(
-                    "{v} is in use: an app has files open on it. Close them and try again."
-                ),
+                output: crate::winbusy::in_use_message(&v),
             },
             crate::win::LockError::Other(why) => ToolError::Failed {
                 command: cmd.display(),

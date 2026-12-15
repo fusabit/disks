@@ -964,7 +964,10 @@ fn move_unsupported(d: &Disk, sim: &DiskPreview, id: &str, fs: FsKind) -> Option
 /// Why no partition at this place could be moved, whatever its file system.
 fn layout_move_unsupported(d: &Disk, sim: &DiskPreview, id: &str) -> Option<String> {
     if !sim.offsets_known {
-        return Some("macOS did not report where the partitions start.".into());
+        return Some(format!(
+            "{} did not report where the partitions start.",
+            d.os_name()
+        ));
     }
     if sim.scheme == SimScheme::Mbr && commands::partition_number(id).is_some_and(|n| n > 4) {
         return Some("Partitions inside an extended partition can't be moved yet.".into());
@@ -1115,7 +1118,7 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
     let size_reason =
         fixed.then(|| size_fixed_reason(d.is_windows(), p.fs, known.and_then(|l| l.cluster_size)));
     let limits = limits.ok_or(match p.fs {
-        FsKind::Apfs | FsKind::HfsPlus => {
+        FsKind::Apfs | FsKind::HfsPlus if !d.is_windows() => {
             "macOS did not report how far this partition can be resized. Rescan and try again."
         }
         FsKind::Ntfs => "The space in use on this NTFS partition could not be read. Check it for errors, then rescan.",
@@ -1381,6 +1384,7 @@ pub fn max_new_partition_size(free_region_size: u64) -> u64 {
 
 fn protection_text(reasons: &[ProtectionReason], windows: bool) -> String {
     let why = match reasons.first() {
+        Some(ProtectionReason::BootDisk) if windows => "Windows is running from it",
         Some(ProtectionReason::BootDisk) => "your Mac is running from it",
         Some(ProtectionReason::Internal) => "it is an internal disk",
         Some(ProtectionReason::LocationUnknown) if windows => {
@@ -1388,6 +1392,9 @@ fn protection_text(reasons: &[ProtectionReason], windows: bool) -> String {
         }
         Some(ProtectionReason::LocationUnknown) => {
             "macOS did not say whether it is internal or external"
+        }
+        Some(ProtectionReason::SystemVolumeMounted { .. }) if windows => {
+            "a Windows system volume is mounted from it"
         }
         Some(ProtectionReason::SystemVolumeMounted { .. }) => {
             "a macOS system volume is mounted from it"
@@ -1605,9 +1612,10 @@ fn simulate(
                 }
             }
             if !sim.offsets_known {
-                return Err(
-                    "macOS did not report where the partitions are. Rescan and try again.".into(),
-                );
+                return Err(format!(
+                    "{} did not report where the partitions are. Rescan and try again.",
+                    d.os_name()
+                ));
             }
             let name = fs.normalise_name(name)?;
             if *fs == NewFs::Apfs && sim.scheme != SimScheme::Gpt {

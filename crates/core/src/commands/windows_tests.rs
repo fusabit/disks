@@ -3,7 +3,7 @@
 use super::*;
 use crate::model::{Location, Partition, PartitionScheme};
 use crate::ops::{plan, Plan, Policy, TableScheme};
-use crate::safety::Protection;
+use crate::safety::{Protection, ProtectionReason};
 use crate::units::MIB;
 use crate::{Inventory, ResizeLimits};
 
@@ -966,4 +966,56 @@ fn interrupted_ext_moves_resume_check_and_grow() {
     );
     assert!(c[2].starts_with("fusabit-write-table edit "), "{c:?}");
     assert!(c[4].starts_with("resize2fs "), "{c:?}");
+}
+
+/// Nothing a Windows user reads names macOS or the Mac: the whole plan
+/// (previews, reasons, commands, errors) for a disk whose partition
+/// positions are unknown, for a protected one and for usual operations.
+#[test]
+fn windows_messages_never_name_macos() {
+    let no_mac = |p: &Plan, what: &str| {
+        let text = serde_json::to_string(p).unwrap();
+        assert!(
+            !text.contains("macOS") && !text.contains("Mac "),
+            "{what}: {text}"
+        );
+    };
+    // Positions unknown: every reason says Windows did not report them.
+    let mut d = disk(PartitionScheme::Gpt);
+    for p in &mut d.partitions {
+        p.offset = None;
+    }
+    let p = run(d.clone(), &[create(NewFs::Exfat, "X")]);
+    let err = p.error.clone().map(|e| e.message).unwrap_or_default();
+    assert!(err.contains("Windows did not report"), "{err}");
+    no_mac(&p, "create without positions");
+    no_mac(&run(d, &[]), "previews without positions");
+    // A protected disk: Windows' own words for each reason.
+    for reason in [
+        ProtectionReason::BootDisk,
+        ProtectionReason::LocationUnknown,
+        ProtectionReason::SystemVolumeMounted {
+            mount_point: "C:\\".into(),
+        },
+    ] {
+        let mut d = disk(PartitionScheme::Gpt);
+        d.protection = Protection {
+            is_protected: true,
+            reasons: vec![reason.clone()],
+        };
+        no_mac(&run(d.clone(), &[]), &format!("{reason:?}"));
+        no_mac(
+            &run(d, &[create(NewFs::Exfat, "X")]),
+            &format!("{reason:?}"),
+        );
+    }
+    // Usual operations.
+    no_mac(
+        &run(disk(PartitionScheme::Gpt), &[create(NewFs::Ext4, "x")]),
+        "ext4",
+    );
+    no_mac(
+        &run(disk(PartitionScheme::Mbr), &[create(NewFs::Fat16, "X")]),
+        "MBR",
+    );
 }

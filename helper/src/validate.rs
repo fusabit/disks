@@ -20,9 +20,12 @@ fn is_whole_disk_id(s: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn reason_text(r: &ProtectionReason) -> String {
+fn reason_text(d: &fusabit_core::Disk, r: &ProtectionReason) -> String {
     match r {
         ProtectionReason::Internal => "it is an internal disk".into(),
+        ProtectionReason::LocationUnknown if d.is_windows() => {
+            "Windows does not say how it is connected".into()
+        }
         ProtectionReason::LocationUnknown => {
             "macOS does not say whether it is internal or external".into()
         }
@@ -94,7 +97,7 @@ pub fn validate(req: &Request, inv: &Inventory, policy: Policy) -> Result<Vec<Op
         if let Some(r) = protection.reasons.first() {
             return Err(format!(
                 "{id} is protected: {}. Nothing was changed.",
-                reason_text(r)
+                reason_text(d, r)
             ));
         }
         if !is_disk_image(d) && !policy.allow_physical_writes {
@@ -174,7 +177,7 @@ pub fn validate_read<'a>(
     let protection = assess(d);
     if let Some(r) = protection.reasons.first() {
         if as_root || req.task == Task::Inspect {
-            return Err(format!("{id} is protected: {}.", reason_text(r)));
+            return Err(format!("{id} is protected: {}.", reason_text(d, r)));
         }
     }
     if let Task::Check { partition: Some(p) } = &req.task {
@@ -221,7 +224,7 @@ pub fn validate_one_disk_change<'a>(
     if let Some(r) = assess(d).reasons.first() {
         return Err(format!(
             "{id} is protected: {}. Nothing was changed.",
-            reason_text(r)
+            reason_text(d, r)
         ));
     }
     if !is_disk_image(d) && !policy.allow_physical_writes {

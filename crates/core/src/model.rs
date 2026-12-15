@@ -236,6 +236,16 @@ impl Disk {
         self.device_node.starts_with(r"\\.\")
     }
 
+    /// The operating system that reported this disk, for messages: never
+    /// "macOS" in what Windows users read.
+    pub fn os_name(&self) -> &'static str {
+        if self.is_windows() {
+            "Windows"
+        } else {
+            "macOS"
+        }
+    }
+
     /// All mount points on this disk, including volumes inside APFS
     /// containers stored on its partitions.
     pub fn mount_points(&self) -> impl Iterator<Item = &str> {

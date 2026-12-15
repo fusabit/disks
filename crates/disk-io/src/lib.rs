@@ -19,6 +19,8 @@ pub mod tool;
 #[cfg(windows)]
 pub mod win;
 #[cfg(windows)]
+pub mod winbusy;
+#[cfg(windows)]
 pub mod winguard;
 #[cfg(windows)]
 pub mod winprobe;

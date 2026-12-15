@@ -70,14 +70,24 @@ pub enum ToolError {
     Io(std::io::Error),
 }
 
+/// The system this build runs on, for messages.
+const OS: &str = if cfg!(windows) { "Windows" } else { "macOS" };
+
 impl std::fmt::Display for ToolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ToolError::Refused(why) => write!(f, "Refused: {why}"),
             ToolError::NeedsAdmin { command, output } => write!(
                 f,
-                "macOS refused this change for lack of administrator rights. \
-                 This step changed nothing.\n{command}\n{output}"
+                "{} refused this change for lack of administrator rights. \
+                 This step changed nothing.\n{command}\n{output}",
+                OS
+            ),
+            ToolError::Busy { command, output } if cfg!(windows) => write!(
+                f,
+                "{command} could not lock the partition because it is in use. \
+                 This is not damage to the file system, and this command changed \
+                 nothing.\n{output}"
             ),
             ToolError::Busy { command, output } => write!(
                 f,
@@ -325,18 +335,18 @@ fn run_windows_bundled(
     let n = crate::win::disk_number(disk)
         .ok_or_else(|| ToolError::Refused(format!("{} is not a Windows disk", disk.id)))?;
     let _held = if cmd.writes {
-        Some(crate::win::lock_volumes(n, start).map_err(|e| match e {
-            crate::win::LockError::InUse(v) => ToolError::Busy {
-                command: cmd.display(),
-                output: format!(
-                    "{v} is in use: an app has files open on it. Close them and try again."
-                ),
-            },
-            crate::win::LockError::Other(why) => ToolError::Failed {
-                command: cmd.display(),
-                output: why,
-            },
-        })?)
+        Some(
+            crate::winbusy::lock_volumes_waiting(n, start).map_err(|e| match e {
+                crate::win::LockError::InUse(v) => ToolError::Busy {
+                    command: cmd.display(),
+                    output: crate::winbusy::in_use_message(&v),
+                },
+                crate::win::LockError::Other(why) => ToolError::Failed {
+                    command: cmd.display(),
+                    output: why,
+                },
+            })?,
+        )
     } else {
         None
     };
@@ -618,6 +628,31 @@ pub fn run_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On Windows no error text names macOS (it said "macOS was using it
+    /// (Resource busy)" for a volume Explorer had open).
+    #[cfg(windows)]
+    #[test]
+    fn windows_error_texts_name_windows() {
+        let busy = ToolError::Busy {
+            command: "windows-storage eject 4 all".into(),
+            output: "H: is in use".into(),
+        }
+        .to_string();
+        let admin = ToolError::NeedsAdmin {
+            command: "x".into(),
+            output: String::new(),
+        }
+        .to_string();
+        for t in [&busy, &admin] {
+            assert!(!t.contains("macOS") && !t.contains("Resource busy"), "{t}");
+        }
+        assert!(
+            busy.contains("in use") && busy.contains("changed nothing"),
+            "{busy}"
+        );
+        assert!(admin.starts_with("Windows refused"), "{admin}");
+    }
     use fusabit_core::{assess, ApfsContainer, Location, Partition, PartitionScheme, Protection};
 
     const DEV: Policy = Policy {

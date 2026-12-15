@@ -636,7 +636,7 @@ fn partition_offset(d: &Disk, partition: &str) -> Result<u64, String> {
         .iter()
         .find(|p| p.id == partition)
         .and_then(|p| p.offset)
-        .ok_or_else(|| format!("macOS did not report where {partition} starts."))
+        .ok_or_else(|| format!("{} did not report where {partition} starts.", d.os_name()))
 }
 
 fn fs_of(d: &Disk, partition: &str) -> crate::FsKind {
@@ -879,9 +879,9 @@ pub fn for_operation(
                 .iter()
                 .find(|p| p.id == *partition)
                 .ok_or_else(|| format!("{partition} is not on this disk."))?;
-            let start = p
-                .offset
-                .ok_or_else(|| format!("macOS did not report where {partition} starts."))?;
+            let start = p.offset.ok_or_else(|| {
+                format!("{} did not report where {partition} starts.", d.os_name())
+            })?;
             let block = block_of(d);
             let size = *size / block * block;
             let scheme = disk_scheme(d)?;
@@ -958,9 +958,9 @@ pub fn for_operation(
                 .iter()
                 .find(|p| p.id == *partition)
                 .ok_or_else(|| format!("{partition} is not on this disk."))?;
-            let start = p
-                .offset
-                .ok_or_else(|| format!("macOS did not report where {partition} starts."))?;
+            let start = p.offset.ok_or_else(|| {
+                format!("{} did not report where {partition} starts.", d.os_name())
+            })?;
             let block = block_of(d);
             let size = *size / block * block;
             let scheme = disk_scheme(d)?;
@@ -1114,7 +1114,7 @@ fn move_commands(
         .ok_or_else(|| format!("{partition} is not on this disk."))?;
     let from = p
         .offset
-        .ok_or_else(|| format!("macOS did not report where {partition} starts."))?;
+        .ok_or_else(|| format!("{} did not report where {partition} starts.", d.os_name()))?;
     let block = block_of(d);
     let size = size / block * block;
     let scheme = disk_scheme(d)?;

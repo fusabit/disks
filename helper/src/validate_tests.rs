@@ -151,6 +151,20 @@ fn refuses_a_disk_of_unknown_location() {
         RELEASE,
     ));
     assert!(e.contains("does not say whether it is internal"), "{e}");
+    // A Windows disk: Windows' own words, never macOS.
+    let mut d = usb("disk4");
+    d.location = Location::Unknown;
+    d.protection = Protection::default();
+    d.device_node = r"\\.\PhysicalDrive4".into();
+    let e = refused(validate(
+        &request(&["disk4"], vec![delete("disk4")]),
+        &inv(vec![d]),
+        RELEASE,
+    ));
+    assert!(
+        e.contains("Windows does not say how it is connected") && !e.contains("macOS"),
+        "{e}"
+    );
 }
 
 #[test]

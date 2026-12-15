@@ -338,7 +338,7 @@ fn release(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolError> {
         ),
         None => return Err(ToolError::Refused("release needs a start".into())),
     };
-    match crate::win::lock_volumes(n, start) {
+    match crate::winbusy::lock_volumes_waiting(n, start) {
         Ok(held) => {
             drop(held);
             Ok(ToolOutput {
@@ -350,9 +350,7 @@ fn release(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolError> {
         }
         Err(crate::win::LockError::InUse(v)) => Err(ToolError::Busy {
             command: cmd.display(),
-            output: format!(
-                "{v} is in use: an app has files open on it. Close them and try again."
-            ),
+            output: crate::winbusy::in_use_message(&v),
         }),
         Err(crate::win::LockError::Other(why)) => Err(ToolError::Failed {
             command: cmd.display(),
@@ -373,7 +371,7 @@ fn done(text: &str) -> ToolOutput {
 fn in_use(cmd: &ToolCommand, v: &str) -> ToolError {
     ToolError::Busy {
         command: cmd.display(),
-        output: format!("{v} is in use: an app has files open on it. Close them and try again."),
+        output: crate::winbusy::in_use_message(v),
     }
 }
 
@@ -420,7 +418,8 @@ fn mount(cmd: &ToolCommand, disk: &Disk, on: bool) -> Result<ToolOutput, ToolErr
         }
         return Ok(done(&format!("mounted at {letter}")));
     }
-    let held = crate::win::lock_volumes(n, Some(start)).map_err(|e| lock_error(cmd, e))?;
+    let held =
+        crate::winbusy::lock_volumes_waiting(n, Some(start)).map_err(|e| lock_error(cmd, e))?;
     let mut left = Vec::new();
     for p in &paths {
         if !crate::winguard::remove_path(p) {
@@ -445,7 +444,7 @@ fn eject(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolError> {
     if cmd.args.get(2).map(String::as_str) != Some("all") {
         return Err(ToolError::Refused(format!("bad eject: {}", cmd.display())));
     }
-    let held = crate::win::lock_volumes(n, None).map_err(|e| lock_error(cmd, e))?;
+    let held = crate::winbusy::lock_volumes_waiting(n, None).map_err(|e| lock_error(cmd, e))?;
     drop(held);
     if disk.image_path.is_some() || disk.is_virtual {
         return powershell(&image_eject(cmd), "eject-image");

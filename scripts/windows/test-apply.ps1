@@ -201,6 +201,109 @@ function Describe([object[]]$ps) {
 function LabelOf($p) { [string](Vol $p).FileSystemLabel }
 function ByLabel([string]$label) { Parts | Where-Object { (LabelOf $_) -eq $label } | Select-Object -First 1 }
 
+# Files whose checksums every move and resize must keep: on volumes
+# Windows mounts through a drive letter, on ext through debugfs
+# (test-only, target\test-tools\bin), given only the partition's bytes.
+function LetterOf($p) {
+    $l = (Vol $p).DriveLetter
+    if (-not $l) {
+        $p | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction SilentlyContinue
+        Start-Sleep 2
+        $l = (Vol (Part $p.Offset)).DriveLetter
+    }
+    return $l
+}
+function New-TestBytes([int]$mb, [int]$seed) {
+    $b = New-Object byte[] ($mb * 1MB); (New-Object Random $seed).NextBytes($b); return , $b
+}
+function Put-File($p, [string]$name, [int]$mb, [int]$seed) {
+    if (-not $p) { return $null }
+    $l = LetterOf $p
+    if (-not $l) { return $null }
+    # A volume Windows can't read (no file system) fails the check
+    # that uses it, never the whole test.
+    try {
+        [IO.File]::WriteAllBytes("${l}:\$name", (New-TestBytes $mb $seed))
+        return (Get-FileHash -LiteralPath "${l}:\$name" -ErrorAction Stop).Hash
+    } catch {
+        Write-Host "        could not write ${l}:\${name}: $($_.Exception.Message.Trim())"
+        return $null
+    }
+}
+function Hash-Of($p, [string]$name) {
+    if (-not $p) { return $null }
+    $l = LetterOf $p
+    if (-not $l) { return $null }
+    try { return (Get-FileHash -LiteralPath "${l}:\$name" -ErrorAction Stop).Hash }
+    catch { return $null }
+}
+# Equal and not empty: a missing partition or file never counts as the same.
+function Same($a, $b) { return [bool]$a -and [bool]$b -and $a -eq $b }
+function DevOf($p) { "\\.\PhysicalDrive$n@$($p.Offset)+$($p.Size)" }
+# debugfs parses its command line on spaces: a folder without any.
+$ExtFiles = Join-Path $ScratchDir 'ext-files'
+New-Item -ItemType Directory -Force -Path $ExtFiles | Out-Null
+function Invoke-Tool([string]$exe, [string[]]$arguments) {
+    Assert-TestDisk $n
+    $ErrorActionPreference = 'Continue'
+    $out = & $exe @arguments 2>&1 | Out-String
+    $ErrorActionPreference = 'Stop'
+    return $out
+}
+function Put-ExtFile($p, [string]$name, [int]$mb, [int]$seed) {
+    if (-not $p) { return $null }
+    $src = Join-Path $ExtFiles $name
+    [IO.File]::WriteAllBytes($src, (New-TestBytes $mb $seed))
+    Invoke-Tool $Debugfs @('-w', '-R', "write $src $name", (DevOf $p)) | Out-Null
+    $h = (Get-FileHash -LiteralPath $src).Hash
+    Remove-Item -LiteralPath $src
+    return $h
+}
+function Hash-ExtFile($p, [string]$name) {
+    if (-not $p) { return $null }
+    $dst = Join-Path $ExtFiles "back-$name"
+    Remove-Item -LiteralPath $dst -ErrorAction SilentlyContinue
+    Invoke-Tool $Debugfs @('-R', "dump $name $dst", (DevOf $p)) | Out-Null
+    if (-not (Test-Path -LiteralPath $dst)) { return $null }
+    $h = (Get-FileHash -LiteralPath $dst).Hash
+    Remove-Item -LiteralPath $dst
+    return $h
+}
+# The helper's own check of one partition: 'ok', 'problems' or 'notChecked'.
+function CheckOf($p) {
+    if (-not $p) { return 'missing' }
+    $r = Invoke-Task @{ kind = 'check'; partition = (PartId $p) }
+    $one = @(CheckItems $r)
+    if ($one.Count -ne 1) { return "no result (exit $($r.Code))" }
+    return [string]$one[0].status
+}
+# What the helper reads from the partition itself (Inspect).
+function DetailsOf($p) {
+    if (-not $p) { return $null }
+    $r = Invoke-Task @{ kind = 'inspect' }
+    return @($r.Events | Where-Object { $_.type -eq 'details' } | ForEach-Object { $_.partitions }) |
+        Where-Object { $_.offset -eq $p.Offset } | Select-Object -First 1
+}
+
+# Puts the test VHD back if it is not attached (after an eject, also a
+# failed one) and takes its disk number again.
+function Ensure-Attached {
+    if (-not (Get-TestDisk)) {
+        Mount-DiskImage -ImagePath $Vhd -NoDriveLetter | Out-Null
+        Start-Sleep 2
+    }
+    $d = Get-TestDisk
+    if (-not $d) { throw "the test VHD could not be attached again." }
+    $script:n = [int]$d.Number
+    Assert-TestDisk $script:n
+    $script:DiskId = "PhysicalDrive$($script:n)"
+}
+# An error in the script itself fails the group of steps it happened in;
+# the next independent group still runs.
+function Stopped([string]$what, $err) {
+    Fail "$what stopped: $($err.Exception.Message.Trim()) (test-apply.ps1 line $($err.InvocationInfo.ScriptLineNumber))"
+}
+
 # From here on the VHD is always detached and deleted at the end (the
 # finally block), also when a check fails or something stops the run.
 try {
@@ -211,6 +314,9 @@ try {
     Assert-TestDisk $n
     $DiskId = "PhysicalDrive$n"
 
+    # Steps 1-12 build on each other; 13, 14, 15 and 16 each run whatever
+    # happened before them.
+    try {
     # ---------------------------------------------------------------- 1
     Write-Host ""
     Write-Host "1. Refusals (nothing may run)"
@@ -449,90 +555,6 @@ try {
     Expect ((FsSoon (Part $exAt)) -eq 'exFAT') "exFAT again"
 
     # ---------------------------------------------------------------- 10
-    # Files whose checksums every move and resize must keep: on volumes
-    # Windows mounts through a drive letter, on ext through debugfs
-    # (test-only, target\test-tools\bin), given only the partition's bytes.
-    function LetterOf($p) {
-        $l = (Vol $p).DriveLetter
-        if (-not $l) {
-            $p | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction SilentlyContinue
-            Start-Sleep 2
-            $l = (Vol (Part $p.Offset)).DriveLetter
-        }
-        return $l
-    }
-    function New-TestBytes([int]$mb, [int]$seed) {
-        $b = New-Object byte[] ($mb * 1MB); (New-Object Random $seed).NextBytes($b); return , $b
-    }
-    function Put-File($p, [string]$name, [int]$mb, [int]$seed) {
-        if (-not $p) { return $null }
-        $l = LetterOf $p
-        if (-not $l) { return $null }
-        # A volume Windows can't read (no file system) fails the check
-        # that uses it, never the whole test.
-        try {
-            [IO.File]::WriteAllBytes("${l}:\$name", (New-TestBytes $mb $seed))
-            return (Get-FileHash -LiteralPath "${l}:\$name" -ErrorAction Stop).Hash
-        } catch {
-            Write-Host "        could not write ${l}:\${name}: $($_.Exception.Message.Trim())"
-            return $null
-        }
-    }
-    function Hash-Of($p, [string]$name) {
-        if (-not $p) { return $null }
-        $l = LetterOf $p
-        if (-not $l) { return $null }
-        try { return (Get-FileHash -LiteralPath "${l}:\$name" -ErrorAction Stop).Hash }
-        catch { return $null }
-    }
-    # Equal and not empty: a missing partition or file never counts as the same.
-    function Same($a, $b) { return [bool]$a -and [bool]$b -and $a -eq $b }
-    function DevOf($p) { "\\.\PhysicalDrive$n@$($p.Offset)+$($p.Size)" }
-    # debugfs parses its command line on spaces: a folder without any.
-    $ExtFiles = Join-Path $ScratchDir 'ext-files'
-    New-Item -ItemType Directory -Force -Path $ExtFiles | Out-Null
-    function Invoke-Tool([string]$exe, [string[]]$arguments) {
-        Assert-TestDisk $n
-        $ErrorActionPreference = 'Continue'
-        $out = & $exe @arguments 2>&1 | Out-String
-        $ErrorActionPreference = 'Stop'
-        return $out
-    }
-    function Put-ExtFile($p, [string]$name, [int]$mb, [int]$seed) {
-        if (-not $p) { return $null }
-        $src = Join-Path $ExtFiles $name
-        [IO.File]::WriteAllBytes($src, (New-TestBytes $mb $seed))
-        Invoke-Tool $Debugfs @('-w', '-R', "write $src $name", (DevOf $p)) | Out-Null
-        $h = (Get-FileHash -LiteralPath $src).Hash
-        Remove-Item -LiteralPath $src
-        return $h
-    }
-    function Hash-ExtFile($p, [string]$name) {
-        if (-not $p) { return $null }
-        $dst = Join-Path $ExtFiles "back-$name"
-        Remove-Item -LiteralPath $dst -ErrorAction SilentlyContinue
-        Invoke-Tool $Debugfs @('-R', "dump $name $dst", (DevOf $p)) | Out-Null
-        if (-not (Test-Path -LiteralPath $dst)) { return $null }
-        $h = (Get-FileHash -LiteralPath $dst).Hash
-        Remove-Item -LiteralPath $dst
-        return $h
-    }
-    # The helper's own check of one partition: 'ok', 'problems' or 'notChecked'.
-    function CheckOf($p) {
-        if (-not $p) { return 'missing' }
-        $r = Invoke-Task @{ kind = 'check'; partition = (PartId $p) }
-        $one = @(CheckItems $r)
-        if ($one.Count -ne 1) { return "no result (exit $($r.Code))" }
-        return [string]$one[0].status
-    }
-    # What the helper reads from the partition itself (Inspect).
-    function DetailsOf($p) {
-        if (-not $p) { return $null }
-        $r = Invoke-Task @{ kind = 'inspect' }
-        return @($r.Events | Where-Object { $_.type -eq 'details' } | ForEach-Object { $_.partitions }) |
-            Where-Object { $_.offset -eq $p.Offset } | Select-Object -First 1
-    }
-
     $last = Parts | Select-Object -Last 1
     $Base = [long]([math]::Ceiling(($last.Offset + $last.Size) / $MiB) * $MiB)
     $room = (Get-Disk -Number $n).Size - $MiB - $Base
@@ -657,22 +679,24 @@ try {
     Expect ($e -and $e.Size -eq 150 * $MiB -and (FsSoon $e) -eq 'exFAT' -and (LabelOf $e) -eq 'EMPTY') "exFAT EMPTY at the new start, 150 MiB"
     Expect (-not (Part $EmptyAt)) "nothing left at the old start"
 
+    } catch { Stopped 'steps 1-12' $_ }
+
     # ---------------------------------------------------------------- 13
+    try {
     Write-Host ""
     Write-Host "13. Eject the VHD"
     $r = Invoke-Task @{ kind = 'eject' }
     Start-Sleep 2
     Expect ((Finished $r) -and -not (Get-TestDisk)) "the VHD is detached (exit $($r.Code))"
-    Mount-DiskImage -ImagePath $Vhd -NoDriveLetter | Out-Null
-    Start-Sleep 2
-    $d = Get-TestDisk
-    Expect ($null -ne $d) "attached again"
-    if (-not $d) { Stop-WithError "the test VHD could not be attached again." }
-    $n = [int]$d.Number
-    Assert-TestDisk $n
-    $DiskId = "PhysicalDrive$n"
+    # Attached again only if the eject really detached it.
+    $wasDetached = -not (Get-TestDisk)
+    Ensure-Attached
+    if ($wasDetached) { Pass "attached again" }
+    } catch { Stopped 'step 13' $_ }
 
     # ---------------------------------------------------------------- 14
+    try {
+    Ensure-Attached
     $null = Apply "14. New MBR table + NTFS 300 MiB, FAT32 300 MiB, FAT16 100 MiB, ext4 100 MiB" @(
         @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = 'mbr' },
         @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = 300 * $MiB; fs = 'ntfs'; name = 'MBR NTFS' },
@@ -690,7 +714,11 @@ try {
     Expect ($x -and [int]$x.MbrType -eq 0x83) "ext4 at 701 MiB, MBR type 0x83"
     Expect ((CheckOf $x) -eq 'ok') "e2fsck -n: clean"
 
+    } catch { Stopped 'step 14' $_ }
+
     # ---------------------------------------------------------------- 15
+    try {
+    Ensure-Attached
     $null = Apply "15. New GPT table + exFAT filling the disk" @(
         @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = 'gpt' },
         @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = 2 * $MiB * 1000; fs = 'exfat'; name = 'Whole' }
@@ -705,7 +733,10 @@ try {
     $fs = if ($p) { FsSoon $p } else { '' }
     Expect ($fs -eq 'exFAT') "it is exFAT ($fs)"
 
+    } catch { Stopped 'step 15' $_ }
+
     # ---------------------------------------------------------------- 16
+    try {
     Write-Host ""
     Write-Host "16. FAT32 over 32 GB (our own formatter) on a 40 GB expandable VHD"
     & (Join-Path $PSScriptRoot 'remove-test-vhd.ps1') | Out-Null
@@ -738,6 +769,8 @@ try {
     Expect ($fs -eq 'FAT32' -and (LabelOf (Part $MiB)) -eq 'BIG AGAIN' -and $p.Size -eq $big) "FAT32 named BIG AGAIN, same size"
     Expect ((CheckOf (Part $MiB)) -eq 'ok') "chkdsk: clean"
     }
+
+    } catch { Stopped 'step 16' $_ }
 
     # ------------------------------------------------------------ end
 } catch {
