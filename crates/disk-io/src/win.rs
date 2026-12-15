@@ -399,6 +399,39 @@ pub fn open_disk_read(disk: &Disk) -> std::io::Result<File> {
         .open(format!(r"\\.\PhysicalDrive{n}"))
 }
 
+/// Whether disk `n` holds removable media (a USB stick, an SD card), as
+/// its own device descriptor says (`STORAGE_DEVICE_DESCRIPTOR.
+/// RemovableMedia`). Windows treats those differently from fixed disks:
+/// no mount folders, no volume snapshots (so no online scan). Asked with
+/// no access rights: nothing is read from the disk.
+pub fn removable_media(n: u32) -> std::io::Result<bool> {
+    /// CTL_CODE(IOCTL_STORAGE_BASE 0x2D, 0x500, METHOD_BUFFERED, FILE_ANY_ACCESS).
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    let h = open_volume(&format!(r"\\.\PhysicalDrive{n}"), 0)?;
+    // STORAGE_PROPERTY_QUERY: StorageDeviceProperty (0), PropertyStandardQuery (0).
+    let query = [0u8; 12];
+    let mut out = [0u8; 512];
+    let got = ioctl_in(
+        &h,
+        IOCTL_STORAGE_QUERY_PROPERTY,
+        &query,
+        out.as_mut_ptr() as *mut c_void,
+        out.len() as u32,
+    )?;
+    removable_from_descriptor(&out[..got as usize])
+}
+
+/// `RemovableMedia` from a `STORAGE_DEVICE_DESCRIPTOR` (Version, Size,
+/// DeviceType, DeviceTypeModifier, then RemovableMedia at byte 10).
+pub(crate) fn removable_from_descriptor(d: &[u8]) -> std::io::Result<bool> {
+    d.get(10).map(|&b| b != 0).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the disk's device descriptor is too short",
+        )
+    })
+}
+
 /// The volume (`\\?\Volume{…}`, no trailing `\`) of the partition that
 /// starts at `start` on disk `n`, if Windows has one for it.
 pub fn volume_at(n: u32, start: u64) -> Option<String> {

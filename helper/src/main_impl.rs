@@ -237,10 +237,12 @@ fn run(args: &[String], invoker: u32, log: &mut Log) -> u8 {
     ));
     let policy = validate::policy(&req, std::env::var("FUSABIT_IMAGES_ONLY").ok().as_deref());
     // Windows: drive letters and automount an earlier run could not put
-    // back (it ended without restoring them) are put back first.
+    // back (it ended without restoring them) are put back first, with
+    // temporary drive letters and mount folders a crash left.
     #[cfg(windows)]
     if ROOT.load(std::sync::atomic::Ordering::Relaxed) {
         fusabit_disk_io::winguard::recover(&fusabit_helper::execute::guard_dir());
+        fusabit_disk_io::winletter::sweep_mount_folders();
     }
     let inv = match discover() {
         Ok(i) => i,

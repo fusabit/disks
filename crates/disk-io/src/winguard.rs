@@ -296,6 +296,10 @@ pub fn recover(dir: &Path) {
     };
     for e in entries.flatten() {
         let path = e.path();
+        if crate::winletter::is_record(&path) {
+            crate::winletter::recover(&path);
+            continue;
+        }
         if path.extension().is_some_and(|x| x == "json") {
             if let Ok(saved) = std::fs::read(&path)
                 .map_err(|e| e.to_string())

@@ -23,6 +23,10 @@ pub mod winbusy;
 #[cfg(windows)]
 pub mod winguard;
 #[cfg(windows)]
+pub mod winletter;
+#[cfg(windows)]
+pub mod winpolicy;
+#[cfg(windows)]
 pub mod winprobe;
 #[cfg(windows)]
 mod winstorage;

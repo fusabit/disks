@@ -18,10 +18,15 @@
 //!   automount off for the run (`winguard`), and with automount off
 //!   Windows does not mount a volume that appears during the run (a
 //!   partition just made, or moved): `Format-Volume` then fails with
-//!   "Invalid Parameter" or "Failed". A mount folder (never a drive
-//!   letter, so Explorer opens nothing) mounts it for the command:
-//!   `%ProgramData%\Fusabit Disks\Mount\<new GUID>`, removed again at
-//!   the end; the guard removes a folder a crash left from the volume.
+//!   "Invalid Parameter" or "Failed". On a fixed disk a mount folder
+//!   (never a drive letter, so Explorer opens nothing) mounts it for the
+//!   command: `%ProgramData%\Fusabit Disks\Mount\<random>`. Removable
+//!   media allow no mount folders ("Add-PartitionAccessPath : Not
+//!   Supported"): there it gets a temporary drive letter hidden from
+//!   Explorer and AutoPlay (`winletter::TempLetter`). Either is taken
+//!   away again here after the script, whatever happened in it
+//!   (`winletter::remove_mount_folder`, `TempLetter::release`); the
+//!   helper sweeps what a crash left when it starts.
 
 use std::process::{Command, Stdio};
 
@@ -44,28 +49,47 @@ function Part {
   if ($p.Count -ne 1) { throw "No partition starts at byte $at on disk $n." }
   $p[0]
 }
-# Runs $body (given the folder) with the partition's volume mounted at a
-# new, empty private folder (never a drive letter), then removes that
-# mount point again.
+# Options disk-io sets besides the arguments ('' when not set).
+function Opt([string]$name) { $v = [Environment]::GetEnvironmentVariable("FUSABIT_O_$name"); if ($null -eq $v) { '' } else { $v } }
+# Runs $body (given where the volume is mounted) with the partition's
+# volume mounted for the command, then takes that mount point away again:
+# - a volume that has a drive letter or folder already is used there;
+# - fixed disks: a new, empty private folder disk-io names (FOLDER);
+# - removable media, where Windows allows no mount folders: a temporary
+#   drive letter disk-io reserved and hid from Explorer and AutoPlay
+#   (LETTER). disk-io removes either again if this script could not.
 function Mounted([scriptblock]$body) {
-  if (-not $env:ProgramData) { throw 'ProgramData is not set.' }
-  $top = Join-Path $env:ProgramData 'Fusabit Disks'
-  $base = Join-Path $top 'Mount'
-  [void][IO.Directory]::CreateDirectory($base)
-  foreach ($d in @($top, $base)) {
-    if (([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "$d is a link; refusing to mount a volume there." }
+  $have = @((Part).AccessPaths | Where-Object { $_ -and $_ -notlike '\\?\*' })
+  if ($have.Count) { return (& $body $have[0]) }
+  $letter = Opt 'LETTER'
+  if ($letter) {
+    if ($letter -notmatch '^[D-Z]:$') { throw "bad temporary drive letter: $letter" }
+    $mp = "$letter\"
+  } else {
+    $dir = Opt 'FOLDER'
+    if (-not $dir) { throw 'no mount folder was given' }
+    $base = Split-Path -Parent $dir
+    $top = Split-Path -Parent $base
+    [void][IO.Directory]::CreateDirectory($base)
+    foreach ($d in @($top, $base)) {
+      if (([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "$d is a link; refusing to mount a volume there." }
+    }
+    if (Test-Path -LiteralPath $dir) { throw "$dir exists already." }
+    [void][IO.Directory]::CreateDirectory($dir)
+    $mp = "$dir\"
   }
-  $dir = Join-Path $base ([guid]::NewGuid().ToString())
-  if (Test-Path -LiteralPath $dir) { throw "$dir exists already." }
-  [void][IO.Directory]::CreateDirectory($dir)
-  $mp = "$dir\"
   try {
     Add-PartitionAccessPath -InputObject (Part) -AccessPath $mp
+  } catch {
+    # Windows refuses mount folders on removable media: disk-io tries
+    # again with a temporary drive letter.
+    if (-not $letter) { [Console]::Error.WriteLine("FUSABIT-FOLDER-REFUSED: $_") }
+    throw
+  }
+  try {
     & $body $mp
   } finally {
-    try { Remove-PartitionAccessPath -InputObject (Part) -AccessPath $mp -Confirm:$false } catch { [Console]::Error.WriteLine("could not remove the mount folder ${mp}: $_") }
-    # Never recursive: once the mount point is gone the folder is empty.
-    try { [IO.Directory]::Delete($dir, $false) } catch { }
+    try { Remove-PartitionAccessPath -InputObject (Part) -AccessPath $mp -Confirm:$false } catch { [Console]::Error.WriteLine("note: the mount point $mp is removed by the helper instead ($_)") }
   }
 }
 # chkdsk.exe of this Windows on the volume mounted at $mp, read-only
@@ -212,11 +236,81 @@ pub fn run(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolError> {
         }
         _ => {}
     }
-    powershell(cmd, verb)
+    if MOUNTS.contains(&verb) {
+        return mounted(cmd, disk, verb);
+    }
+    powershell(cmd, verb, &[])
 }
 
-/// Runs the fixed script of `verb` with the command's arguments.
-fn powershell(cmd: &ToolCommand, verb: &str) -> Result<ToolOutput, ToolError> {
+/// Verbs whose script mounts the volume for the command (`Mounted`).
+const MOUNTS: [&str; 5] = ["format", "label", "scan", "resize", "repair"];
+
+/// What the script says when Windows refuses a mount folder.
+const FOLDER_REFUSED: &str = "FUSABIT-FOLDER-REFUSED";
+
+fn refused_folder(r: &Result<ToolOutput, ToolError>) -> bool {
+    match r {
+        Ok(o) => !o.success && o.text().contains(FOLDER_REFUSED),
+        Err(ToolError::Failed { output, .. }) => output.contains(FOLDER_REFUSED),
+        Err(_) => false,
+    }
+}
+
+/// Adds notes to what a command printed (or to its error).
+fn with_notes(r: Result<ToolOutput, ToolError>, notes: &[String]) -> Result<ToolOutput, ToolError> {
+    if notes.is_empty() {
+        return r;
+    }
+    let extra = notes.join("\n");
+    match r {
+        Ok(mut o) => {
+            o.stderr = format!("{}\n{extra}", o.stderr);
+            Ok(o)
+        }
+        Err(ToolError::Failed { command, output }) => Err(ToolError::Failed {
+            command,
+            output: format!("{output}\n{extra}"),
+        }),
+        e => e,
+    }
+}
+
+/// Runs a verb that needs the volume mounted: at a private folder on a
+/// fixed disk, at a temporary hidden drive letter on removable media
+/// (`winletter`), and takes either away again afterwards in every case.
+fn mounted(cmd: &ToolCommand, disk: &Disk, verb: &str) -> Result<ToolOutput, ToolError> {
+    let n = crate::win::disk_number(disk)
+        .ok_or_else(|| ToolError::Refused(format!("{} is not a Windows disk", disk.id)))?;
+    let failed = |why: String| ToolError::Failed {
+        command: cmd.display(),
+        output: why,
+    };
+    // A disk whose descriptor can't be read is taken for a fixed one: a
+    // refused folder still falls back to a letter.
+    let removable = crate::win::removable_media(n).unwrap_or(false);
+    if !removable {
+        let folder = crate::winletter::new_mount_folder().map_err(failed)?;
+        let folder_text = folder.to_string_lossy().into_owned();
+        let r = powershell(cmd, verb, &[("FOLDER", &folder_text), ("REMOVABLE", "")]);
+        let note = crate::winletter::remove_mount_folder(&folder);
+        if !refused_folder(&r) {
+            return with_notes(r, &note.into_iter().collect::<Vec<_>>());
+        }
+    }
+    let mut letter = crate::winletter::TempLetter::take(n).map_err(failed)?;
+    let l = letter.letter.clone();
+    let r = powershell(cmd, verb, &[("LETTER", &l), ("REMOVABLE", "1")]);
+    let notes = letter.release();
+    with_notes(r, &notes)
+}
+
+/// Runs the fixed script of `verb` with the command's arguments, and
+/// `opts` as options (`Opt` in the script).
+fn powershell(
+    cmd: &ToolCommand,
+    verb: &str,
+    opts: &[(&str, &str)],
+) -> Result<ToolOutput, ToolError> {
     let body = script(verb)
         .ok_or_else(|| ToolError::Refused(format!("unknown command: {}", cmd.display())))?;
     let root = system_root();
@@ -264,6 +358,9 @@ fn powershell(cmd: &ToolCommand, verb: &str) -> Result<ToolOutput, ToolError> {
     );
     for (i, a) in cmd.args.iter().skip(1).enumerate() {
         c.env(format!("FUSABIT_A{}", i + 1), format!(">{a}"));
+    }
+    for (k, v) in opts {
+        c.env(format!("FUSABIT_O_{k}"), v);
     }
     {
         use std::os::windows::process::CommandExt;
@@ -430,7 +527,7 @@ fn eject(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolError> {
     let held = crate::winbusy::lock_volumes_waiting(n, None).map_err(|e| lock_error(cmd, e))?;
     drop(held);
     if disk.image_path.is_some() || disk.is_virtual {
-        return powershell(&image_eject(cmd), "eject-image");
+        return powershell(&image_eject(cmd), "eject-image", &[]);
     }
     crate::win::eject_device(n)
         .map(|()| done("ejected"))
@@ -498,11 +595,97 @@ mod tests {
         assert!(inside.contains("Format-Volume"));
         assert!(PRELUDE.contains("Add-PartitionAccessPath -InputObject (Part) -AccessPath $mp"));
         assert!(PRELUDE.contains("Remove-PartitionAccessPath"));
-        assert!(
-            PRELUDE.contains("[IO.Directory]::Delete($dir, $false)"),
-            "the folder is never removed recursively"
-        );
+        // Folders are removed by disk-io (winletter), never by a script,
+        // and never recursively.
+        assert!(!PRELUDE.contains("Delete(") && !PRELUDE.contains("Remove-Item"));
         assert!(!PRELUDE.contains("-Recurse"));
+        for verb in MOUNTS {
+            assert!(script(verb).unwrap().contains("Mounted {"), "{verb}");
+        }
+    }
+
+    /// Runs the prelude's `Mounted` decision with a fake `Part` and
+    /// `Add-PartitionAccessPath` (nothing is mounted): a volume with a
+    /// letter is used there; otherwise the letter or folder disk-io gave;
+    /// a refused folder says so for disk-io to try a letter.
+    #[test]
+    fn mounted_picks_the_place_disk_io_gave() {
+        let ps = system_root().join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if !ps.exists() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("fusabit-mounted-{}", std::process::id()));
+        let folder = tmp.join("Fusabit Disks").join("Mount").join("abc");
+        let fake = r#"
+$ErrorActionPreference = 'Stop'
+function Part { [pscustomobject]@{ AccessPaths = @($env:T_PATHS -split ';' | Where-Object { $_ }) } }
+function Add-PartitionAccessPath { param($InputObject, $AccessPath) if ($env:T_REFUSE) { throw 'Not Supported' }; "added $AccessPath" }
+function Remove-PartitionAccessPath { param($InputObject, $AccessPath, $Confirm) "removed $AccessPath" }
+"#;
+        let mounted = &PRELUDE[PRELUDE.find("# Options disk-io sets").unwrap()
+            ..PRELUDE.find("# chkdsk.exe of this Windows").unwrap()];
+        let run = |paths: &str, letter: &str, folder: &str, refuse: bool| {
+            let out = Command::new(&ps)
+                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!(
+                    "{fake}{mounted}\nMounted {{ param($mp) \"body $mp\" }}"
+                ))
+                .env("T_PATHS", paths)
+                .env("FUSABIT_O_LETTER", letter)
+                .env("FUSABIT_O_FOLDER", folder)
+                .env("T_REFUSE", if refuse { "1" } else { "" })
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let (ok, out, _) = run(r"\\?\Volume{x}\;E:\", "", "", false);
+        assert!(ok && out.trim() == r"body E:\", "{out}");
+        let (ok, out, _) = run(r"\\?\Volume{x}\", "Z:", "", false);
+        assert!(
+            ok && out.contains(r"added Z:\")
+                && out.contains(r"body Z:\")
+                && out.contains(r"removed Z:\"),
+            "{out}"
+        );
+        let f = folder.to_string_lossy().into_owned();
+        let (ok, out, _) = run(r"\\?\Volume{x}\", "", &f, false);
+        assert!(ok && out.contains(&format!(r"body {f}\")), "{out}");
+        assert!(folder.is_dir(), "the script makes the folder");
+        std::fs::remove_dir(&folder).unwrap();
+        let (ok, _, err) = run(r"\\?\Volume{x}\", "", &f, true);
+        assert!(!ok && err.contains(FOLDER_REFUSED), "{err}");
+        let (ok, _, err) = run(r"\\?\Volume{x}\", "Z:", "", true);
+        assert!(!ok && !err.contains(FOLDER_REFUSED), "{err}");
+        let (ok, _, _) = run(r"\\?\Volume{x}\", "C:", "", false);
+        assert!(!ok, "never C:");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_refused_folder_is_recognised() {
+        let out = |text: &str, success: bool| ToolOutput {
+            success,
+            code: Some(if success { 0 } else { 1 }),
+            stdout: String::new(),
+            stderr: text.into(),
+        };
+        assert!(refused_folder(&Ok(out(
+            "FUSABIT-FOLDER-REFUSED: Not Supported",
+            false
+        ))));
+        assert!(!refused_folder(&Ok(out("FUSABIT-FOLDER-REFUSED", true))));
+        assert!(refused_folder(&Err(ToolError::Failed {
+            command: "x".into(),
+            output: "FUSABIT-FOLDER-REFUSED: Not Supported".into()
+        })));
+        assert!(!refused_folder(&Err(ToolError::Failed {
+            command: "x".into(),
+            output: "Access denied".into()
+        })));
     }
 
     /// The VHD eject sends only the disk number, and the prelude accepts
