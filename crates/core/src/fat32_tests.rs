@@ -34,7 +34,8 @@ impl Image {
             let n = w.data.len() / self.sector;
             match &w.data {
                 Data::Zeros(_) => {
-                    let keys: Vec<u64> = self.data.range(first..first + n).map(|(k, _)| *k).collect();
+                    let keys: Vec<u64> =
+                        self.data.range(first..first + n).map(|(k, _)| *k).collect();
                     for k in keys {
                         self.data.remove(&k);
                     }
@@ -42,7 +43,8 @@ impl Image {
                 Data::Bytes(b) => {
                     for i in 0..n {
                         let s = self.sector as usize;
-                        self.data.insert(first + i, b[i as usize * s..(i as usize + 1) * s].to_vec());
+                        self.data
+                            .insert(first + i, b[i as usize * s..(i as usize + 1) * s].to_vec());
                     }
                 }
             }
@@ -97,9 +99,16 @@ fn check_volume(size: u64, sector: u64, label: &str, cluster: u64) -> Image {
 
     // Layout rules.
     assert!(l.reserved >= 32);
-    assert_eq!(l.data_start() % l.sectors_per_cluster, 0, "data on a cluster boundary");
+    assert_eq!(
+        l.data_start() % l.sectors_per_cluster,
+        0,
+        "data on a cluster boundary"
+    );
     assert!(l.clusters >= MIN_CLUSTERS && l.clusters <= MAX_CLUSTERS);
-    assert!(l.fat_sectors * sector >= (l.clusters + 2) * 4, "the FAT covers every cluster");
+    assert!(
+        l.fat_sectors * sector >= (l.clusters + 2) * 4,
+        "the FAT covers every cluster"
+    );
     // Slightly larger is allowed (the specification's own formula
     // overestimates too): a few sectors, never more.
     assert!(
@@ -116,7 +125,11 @@ fn check_volume(size: u64, sector: u64, label: &str, cluster: u64) -> Image {
     assert_eq!(boot[13] as u64, l.sectors_per_cluster);
     assert_eq!(u16::from_le_bytes([boot[14], boot[15]]) as u64, l.reserved);
     assert_eq!(boot[16], 2);
-    assert_eq!(u16::from_le_bytes([boot[17], boot[18]]), 0, "no fixed root on FAT32");
+    assert_eq!(
+        u16::from_le_bytes([boot[17], boot[18]]),
+        0,
+        "no fixed root on FAT32"
+    );
     assert_eq!(u16::from_le_bytes([boot[19], boot[20]]), 0);
     assert_eq!(u16::from_le_bytes([boot[22], boot[23]]), 0);
     assert_eq!(img.u32_at(28), 2048, "hidden sectors");
@@ -127,7 +140,11 @@ fn check_volume(size: u64, sector: u64, label: &str, cluster: u64) -> Image {
     assert_eq!(u16::from_le_bytes([boot[50], boot[51]]), 6, "backup boot");
     assert_eq!(boot[66], 0x29);
     assert_eq!(img.u32_at(67), 0x1234_ABCD);
-    let want = if label.is_empty() { "NO NAME    ".to_string() } else { format!("{label:<11}") };
+    let want = if label.is_empty() {
+        "NO NAME    ".to_string()
+    } else {
+        format!("{label:<11}")
+    };
     assert_eq!(&boot[71..82], want.as_bytes());
     assert_eq!(&boot[82..90], b"FAT32   ");
     assert_eq!(&boot[510..512], &[0x55, 0xAA]);
@@ -139,7 +156,11 @@ fn check_volume(size: u64, sector: u64, label: &str, cluster: u64) -> Image {
         let base = at * sector;
         assert_eq!(img.u32_at(base), 0x4161_5252);
         assert_eq!(img.u32_at(base + 484), 0x6141_7272);
-        assert_eq!(u64::from(img.u32_at(base + 488)), l.clusters - 1, "free clusters");
+        assert_eq!(
+            u64::from(img.u32_at(base + 488)),
+            l.clusters - 1,
+            "free clusters"
+        );
         assert_eq!(img.u32_at(base + 492), 3, "next free");
         assert_eq!(img.u32_at(base + 508), 0xAA55_0000);
     }
@@ -155,7 +176,9 @@ fn check_volume(size: u64, sector: u64, label: &str, cluster: u64) -> Image {
     }
 
     // The root directory: only the label.
-    let root = img.read(l.data_start() * sector, l.cluster_size() as usize).unwrap();
+    let root = img
+        .read(l.data_start() * sector, l.cluster_size() as usize)
+        .unwrap();
     if label.is_empty() {
         assert!(root.iter().all(|&b| b == 0));
     } else {

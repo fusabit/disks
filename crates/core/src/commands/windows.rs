@@ -35,6 +35,14 @@
 //!   then a disk image detached or a removable disk ejected;
 //! - resume an interrupted move: `fusabit-write-table resume`, a scan,
 //!   and the grow if the move grew it.
+//! - ext2/3/4 with the bundled e2fsprogs, each tool given only the
+//!   partition's bytes (`device_arg`): create and format (the entry typed
+//!   Linux, `mke2fs`), rename (`tune2fs -L`), check (`e2fsck -f -n`),
+//!   repair (`e2fsck -f -y`), resize (our table writer's `edit` and
+//!   `resize2fs`: grow the entry first, shrink the file system first) and
+//!   move (`e2fsck -f -n` before and after our copy, shrinking before and
+//!   growing after it), as on the Mac. Windows gives a Linux partition no
+//!   volume, so nothing has to be locked for them.
 //!
 //! "release" locks the volume (`FSCTL_LOCK_VOLUME`, which fails while any
 //! app has a file open on it: never forced) and dismounts it, inside
@@ -49,6 +57,9 @@ use crate::FsKind;
 pub const GPT_BASIC_DATA: &str = "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}";
 /// GPT type of HFS+ (as macOS sets it), and its MBR type 0xAF.
 pub const GPT_HFS: &str = "{48465300-0000-11aa-aa11-00306543ecac}";
+
+/// GPT type of Linux file systems (ext2/3/4), and its MBR type 0x83.
+pub const GPT_LINUX: &str = "{0fc63daf-8483-4772-8e79-3d69d8477de4}";
 
 /// The one partition a bundled tool may use: the whole disk, limited to
 /// the partition's bytes (`\\.\PhysicalDriveN@start+length`); the
@@ -85,6 +96,75 @@ fn newfs_hfs(disk: &str, dev: &str, name: &str) -> ToolCommand {
         true,
         &["-J", "-v", name, dev],
     )
+}
+
+/// `mke2fs`: ext2/3/4, quick (inode tables and journal not zeroed now,
+/// except ext2's inode tables: it has no flagged groups), as on the Mac;
+/// no `-L` for an empty name.
+fn mke2fs(disk: &str, dev: &str, fs: NewFs, name: &str) -> ToolCommand {
+    let kind = match fs {
+        NewFs::Ext2 => "ext2",
+        NewFs::Ext3 => "ext3",
+        _ => "ext4",
+    };
+    let lazy = if fs == NewFs::Ext2 {
+        "lazy_itable_init=0"
+    } else {
+        "lazy_itable_init=1,lazy_journal_init=1"
+    };
+    let mut args = vec!["-F", "-q", "-t", kind, "-E", lazy];
+    if !name.is_empty() {
+        args.extend(["-L", name]);
+    }
+    args.push(dev);
+    bundled(disk, super::FsTool::Mke2fs, true, &args)
+}
+
+/// `e2fsck -f`: read-only with `-n`; repairing with `-y` (exit 1: errors
+/// were corrected).
+pub fn e2fsck(disk: &str, dev: &str, repair: bool) -> ToolCommand {
+    if repair {
+        ToolCommand {
+            ok_exit: &[0, 1],
+            ..bundled(disk, super::FsTool::E2fsck, true, &["-f", "-y", dev])
+        }
+    } else {
+        bundled(disk, super::FsTool::E2fsck, false, &["-f", "-n", dev])
+    }
+}
+
+/// `resize2fs`: to `size` (whole KiB), or to fill its range.
+fn resize2fs(disk: &str, dev: &str, size: Option<u64>) -> ToolCommand {
+    match size {
+        Some(s) => {
+            let kib = format!("{}K", s / 1024);
+            bundled(disk, super::FsTool::Resize2fs, true, &[dev, &kib])
+        }
+        None => bundled(disk, super::FsTool::Resize2fs, true, &[dev]),
+    }
+}
+
+/// Grows an ext file system at `at` from `len` to `size` bytes: the
+/// table entry first, then a repairing check and `resize2fs` on the new
+/// range.
+fn ext_grow(d: &Disk, n: &str, scheme: &str, at: u64, size: u64) -> Vec<ToolCommand> {
+    let dev = device_arg(n, at, size);
+    vec![
+        super::table_edit(d, scheme, at, Some(size), None),
+        e2fsck(&d.id, &dev, true),
+        resize2fs(&d.id, &dev, None),
+    ]
+}
+
+/// Shrinks an ext file system at `at` from `len` to `size` bytes: a
+/// repairing check and `resize2fs` first, then the table entry.
+fn ext_shrink(d: &Disk, n: &str, scheme: &str, at: u64, len: u64, size: u64) -> Vec<ToolCommand> {
+    let dev = device_arg(n, at, len);
+    vec![
+        e2fsck(&d.id, &dev, true),
+        resize2fs(&d.id, &dev, Some(size)),
+        super::table_edit(d, scheme, at, Some(size), None),
+    ]
 }
 
 /// `fsck_hfs -f`: read-only with `-n`, repairing with `-y`.
@@ -154,6 +234,9 @@ pub fn format_name(fs: NewFs) -> Option<&'static str> {
 pub fn type_arg(fs: NewFs, mbr: bool) -> Result<String, String> {
     if fs == NewFs::HfsPlus {
         return Ok(if mbr { "175".into() } else { GPT_HFS.into() });
+    }
+    if super::is_ext(fs.kind()) {
+        return Ok(if mbr { "131".into() } else { GPT_LINUX.into() });
     }
     if !mbr {
         return Ok(GPT_BASIC_DATA.into());
@@ -251,6 +334,12 @@ pub fn for_operation(
             if *fs == NewFs::HfsPlus {
                 return Ok(vec![add, newfs_hfs(id, &device_arg(n, start, len), &name)]);
             }
+            if super::is_ext(fs.kind()) {
+                return Ok(vec![
+                    add,
+                    mke2fs(id, &device_arg(n, start, len), *fs, &name),
+                ]);
+            }
             if our_fat32(*fs, len) {
                 return Ok(vec![
                     add,
@@ -284,20 +373,26 @@ pub fn for_operation(
             let start = start_of(d, partition)?;
             let s = start.to_string();
             let ty = type_arg(*fs, mbr(before)?)?;
-            if *fs == NewFs::HfsPlus {
-                // Windows gives a partition of an Apple type no volume, so
-                // after only a type change the old file system's volume
-                // could no longer be locked, yet still claimed the sectors
-                // (newfs_hfs: "write (sector 0): Permission denied"). The
-                // entry is made again instead, exactly where it was and
-                // typed HFS+ from the start, like a new HFS+ partition.
+            if *fs == NewFs::HfsPlus || super::is_ext(fs.kind()) {
+                // Windows gives a partition of an Apple or Linux type no
+                // volume, so after only a type change the old file
+                // system's volume could no longer be locked, yet still
+                // claimed the sectors (newfs_hfs: "write (sector 0):
+                // Permission denied"). The entry is made again instead,
+                // exactly where it was and typed for the new file system
+                // from the start, like a new partition.
                 let len = size_of(d, partition)?;
                 let (l, dev) = (len.to_string(), device_arg(n, start, len));
+                let make = if *fs == NewFs::HfsPlus {
+                    newfs_hfs(id, &dev, &name)
+                } else {
+                    mke2fs(id, &dev, *fs, &name)
+                };
                 return Ok(vec![
                     storage(id, true, &["release", n, &s]),
                     storage(id, true, &["delete", n, &s]),
                     storage(id, true, &["add", n, &s, &l, &ty]),
-                    newfs_hfs(id, &dev, &name),
+                    make,
                 ]);
             }
             let len = size_of(d, partition)?;
@@ -337,7 +432,17 @@ pub fn for_operation(
                     format!("{} partitions can't be renamed on Windows.", p.fs.label())
                 })?;
             let name = kind.normalise_name(name)?;
-            let s = start_of(d, partition)?.to_string();
+            let start = start_of(d, partition)?;
+            if super::is_ext(p.fs) {
+                let dev = device_arg(n, start, p.size);
+                return Ok(vec![bundled(
+                    id,
+                    super::FsTool::Tune2fs,
+                    true,
+                    &["-L", &name, &dev],
+                )]);
+            }
+            let s = start.to_string();
             Ok(vec![storage(id, true, &["label", n, &s, &name])])
         }
 
@@ -353,9 +458,10 @@ pub fn for_operation(
                 .find(|p| p.id == *partition)
                 .ok_or_else(|| format!("{partition} is not on this disk."))?;
             let fixed = moves_at_its_size(p.fs);
-            if p.fs != FsKind::Ntfs && fixed.is_none() {
+            let ext = super::is_ext(p.fs);
+            if p.fs != FsKind::Ntfs && !ext && fixed.is_none() {
                 return Err(format!(
-                    "{} partitions can't be resized on Windows yet: only NTFS can.",
+                    "{} partitions can't be resized on Windows yet: only NTFS and ext2/3/4 can.",
                     p.fs.label()
                 ));
             }
@@ -378,7 +484,7 @@ pub fn for_operation(
                 }
                 let scheme = if mbr(before)? { "MBR" } else { "GPT" };
                 let tag = super::move_tag(p.fs)?;
-                let check = |at: u64| fixed_check(id, n, p.fs, at, p.size);
+                let check = |at: u64| read_only_check(id, n, p.fs, at, p.size);
                 return Ok(vec![
                     check(from),
                     ToolCommand {
@@ -400,10 +506,48 @@ pub fn for_operation(
                     check(to),
                 ]);
             }
+            let to = new_start.unwrap_or(from);
+            if ext {
+                // ext2/3/4 like on the Mac: resized in place with our table
+                // writer and resize2fs; a move checks (read-only), shrinks
+                // first, copies, checks the copy and grows last.
+                let scheme = super::disk_scheme(d)?;
+                let mut cmds = Vec::new();
+                if to != from {
+                    cmds.push(e2fsck(id, &device_arg(n, from, p.size), false));
+                }
+                let mut len = current;
+                if size < current {
+                    cmds.extend(ext_shrink(d, n, scheme, from, p.size, size));
+                    len = size;
+                }
+                if to != from {
+                    cmds.push(ToolCommand {
+                        program: Program::PartitionTable,
+                        ..ToolCommand::new(
+                            id,
+                            true,
+                            &[
+                                "move",
+                                id,
+                                scheme,
+                                &from.to_string(),
+                                &to.to_string(),
+                                &len.to_string(),
+                                "-",
+                            ],
+                        )
+                    });
+                    cmds.push(e2fsck(id, &device_arg(n, to, len), false));
+                }
+                if size > len {
+                    cmds.extend(ext_grow(d, n, scheme, to, size));
+                }
+                return Ok(cmds);
+            }
             let resize = |at: u64, to: u64| {
                 storage(id, true, &["resize", n, &at.to_string(), &to.to_string()])
             };
-            let to = new_start.unwrap_or(from);
             if to == from {
                 return Ok(if size == current {
                     vec![]
@@ -461,6 +605,8 @@ pub fn for_operation(
             let s = start.to_string();
             let fix = if p.fs == FsKind::HfsPlus {
                 fsck_hfs(id, &device_arg(n, start, p.size), true)
+            } else if super::is_ext(p.fs) {
+                e2fsck(id, &device_arg(n, start, p.size), true)
             } else {
                 storage(id, true, &["repair", n, &s])
             };
@@ -521,11 +667,14 @@ pub fn moves_at_its_size(fs: FsKind) -> Option<&'static str> {
 }
 
 /// The read-only check before and after a move (and of a resumed one's
-/// copy): `fsck_hfs -n` for HFS+, `scan` (chkdsk without changes, its
-/// exit code read; NTFS: `Repair-Volume -Scan`) for the others.
-fn fixed_check(id: &str, n: &str, fs: FsKind, at: u64, len: u64) -> ToolCommand {
+/// copy): `fsck_hfs -n` for HFS+, `e2fsck -f -n` for ext2/3/4, `scan`
+/// (chkdsk without changes, its exit code read; NTFS: `Repair-Volume
+/// -Scan`) for the others.
+fn read_only_check(id: &str, n: &str, fs: FsKind, at: u64, len: u64) -> ToolCommand {
     if fs == FsKind::HfsPlus {
         fsck_hfs(id, &device_arg(n, at, len), false)
+    } else if super::is_ext(fs) {
+        e2fsck(id, &device_arg(n, at, len), false)
     } else {
         storage(id, false, &["scan", n, &at.to_string()])
     }
@@ -556,6 +705,9 @@ pub fn verify(d: &Disk, partition: &str) -> Result<Option<ToolCommand>, String> 
     let start = start_of(d, partition)?;
     if p.fs == FsKind::HfsPlus {
         return Ok(Some(fsck_hfs(&d.id, &device_arg(&n, start, p.size), false)));
+    }
+    if super::is_ext(p.fs) {
+        return Ok(Some(e2fsck(&d.id, &device_arg(&n, start, p.size), false)));
     }
     Ok(Some(storage(
         &d.id,
@@ -610,8 +762,8 @@ pub fn eject_disk(d: &Disk) -> Result<ToolCommand, String> {
 /// goes on from its progress record (`fusabit-write-table resume`, the
 /// volume at `from` locked for the whole copy), then the copy is checked
 /// (chkdsk, `Repair-Volume -Scan` or `fsck_hfs`) and, when the move also
-/// grew an NTFS partition, grown. NTFS, FAT16/32, exFAT and HFS+ move on
-/// Windows.
+/// grew an NTFS or ext partition, grown. NTFS, ext2/3/4, FAT16/32, exFAT
+/// and HFS+ move on Windows.
 pub fn resume_move(
     d: &Disk,
     from: u64,
@@ -623,14 +775,15 @@ pub fn resume_move(
     let id = d.id.as_str();
     let n = number_of(d)?;
     let block = super::block_of(d);
-    if fs != FsKind::Ntfs && moves_at_its_size(fs).is_none() {
+    let grows = fs == FsKind::Ntfs || super::is_ext(fs);
+    if !grows && moves_at_its_size(fs).is_none() {
         return Err(format!(
             "A move of {} can't be finished on Windows.",
             fs.label()
         ));
     }
     let tag = super::move_tag(fs)?;
-    if len == 0 || len % block != 0 || size < len || (fs != FsKind::Ntfs && size != len) {
+    if len == 0 || len % block != 0 || size < len || (!grows && size != len) {
         return Err("The interrupted move's record is not valid.".into());
     }
     if !d
@@ -663,8 +816,10 @@ pub fn resume_move(
             ],
         )
     }];
-    cmds.push(fixed_check(id, &n, fs, to, len));
-    if size > len {
+    cmds.push(read_only_check(id, &n, fs, to, len));
+    if size > len && super::is_ext(fs) {
+        cmds.extend(ext_grow(d, &n, scheme, to, size));
+    } else if size > len {
         cmds.push(storage(
             id,
             true,
@@ -684,6 +839,10 @@ pub fn named_start(cmd: &ToolCommand) -> Option<u64> {
         // Our FAT32 format of a partition an `add` of the step just made.
         return match cmd.args.first().map(String::as_str) {
             Some("fat32") => cmd.args.get(3).and_then(|a| a.parse().ok()),
+            // An ext grow after a move: the entry at its new start.
+            Some("edit") if disk_number(&cmd.disk).is_some() => {
+                cmd.args.get(3).and_then(|a| a.parse().ok())
+            }
             _ => None,
         };
     }
@@ -728,9 +887,41 @@ pub fn change(cmd: &ToolCommand, d_label: impl Fn(&str) -> String) -> Option<Str
                     "formatted the partition at {at} as HFS+, named \u{201c}{name}\u{201d}"
                 ))
             }
-            super::FsTool::FsckHfs => {
+            super::FsTool::FsckHfs | super::FsTool::E2fsck => {
                 Some(format!("repaired the file system of the partition at {at}"))
             }
+            super::FsTool::Mke2fs => {
+                let kind = a
+                    .iter()
+                    .position(|x| *x == "-t")
+                    .and_then(|i| a.get(i + 1))
+                    .copied()
+                    .unwrap_or("ext4");
+                Some(
+                    match a.iter().position(|x| *x == "-L").and_then(|i| a.get(i + 1)) {
+                        Some(name) => format!(
+                        "formatted the partition at {at} as {kind}, named \u{201c}{name}\u{201d}"
+                    ),
+                        None => format!("formatted the partition at {at} as {kind}, no name"),
+                    },
+                )
+            }
+            super::FsTool::Tune2fs => Some(match a.as_slice() {
+                ["-L", "", _] => format!("removed the name of the partition at {at}"),
+                ["-L", name, _] => {
+                    format!("renamed the partition at {at} to \u{201c}{name}\u{201d}")
+                }
+                _ => return None,
+            }),
+            super::FsTool::Resize2fs => Some(match a.as_slice() {
+                [_, kib] => format!(
+                    "resized the ext file system of the partition at {at} to {}",
+                    size(
+                        &(kib.trim_end_matches('K').parse::<u64>().unwrap_or(0) * 1024).to_string()
+                    )
+                ),
+                _ => format!("grew the ext file system of the partition at {at} to fill it"),
+            }),
             _ => None,
         };
     }

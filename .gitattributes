@@ -1,2 +1,4 @@
 # Patches are applied byte for byte (git apply): never converted to CRLF.
 third-party/patches/*.patch -text
+# Run by Git for Windows' sh: LF only, also on a Windows checkout.
+third-party/windows/e2fs/*.sh text eol=lf

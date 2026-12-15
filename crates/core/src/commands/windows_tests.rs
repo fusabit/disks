@@ -215,8 +215,8 @@ fn windows_offers_only_what_it_can_do() {
             .message
     };
     assert_eq!(
-        e(create(NewFs::Ext4, "")),
-        "ext4 can't be made on Windows. Choose exFAT, FAT32, FAT16, NTFS or HFS+."
+        e(create(NewFs::Apfs, "")),
+        "APFS can't be made on Windows. Choose exFAT, FAT32, FAT16, NTFS, HFS+ or ext2/3/4."
     );
     let mut big = create(NewFs::Fat32, "BIG");
     if let Operation::CreatePartition { size, .. } = &mut big {
@@ -228,7 +228,10 @@ fn windows_offers_only_what_it_can_do() {
     let p = run(d, &[big]);
     assert_eq!(p.error, None);
     let c = &p.steps[0].commands;
-    assert!(c[1].starts_with(&format!("fusabit-write-table fat32 {DISK} GPT ")), "{c:?}");
+    assert!(
+        c[1].starts_with(&format!("fusabit-write-table fat32 {DISK} GPT ")),
+        "{c:?}"
+    );
     assert!(c[2].starts_with("windows-storage scan 7 "), "{c:?}");
     assert!(e(Operation::Repair {
         disk: DISK.into(),
@@ -354,15 +357,15 @@ fn repair_releases_the_volume_then_fixes_it() {
             format!("windows-storage repair 7 {at}"),
         ]
     );
-    // Nothing on Windows repairs ext4.
+    // Nothing on Windows repairs btrfs.
     let mut d = disk(PartitionScheme::Gpt);
-    d.partitions[1].fs = FsKind::Ext4;
+    d.partitions[1].fs = FsKind::Btrfs;
     let p = run(d, &[repair(2)]);
     assert!(p
         .error
         .unwrap()
         .message
-        .contains("ext4 partitions can't be repaired on Windows"));
+        .contains("btrfs partitions can't be repaired on Windows"));
 }
 
 #[test]
@@ -373,7 +376,7 @@ fn checks_are_read_only_and_only_for_what_windows_can_check() {
     assert_eq!(c.program, Program::WinStorage);
     assert_eq!(c.args, ["scan", "7", &NTFS_AT.to_string()]);
     let mut d = disk(PartitionScheme::Gpt);
-    d.partitions[1].fs = FsKind::Ext4;
+    d.partitions[1].fs = FsKind::Btrfs;
     assert_eq!(verify(&d, "Harddisk7Partition2").unwrap(), None);
     assert!(verify(&d, "Harddisk7Partition9").is_err());
 }
@@ -642,7 +645,10 @@ fn fat_and_exfat_move_at_their_size_with_chkdsk_before_and_after() {
             .error
             .unwrap()
             .message;
-        assert!(e.contains("can be moved") || e.contains("moved at their size"), "{fs:?}: {e}");
+        assert!(
+            e.contains("can be moved") || e.contains("moved at their size"),
+            "{fs:?}: {e}"
+        );
         let p = run(d, &[]);
         let info = p.previews[0]
             .resize
@@ -661,7 +667,11 @@ fn fat_and_exfat_move_at_their_size_with_chkdsk_before_and_after() {
 fn interrupted_fat_exfat_and_hfs_moves_resume_and_are_checked() {
     let to = FREE_AT;
     for (fs, tag, check) in [
-        (FsKind::Exfat, "exfat", format!("windows-storage scan 7 {to}")),
+        (
+            FsKind::Exfat,
+            "exfat",
+            format!("windows-storage scan 7 {to}"),
+        ),
         (FsKind::Fat32, "fat", format!("windows-storage scan 7 {to}")),
         (
             FsKind::HfsPlus,
@@ -744,7 +754,14 @@ fn fat32_over_32_gb_uses_our_formatter_and_chkdsk() {
         ..ToolCommand::new(
             DISK,
             true,
-            &["fat32", DISK, "GPT", &EXFAT_AT.to_string(), &big.to_string(), "BIG"],
+            &[
+                "fat32",
+                DISK,
+                "GPT",
+                &EXFAT_AT.to_string(),
+                &big.to_string(),
+                "BIG",
+            ],
         )
     };
     assert_eq!(named_start(&cmd), Some(EXFAT_AT));
@@ -767,4 +784,170 @@ fn fat32_over_32_gb_uses_our_formatter_and_chkdsk() {
         },
     );
     assert!(c[1].starts_with("windows-storage format 7 "), "{c:?}");
+}
+
+fn ext_disk(scheme: PartitionScheme) -> Disk {
+    let mut d = disk(scheme);
+    let p = &mut d.partitions[1];
+    p.fs = FsKind::Ext4;
+    p.type_name = Some("Linux filesystem".into());
+    p.mount_point = None;
+    p.resize_limits = Some(ResizeLimits {
+        min: 100 * MIB,
+        max: 300 * MIB,
+        estimated: true,
+        ..Default::default()
+    });
+    d
+}
+
+#[test]
+fn ext_is_made_renamed_checked_and_repaired_by_e2fsprogs_on_one_partition_only() {
+    let dev = |start: u64, len: u64| format!(r"\\.\PhysicalDrive7@{start}+{len}");
+    // Create: our entry typed Linux, then mke2fs (quick) on its bytes.
+    let c = commands(disk(PartitionScheme::Gpt), create(NewFs::Ext4, "linux"));
+    assert_eq!(
+        c,
+        vec![
+            format!(
+                "windows-storage add 7 {FREE_AT} {} '{GPT_LINUX}'",
+                300 * MIB
+            ),
+            format!(
+                "mke2fs -F -q -t ext4 -E 'lazy_itable_init=1,lazy_journal_init=1' -L linux '{}'",
+                dev(FREE_AT, 300 * MIB)
+            ),
+        ]
+    );
+    // MBR: type 0x83; no name, no -L; ext2 writes its inode tables.
+    let c = commands(disk(PartitionScheme::Mbr), create(NewFs::Ext2, ""));
+    assert!(c[0].ends_with(" 131"), "{c:?}");
+    assert_eq!(
+        c[1],
+        format!(
+            "mke2fs -F -q -t ext2 -E 'lazy_itable_init=0' '{}'",
+            dev(FREE_AT, 300 * MIB)
+        )
+    );
+    // Format NTFS as ext3: released, the entry made again typed Linux.
+    let c = commands(
+        disk(PartitionScheme::Gpt),
+        Operation::FormatPartition {
+            disk: DISK.into(),
+            partition: "Harddisk7Partition2".into(),
+            offset: None,
+            fs: NewFs::Ext3,
+            name: "".into(),
+        },
+    );
+    let at = EXFAT_AT.to_string();
+    assert_eq!(
+        c[..3],
+        [
+            format!("windows-storage release 7 {at}"),
+            format!("windows-storage delete 7 {at}"),
+            format!("windows-storage add 7 {at} {} '{GPT_LINUX}'", 300 * MIB),
+        ]
+    );
+    assert!(c[3].starts_with("mke2fs -F -q -t ext3 "), "{c:?}");
+    // Rename, check, repair.
+    let c = commands(
+        ext_disk(PartitionScheme::Gpt),
+        Operation::RenamePartition {
+            disk: DISK.into(),
+            partition: "Harddisk7Partition2".into(),
+            offset: None,
+            name: "home".into(),
+        },
+    );
+    assert_eq!(
+        c,
+        vec![format!("tune2fs -L home '{}'", dev(EXFAT_AT, 300 * MIB))]
+    );
+    let d = ext_disk(PartitionScheme::Gpt);
+    let v = verify(&d, "Harddisk7Partition2").unwrap().unwrap();
+    assert!(!v.writes);
+    assert_eq!(
+        v.display(),
+        format!("e2fsck -f -n '{}'", dev(EXFAT_AT, 300 * MIB))
+    );
+    let c = commands(
+        ext_disk(PartitionScheme::Gpt),
+        Operation::Repair {
+            disk: DISK.into(),
+            partition: Some("Harddisk7Partition2".into()),
+            offset: None,
+        },
+    );
+    assert_eq!(c[1], format!("e2fsck -f -y '{}'", dev(EXFAT_AT, 300 * MIB)));
+}
+
+#[test]
+fn ext_resizes_with_the_table_writer_and_resize2fs_like_on_the_mac() {
+    let dev = |start: u64, len: u64| format!(r"\\.\PhysicalDrive7@{start}+{len}");
+    let at = EXFAT_AT;
+    // Grow: the entry first, then e2fsck and resize2fs on the new range.
+    let c = commands(ext_disk(PartitionScheme::Gpt), resize(2, 400 * MIB, None));
+    assert_eq!(
+        c,
+        vec![
+            format!("fusabit-write-table edit {DISK} GPT {at} {} -", 400 * MIB),
+            format!("e2fsck -f -y '{}'", dev(at, 400 * MIB)),
+            format!("resize2fs '{}'", dev(at, 400 * MIB)),
+        ]
+    );
+    // Shrink: the file system first, then the entry.
+    let c = commands(ext_disk(PartitionScheme::Gpt), resize(2, 200 * MIB, None));
+    assert_eq!(
+        c,
+        vec![
+            format!("e2fsck -f -y '{}'", dev(at, 300 * MIB)),
+            format!("resize2fs '{}' 204800K", dev(at, 300 * MIB)),
+            format!("fusabit-write-table edit {DISK} GPT {at} {} -", 200 * MIB),
+        ]
+    );
+    // Move right while shrinking: check, shrink, copy, check the copy.
+    let to = at + 100 * MIB;
+    let c = commands(
+        ext_disk(PartitionScheme::Gpt),
+        resize(2, 200 * MIB, Some(to)),
+    );
+    assert_eq!(
+        c,
+        vec![
+            format!("e2fsck -f -n '{}'", dev(at, 300 * MIB)),
+            format!("e2fsck -f -y '{}'", dev(at, 300 * MIB)),
+            format!("resize2fs '{}' 204800K", dev(at, 300 * MIB)),
+            format!("fusabit-write-table edit {DISK} GPT {at} {} -", 200 * MIB),
+            format!(
+                "fusabit-write-table move {DISK} GPT {at} {to} {} -",
+                200 * MIB
+            ),
+            format!("e2fsck -f -n '{}'", dev(to, 200 * MIB)),
+        ]
+    );
+    // The grow after a move names the entry at its new start: checked on
+    // a fresh scan.
+    let cmd = super::super::table_edit(&ext_disk(PartitionScheme::Gpt), "GPT", to, Some(MIB), None);
+    assert_eq!(named_start(&cmd), Some(to));
+}
+
+#[test]
+fn interrupted_ext_moves_resume_check_and_grow() {
+    let d = ext_disk(PartitionScheme::Gpt);
+    let to = FREE_AT;
+    let c: Vec<String> = resume_move(&d, EXFAT_AT, to, 300 * MIB, 400 * MIB, FsKind::Ext4)
+        .unwrap()
+        .iter()
+        .map(ToolCommand::display)
+        .collect();
+    assert_eq!(c.len(), 5, "{c:?}");
+    assert!(c[0].starts_with("fusabit-write-table resume "), "{c:?}");
+    assert!(c[0].ends_with(" -"), "{c:?}");
+    assert_eq!(
+        c[1],
+        format!(r"e2fsck -f -n '\\.\PhysicalDrive7@{to}+{}'", 300 * MIB)
+    );
+    assert!(c[2].starts_with("fusabit-write-table edit "), "{c:?}");
+    assert!(c[4].starts_with("resize2fs "), "{c:?}");
 }

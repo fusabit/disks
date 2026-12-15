@@ -130,3 +130,31 @@ x86_64), statically linked.
   [licenses/winpthreads-COPYING.txt](licenses/winpthreads-COPYING.txt)),
   LLVM's compiler-rt (Apache 2.0 with LLVM Exceptions,
   [licenses/llvm-mingw-LLVM-LICENSE.txt](licenses/llvm-mingw-LLVM-LICENSE.txt)).
+
+## Windows: e2fsprogs 1.47.4
+
+Programs (Windows only, `fs-tools\` in the install folder): `mke2fs.exe`,
+`e2fsck.exe`, `resize2fs.exe`, `tune2fs.exe` and `e2label.exe` (tune2fs
+under e2fsprogs' own second name). Separate executables, started as their
+own processes, never linked into Fusabit Disks. Built by
+`scripts\windows\build-fs-tools.ps1` (configure and make through
+[windows/e2fs/build-e2fsprogs.sh](windows/e2fs/build-e2fsprogs.sh)) with
+llvm-mingw 20261202 (UCRT, x86_64), statically linked.
+
+- Source: the same archive as above (SHA-256
+  `da274408bebbfd13a5a2fc3cfc66e3ffff17c48534673aa67f88d49b99123b96`).
+- Changes: [patches/e2fsprogs-1.47.4-windows.patch](patches/e2fsprogs-1.47.4-windows.patch)
+  (e2fsprogs' POSIX I/O instead of its Windows I/O, device sizes through
+  our layer, `e2label.exe` recognised by name), our shared device layer
+  [windows/fusabit-dev.c](windows/fusabit-dev.c) (every read and write
+  limited to one partition's byte range, `\\.\PhysicalDriveN@start+length`,
+  with a write-back cache of 1 MiB blocks) and
+  [windows/e2fs/](windows/e2fs/) (`fusabit-e2fs.c`, `fusabit-e2fs.h` and
+  stand-in headers for what POSIX calls Windows lacks).
+- Licences: as for e2fsprogs above:
+  [licenses/e2fsprogs-NOTICE.txt](licenses/e2fsprogs-NOTICE.txt) (with the
+  full GPL v2),
+  [licenses/e2fsprogs-libuuid-COPYING.txt](licenses/e2fsprogs-libuuid-COPYING.txt),
+  [licenses/e2fsprogs-libet-MIT.txt](licenses/e2fsprogs-libet-MIT.txt), and
+  the LGPL v2 in [licenses/ntfs-3g-COPYING.LIB.txt](licenses/ntfs-3g-COPYING.LIB.txt).
+  Runtime linked into them: as for the HFS+ tools above.

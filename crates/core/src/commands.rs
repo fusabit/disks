@@ -76,8 +76,16 @@ pub enum FsTool {
 }
 
 impl FsTool {
-    /// The tools bundled with the Windows app.
-    pub const WINDOWS: [FsTool; 2] = [FsTool::NewfsHfs, FsTool::FsckHfs];
+    /// The tools bundled with the Windows app (e2fsprogs' e2label is
+    /// bundled too, as tune2fs under its own name; we run tune2fs).
+    pub const WINDOWS: [FsTool; 6] = [
+        FsTool::NewfsHfs,
+        FsTool::FsckHfs,
+        FsTool::Mke2fs,
+        FsTool::E2fsck,
+        FsTool::Resize2fs,
+        FsTool::Tune2fs,
+    ];
 
     pub const ALL: [FsTool; 9] = [
         FsTool::Mke2fs,

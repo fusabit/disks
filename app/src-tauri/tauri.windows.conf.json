@@ -22,7 +22,17 @@
       "../../third-party/licenses/mingw-w64-runtime-COPYING.txt": "third-party/licenses/mingw-w64-runtime-COPYING.txt",
       "../../third-party/licenses/winpthreads-COPYING.txt": "third-party/licenses/winpthreads-COPYING.txt",
       "../../third-party/licenses/llvm-mingw-LLVM-LICENSE.txt": "third-party/licenses/llvm-mingw-LLVM-LICENSE.txt",
-      "../../third-party/patches/hfsprogs-540.1-windows.patch": "third-party/patches/hfsprogs-540.1-windows.patch"
+      "../../third-party/patches/hfsprogs-540.1-windows.patch": "third-party/patches/hfsprogs-540.1-windows.patch",
+      "../../target/fs-tools/bin/mke2fs.exe": "fs-tools/mke2fs.exe",
+      "../../target/fs-tools/bin/e2fsck.exe": "fs-tools/e2fsck.exe",
+      "../../target/fs-tools/bin/resize2fs.exe": "fs-tools/resize2fs.exe",
+      "../../target/fs-tools/bin/tune2fs.exe": "fs-tools/tune2fs.exe",
+      "../../target/fs-tools/bin/e2label.exe": "fs-tools/e2label.exe",
+      "../../third-party/licenses/e2fsprogs-NOTICE.txt": "third-party/licenses/e2fsprogs-NOTICE.txt",
+      "../../third-party/licenses/e2fsprogs-libuuid-COPYING.txt": "third-party/licenses/e2fsprogs-libuuid-COPYING.txt",
+      "../../third-party/licenses/e2fsprogs-libet-MIT.txt": "third-party/licenses/e2fsprogs-libet-MIT.txt",
+      "../../third-party/licenses/ntfs-3g-COPYING.LIB.txt": "third-party/licenses/ntfs-3g-COPYING.LIB.txt",
+      "../../third-party/patches/e2fsprogs-1.47.4-windows.patch": "third-party/patches/e2fsprogs-1.47.4-windows.patch"
     },
     "windows": {
       "webviewInstallMode": { "type": "embedBootstrapper" },

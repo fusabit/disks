@@ -159,10 +159,25 @@ fn hold(disk: &str) -> Result<Box<dyn Hold>, String> {
 /// The start of a partition a command names that the step's snapshot
 /// `disk` does not list (an earlier command of the step made or moved
 /// it): the helper scans again first, so `disk-io` checks the command
-/// against the disk as it is then.
-fn needs_rescan(cmd: &ToolCommand, disk: &Disk) -> Option<u64> {
+/// against the disk as it is then. A bundled tool's range must also be
+/// the partition's size: after the step's table `edit` (an ext resize)
+/// the snapshot still lists the old one. Returns the start, and the size
+/// to wait for.
+fn needs_rescan(cmd: &ToolCommand, disk: &Disk) -> Option<(u64, Option<u64>)> {
     let at = commands::windows::named_start(cmd)?;
-    (!disk.partitions.iter().any(|p| p.offset == Some(at))).then_some(at)
+    let len = match cmd.program {
+        Program::Bundled(_) => cmd
+            .args
+            .iter()
+            .find_map(|a| commands::windows::parse_device_arg(a))
+            .map(|(_, _, len)| len),
+        _ => None,
+    };
+    let listed = disk
+        .partitions
+        .iter()
+        .any(|p| p.offset == Some(at) && len.map_or(true, |l| p.size == l));
+    (!listed).then_some((at, len))
 }
 
 /// The range of a Windows `add` where the step's snapshot `disk` still
@@ -845,7 +860,7 @@ fn run_commands(
             // or moved: wait for macOS to list it, then use its
             // identifier.
             let waited = std::time::Instant::now();
-            let found = wait_for_partition(scan, &id, offset, pins);
+            let found = wait_for_partition(scan, &id, offset, None, pins);
             crate::log::time("wait for the new partition to be listed", waited);
             let (fresh, new_id) = match found {
                 Ok(x) => x,
@@ -858,9 +873,9 @@ fn run_commands(
         }
         // A partition an earlier command of this step made or moved
         // (Windows names it by its start): checked on a fresh scan.
-        if let Some(at) = needs_rescan(&cmd, &disk) {
+        if let Some((at, len)) = needs_rescan(&cmd, &disk) {
             let waited = std::time::Instant::now();
-            let found = wait_for_partition(scan, &id, at, pins);
+            let found = wait_for_partition(scan, &id, at, len, pins);
             crate::log::time("wait for the partition to be listed", waited);
             disk = match found {
                 Ok((fresh, _)) => fresh,
@@ -1411,6 +1426,7 @@ fn wait_for_partition(
     scan: Scan,
     disk: &str,
     offset: u64,
+    len: Option<u64>,
     pins: &Pins,
 ) -> Result<(Disk, String), String> {
     for attempt in 0..20 {
@@ -1424,7 +1440,11 @@ fn wait_for_partition(
         let found = d
             .partitions
             .iter()
-            .find(|p| p.offset.is_some_and(|o| o >= offset && o - offset < MIB))
+            .find(|p| match len {
+                // Exactly there, with exactly this size.
+                Some(l) => p.offset == Some(offset) && p.size == l,
+                None => p.offset.is_some_and(|o| o >= offset && o - offset < MIB),
+            })
             .map(|p| p.id.clone());
         if let Some(id) = found {
             return Ok((d, id));
@@ -1532,15 +1552,31 @@ mod tests {
         let d = win_disk(&[(MIB, 300 * MIB)]);
         let at = 1300 * MIB;
         let fmt = win_cmd(&["format", "4", &at.to_string(), "FAT", "NEW", "6"]);
-        assert_eq!(needs_rescan(&fmt, &d), Some(at));
+        assert_eq!(needs_rescan(&fmt, &d), Some((at, None)));
         let scan_new = win_cmd(&["scan", "4", &at.to_string()]);
-        assert_eq!(needs_rescan(&scan_new, &d), Some(at));
+        assert_eq!(needs_rescan(&scan_new, &d), Some((at, None)));
         // Listed already, or naming no partition: no extra scan.
         let known = win_cmd(&["label", "4", &MIB.to_string(), "X"]);
         assert_eq!(needs_rescan(&known, &d), None);
         let add = win_cmd(&["add", "4", &at.to_string(), "1", "6"]);
         assert_eq!(needs_rescan(&add, &d), None);
         assert_eq!(needs_rescan(&win_cmd(&["release", "4", "all"]), &d), None);
+    }
+
+    /// An ext grow edits the entry, then runs e2fsck and resize2fs on the
+    /// new range: they wait for a scan that lists the new size.
+    #[test]
+    fn a_bundled_tool_after_a_resize_waits_for_the_new_size() {
+        let d = win_disk(&[(MIB, 300 * MIB)]);
+        let tool = |len: u64| ToolCommand {
+            program: Program::Bundled(commands::FsTool::E2fsck),
+            ..win_cmd(&["-f", "-y", &commands::windows::device_arg("4", MIB, len)])
+        };
+        assert_eq!(needs_rescan(&tool(300 * MIB), &d), None);
+        assert_eq!(
+            needs_rescan(&tool(500 * MIB), &d),
+            Some((MIB, Some(500 * MIB)))
+        );
     }
 
     /// Format as HFS+ deletes the entry and adds it again in one step:

@@ -96,15 +96,19 @@ impl NewFs {
         NewFs::Ext2,
     ];
 
-    /// What Windows can make (natively, `Format-Volume`), in the same
-    /// order: no APFS, HFS+ or ext yet.
-    /// HFS+ with the bundled newfs_hfs (`commands::windows`).
-    pub const WINDOWS: [NewFs; 5] = [
+    /// What Windows can make, in the same order: natively
+    /// (`Format-Volume`; FAT32 over 32 GB by `crate::fat32`), HFS+ with the
+    /// bundled newfs_hfs and ext2/3/4 with the bundled mke2fs
+    /// (`commands::windows`). No APFS.
+    pub const WINDOWS: [NewFs; 8] = [
         NewFs::Exfat,
         NewFs::Fat32,
         NewFs::Fat16,
         NewFs::Ntfs,
         NewFs::HfsPlus,
+        NewFs::Ext4,
+        NewFs::Ext3,
+        NewFs::Ext2,
     ];
 
     /// The file systems the dialogs offer on this platform.
@@ -892,14 +896,20 @@ pub fn safe_minimum(os_minimum: u64) -> u64 {
 }
 
 /// Why a partition with this file system can't be resized, if it can't.
-/// Windows (`Resize-Partition`) resizes only NTFS so far.
+/// Windows resizes NTFS (`Resize-Partition`) and ext2/3/4 (the bundled
+/// resize2fs).
 fn resize_unsupported(d: &Disk, fs: FsKind) -> Option<String> {
     if d.is_windows() && fs == FsKind::HfsPlus {
         return Some(crate::commands::windows::HFS_FIXED_SIZE.into());
     }
-    if d.is_windows() && fs != FsKind::Ntfs && fs != FsKind::Exfat {
+    if d.is_windows()
+        && !matches!(
+            fs,
+            FsKind::Ntfs | FsKind::Exfat | FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4
+        )
+    {
         return Some(format!(
-            "{} partitions can't be resized on Windows yet: only NTFS can.",
+            "{} partitions can't be resized on Windows yet: only NTFS and ext2/3/4 can.",
             fs.label()
         ));
     }
@@ -928,11 +938,14 @@ fn resize_unsupported(d: &Disk, fs: FsKind) -> Option<String> {
 /// NTFS's "hidden sectors").
 fn move_unsupported(d: &Disk, sim: &DiskPreview, id: &str, fs: FsKind) -> Option<String> {
     if d.is_windows()
-        && fs != FsKind::Ntfs
+        && !matches!(
+            fs,
+            FsKind::Ntfs | FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4
+        )
         && crate::commands::windows::moves_at_its_size(fs).is_none()
     {
         return Some(format!(
-            "{} partitions can't be moved on Windows yet: only NTFS, FAT16, FAT32, exFAT and HFS+ can.",
+            "{} partitions can't be moved on Windows yet: only NTFS, ext2/3/4, FAT16, FAT32, exFAT and HFS+ can.",
             fs.label()
         ));
     }
@@ -1099,9 +1112,8 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
     } else {
         known
     };
-    let size_reason = fixed.then(|| {
-        size_fixed_reason(d.is_windows(), p.fs, known.and_then(|l| l.cluster_size))
-    });
+    let size_reason =
+        fixed.then(|| size_fixed_reason(d.is_windows(), p.fs, known.and_then(|l| l.cluster_size)));
     let limits = limits.ok_or(match p.fs {
         FsKind::Apfs | FsKind::HfsPlus => {
             "macOS did not report how far this partition can be resized. Rescan and try again."
@@ -1472,8 +1484,8 @@ pub const WINDOWS_FAT32_MAX: u64 = 32 * 1024 * MIB;
 pub const APFS_ON_WINDOWS: &str = "APFS partitions can only be deleted on Windows.";
 
 /// What Windows can't do yet, or does differently (`Disk::is_windows`):
-/// it makes only exFAT, FAT32, FAT16, NTFS and HFS+, resizes
-/// and moves only NTFS, and has no repair yet. Nothing for other disks.
+/// it makes only exFAT, FAT32, FAT16, NTFS, HFS+ and ext2/3/4, renames
+/// no HFS+ and repairs no partition table. Nothing for other disks.
 fn check_windows(op: &Operation, d: &Disk) -> Result<(), String> {
     if !d.is_windows() {
         return Ok(());
@@ -1523,7 +1535,7 @@ fn check_windows(op: &Operation, d: &Disk) -> Result<(), String> {
     if let Some(fs) = fs {
         if !NewFs::WINDOWS.contains(&fs) {
             return Err(format!(
-                "{} can't be made on Windows. Choose exFAT, FAT32, FAT16, NTFS or HFS+.",
+                "{} can't be made on Windows. Choose exFAT, FAT32, FAT16, NTFS, HFS+ or ext2/3/4.",
                 fs.kind().label()
             ));
         }

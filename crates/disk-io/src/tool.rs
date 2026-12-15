@@ -100,8 +100,11 @@ fn subcommand_writes(program: Program, args: &[String]) -> Option<bool> {
     let first = args.first()?.as_str();
     match program {
         Program::PartitionTable => {
-            return matches!(first, "new" | "add" | "edit" | "delete" | "move" | "resume" | "fat32")
-                .then_some(true)
+            return matches!(
+                first,
+                "new" | "add" | "edit" | "delete" | "move" | "resume" | "fat32"
+            )
+            .then_some(true)
         }
         Program::Bundled(tool) => return bundled_writes(tool, args),
         Program::WinStorage => {
@@ -344,6 +347,12 @@ fn run_windows_bundled(
             command.env(key, v);
         }
     }
+    // e2fsprogs would read \etc\mke2fs.conf and \etc\e2fsck.conf of the
+    // current drive: a name that is never there gives their built-in
+    // defaults, the same on every PC.
+    let no_config = path.with_file_name("fusabit-built-in-defaults.conf");
+    command.env("MKE2FS_CONFIG", &no_config);
+    command.env("E2FSCK_CONFIG", &no_config);
     let out = command
         .args(&cmd.args)
         .stdin(Stdio::null())
@@ -386,7 +395,7 @@ fn run_windows(
 /// Windows: a bundled tool gets exactly one device argument, one
 /// partition of this disk as `\\.\PhysicalDriveN@start+length` with the
 /// start and length Windows lists for it (the tools' layer never goes
-/// outside that range); only the HFS+ tools run there.
+/// outside that range); only the HFS+ tools and e2fsprogs run there.
 fn check_windows_bundled(tool: FsTool, cmd: &ToolCommand, disk: &Disk) -> Result<(), ToolError> {
     use fusabit_core::commands::windows::{disk_number, parse_device_arg};
     let refuse = |why: String| Err(ToolError::Refused(why));
@@ -433,7 +442,7 @@ fn check_windows_bundled(tool: FsTool, cmd: &ToolCommand, disk: &Disk) -> Result
 /// also "all"); file systems and partition types are ones we make; no
 /// argument holds a control character.
 fn check_win_storage(cmd: &ToolCommand, disk: &Disk) -> Result<(), ToolError> {
-    use fusabit_core::commands::windows::{disk_number, GPT_BASIC_DATA, GPT_HFS};
+    use fusabit_core::commands::windows::{disk_number, GPT_BASIC_DATA, GPT_HFS, GPT_LINUX};
     let refuse = |why: String| Err(ToolError::Refused(why));
     let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
     if a.iter().any(|x| x.chars().any(char::is_control)) {
@@ -449,8 +458,10 @@ fn check_win_storage(cmd: &ToolCommand, disk: &Disk) -> Result<(), ToolError> {
             .ok()
             .filter(|&o| disk.partitions.iter().any(|p| p.offset == Some(o)))
     };
-    let types =
-        |t: &str| t == GPT_BASIC_DATA || t == GPT_HFS || ["6", "7", "12", "175"].contains(&t);
+    let types = |t: &str| {
+        [GPT_BASIC_DATA, GPT_HFS, GPT_LINUX].contains(&t)
+            || ["6", "7", "12", "131", "175"].contains(&t)
+    };
     let ok = match a[..] {
         ["release" | "eject", _, "all"] => true,
         // Eject is always of the whole disk.

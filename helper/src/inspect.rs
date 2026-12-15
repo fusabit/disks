@@ -177,17 +177,27 @@ fn scan_partition_windows(d: &Disk, p: &Partition, policy: Policy) -> check::Che
             }
         }
     };
-    let bundled = matches!(cmd.program, fusabit_core::commands::Program::Bundled(_));
+    use fusabit_core::commands::{FsTool, Program};
+    let bundled = match cmd.program {
+        Program::Bundled(t) => Some(t),
+        _ => None,
+    };
     let (success, output) = match diskio::run(&cmd, d, policy) {
-        Ok(out) if bundled => {
-            // fsck_hfs -n: its exit code says it.
+        Ok(out) if bundled.is_some() => {
+            // fsck_hfs -n, e2fsck -f -n: their exit codes say it.
             let text = out.text();
-            let status = check::fsck_hfs_status(out.code, &text);
+            let (status, message) = if bundled == Some(FsTool::E2fsck) {
+                let s = check::e2fsck_status(out.code);
+                (s, check::e2fsck_message(s, &text))
+            } else {
+                let s = check::fsck_hfs_status(out.code, &text);
+                (s, check::fsck_hfs_message(s, &text))
+            };
             return check::CheckItem {
                 name: p.display_name.clone(),
                 partition: Some(p.id.clone()),
                 status,
-                message: check::fsck_hfs_message(status, &text),
+                message,
                 command: Some(cmd.display()),
                 output: text,
             };

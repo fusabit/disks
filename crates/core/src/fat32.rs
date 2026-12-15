@@ -72,7 +72,9 @@ pub fn cluster_size_for(size: u64) -> u64 {
 /// more than [`MAX_CLUSTERS`].
 pub fn layout(size: u64, sector: u64) -> Result<Layout, String> {
     if !(512..=4096).contains(&sector) || !sector.is_power_of_two() {
-        return Err(format!("{sector}-byte sectors are not supported for FAT32."));
+        return Err(format!(
+            "{sector}-byte sectors are not supported for FAT32."
+        ));
     }
     let total = size / sector;
     if total > MAX_SECTORS {
@@ -85,9 +87,7 @@ pub fn layout(size: u64, sector: u64) -> Result<Layout, String> {
     let spc = (cluster_size_for(size) / sector).max(1);
     // The FAT must hold an entry for clusters 0 and 1 and every cluster;
     // more FAT means fewer clusters, so grow it until it fits.
-    let clusters_with = |reserved: u64, fat: u64| {
-        total.saturating_sub(reserved + FATS * fat) / spc
-    };
+    let clusters_with = |reserved: u64, fat: u64| total.saturating_sub(reserved + FATS * fat) / spc;
     let fits = |fat: u64| ((clusters_with(RESERVED, fat) + 2) * 4).div_ceil(sector) <= fat;
     // The smallest FAT that fits: fitting only gets easier as it grows
     // (fewer clusters), so a binary search finds it.
@@ -175,7 +175,9 @@ fn label_bytes(label: &str) -> Result<[u8; 11], String> {
     let mut out = [b' '; 11];
     let src = if label.is_empty() { "NO NAME" } else { label };
     if src.len() > 11 || !src.is_ascii() {
-        return Err(format!("“{label}” is not a FAT label (at most 11 ASCII characters)."));
+        return Err(format!(
+            "“{label}” is not a FAT label (at most 11 ASCII characters)."
+        ));
     }
     out[..src.len()].copy_from_slice(src.as_bytes());
     Ok(out)
@@ -197,7 +199,9 @@ pub fn dos_stamp(unix: u64) -> (u16, u16) {
     let y = yoe + era * 400 + i64::from(m <= 2);
     let y = y.clamp(1980, 2107);
     let date = (((y - 1980) as u16) << 9) | ((m as u16) << 5) | d as u16;
-    let time = (((secs / 3600) as u16) << 11) | ((((secs / 60) % 60) as u16) << 5) | ((secs % 60) / 2) as u16;
+    let time = (((secs / 3600) as u16) << 11)
+        | ((((secs / 60) % 60) as u16) << 5)
+        | ((secs % 60) / 2) as u16;
     (date, time)
 }
 

@@ -4,13 +4,20 @@
 #
 #   target\fs-tools\bin\newfs_hfs.exe   HFS+ (journaled) format
 #   target\fs-tools\bin\fsck_hfs.exe    HFS+ check (-n) and repair (-y)
+#   target\fs-tools\bin\mke2fs.exe, e2fsck.exe, resize2fs.exe, tune2fs.exe,
+#       e2label.exe                     ext2/3/4 (e2fsprogs 1.47.4)
 #
 # Source: Apple's diskdev_cmds 540.1 as Debian's hfsprogs ships it
 # (ported to Linux, "540.1.linux3"), with our Windows layers:
 # third-party\windows\fusabit-dev.c (shared by every tool: device access
 # limited to one partition's bytes, with a write-back cache of 1 MiB
-# blocks) and third-party\windows\hfs\ (what POSIX calls Windows lacks). Compiler: llvm-mingw
-# (clang, mingw-w64, UCRT), downloaded once into target\toolchains\.
+# blocks) and third-party\windows\hfs\ (what POSIX calls Windows lacks).
+# e2fsprogs 1.47.4 from kernel.org with
+# third-party\patches\e2fsprogs-1.47.4-windows.patch and
+# third-party\windows\e2fs\ (its POSIX I/O on the same device layer),
+# configured and made by e2fs\build-e2fsprogs.sh through Git for Windows'
+# sh. Compiler: llvm-mingw (clang, mingw-w64, UCRT), downloaded once into
+# target\toolchains\.
 #
 # Needs no administrator rights and touches no disk. Run from the
 # repository root:
@@ -44,6 +51,12 @@ $Hfs = @{
     Name = 'diskdev_cmds-540.1.linux3'
     Url = 'https://deb.debian.org/debian/pool/main/h/hfsprogs/hfsprogs_540.1.linux3.orig.tar.gz'
     Sha256 = 'b01b203a97f9a3bf36a027c13ddfc59292730552e62722d690d33bd5c24f5497'
+}
+
+$E2fs = @{
+    Name = 'e2fsprogs-1.47.4'
+    Url = 'https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.gz'
+    Sha256 = 'da274408bebbfd13a5a2fc3cfc66e3ffff17c48534673aa67f88d49b99123b96'
 }
 
 $Tar = Join-Path $env:SystemRoot 'System32\tar.exe'
@@ -154,6 +167,40 @@ $fsck = Build-Objects (Join-Path $Src 'fsck_hfs.tproj') @(
     'fsck_hfs_strings.c', 'fsck_strings.c') (Join-Path $obj 'fsck')
 Invoke-Cc (@('-static', '-o', (Join-Path $Bin 'fsck_hfs.exe')) + $fsck + $dfa + $blocks + $layerObjs + @('-lbcrypt', '-lpthread'))
 
+# e2fsprogs: unpacked fresh, patched, configured and made with Git's sh.
+$e2tgz = Get-Pinned $E2fs 'e2fsprogs-1.47.4.tar.gz'
+# RELEASE-NOTES is a symbolic link, which Windows can't make unprivileged.
+& $Tar -xzf $e2tgz -C $Work --exclude "$($E2fs.Name)/RELEASE-NOTES"
+if ($LASTEXITCODE -ne 0) { throw "could not unpack $e2tgz" }
+$E2Src = Join-Path $Work $E2fs.Name
+$e2patch = Join-Path $Root 'third-party\patches\e2fsprogs-1.47.4-windows.patch'
+$env:GIT_CEILING_DIRECTORIES = $Work
+& git -C $E2Src apply --whitespace=nowarn $e2patch
+if ($LASTEXITCODE -ne 0) { throw "could not apply $e2patch" }
+Remove-Item Env:GIT_CEILING_DIRECTORIES
+if (-not (Select-String -Quiet -SimpleMatch 'FUSABIT' (Join-Path $E2Src 'lib\ext2fs\ext2_io.h'))) {
+    throw "$e2patch was not applied"
+}
+$gitRoot = Split-Path (Split-Path (Get-Command git.exe).Source)
+$sh = Join-Path $gitRoot 'usr\bin\sh.exe'
+if (-not (Test-Path $sh)) { throw "Git for Windows' sh.exe was not found at $sh" }
+# mingw32-make needs a shell path without spaces.
+$shShort = (New-Object -ComObject Scripting.FileSystemObject).GetFile($sh).ShortPath -replace '\\', '/'
+$shim = Join-Path $Work 'shim'
+New-Item -ItemType Directory -Force $shim | Out-Null
+Copy-Item (Join-Path $tc 'bin\mingw32-make.exe') (Join-Path $shim 'make.exe')
+function ConvertTo-Msys([string]$Path) { '/' + $Path.Substring(0, 1).ToLowerInvariant() + ($Path.Substring(2) -replace '\\', '/') }
+function ConvertTo-Slash([string]$Path) { $Path -replace '\\', '/' }
+$savedPath = $env:PATH
+$env:PATH = (Join-Path $gitRoot 'usr\bin') + ';' + $env:PATH
+try {
+    & $sh (ConvertTo-Slash (Join-Path $Shared 'e2fs\build-e2fsprogs.sh')) (ConvertTo-Msys $E2Src) `
+        (ConvertTo-Msys (Join-Path $tc 'bin')) (ConvertTo-Slash $Shared) (ConvertTo-Slash $Bin) $shShort (ConvertTo-Msys $shim)
+    if ($LASTEXITCODE -ne 0) { throw 'the e2fsprogs build failed' }
+} finally {
+    $env:PATH = $savedPath
+}
+
 # The shared device layer, tested on a scratch file (never a disk):
 # random reads and writes through its cache must match a copy in memory,
 # nothing outside the range may change, an unclosed write survives exit.
@@ -168,7 +215,8 @@ Remove-Item -Force $testImg
 
 # Only Windows' own DLLs.
 $allowed = '^(kernel32|bcrypt|advapi32|ntdll|api-ms-win-crt-[a-z0-9-]+|ucrtbase)\.dll$'
-foreach ($exe in 'newfs_hfs.exe', 'fsck_hfs.exe') {
+$Tools = 'newfs_hfs.exe', 'fsck_hfs.exe', 'mke2fs.exe', 'e2fsck.exe', 'resize2fs.exe', 'tune2fs.exe', 'e2label.exe'
+foreach ($exe in $Tools) {
     $path = Join-Path $Bin $exe
     $dlls = & $Objdump -p $path | Select-String 'DLL Name: (.+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() }
     foreach ($d in $dlls) {
@@ -179,11 +227,47 @@ foreach ($exe in 'newfs_hfs.exe', 'fsck_hfs.exe') {
 }
 
 # Each tool must start (prints its usage, touches nothing).
-foreach ($exe in 'newfs_hfs.exe', 'fsck_hfs.exe') {
+foreach ($exe in $Tools) {
     # Usage goes to stderr, which must not stop this script.
     $ErrorActionPreference = 'Continue'
     $out = & (Join-Path $Bin $exe) 2>&1 | Out-String
     $ErrorActionPreference = 'Stop'
     if ($out -notmatch 'usage') { throw "$exe did not start: $out" }
 }
-Write-Host 'Done. Licences: third-party\NOTICES.md (APSL 2.0, BlocksRuntime MIT).'
+
+# e2fsprogs on a scratch file given like a partition (path@start+length):
+# make, check, rename, shrink, grow, check again; every byte outside the
+# range must stay as it was.
+$e2img = Join-Path $Work 'e2fs-test.img'
+$mark = [byte[]](,0xAA * 1MB)
+$fs = [IO.File]::Create($e2img)
+for ($i = 0; $i -lt 80; $i++) { $fs.Write($mark, 0, $mark.Length) }
+$fs.Close()
+$e2dev = "$e2img@1048576+67108864"
+function Invoke-E2([string]$Exe, [string[]]$Arguments) {
+    $ErrorActionPreference = 'Continue'
+    $out = & (Join-Path $Bin $Exe) @Arguments 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($code -ne 0) { throw "$Exe $($Arguments -join ' ') failed ($code): $out" }
+    $out
+}
+Invoke-E2 'mke2fs.exe' @('-F', '-q', '-t', 'ext4', '-L', 'FUSTEST', $e2dev) | Out-Null
+Invoke-E2 'e2fsck.exe' @('-f', '-n', $e2dev) | Out-Null
+Invoke-E2 'tune2fs.exe' @('-L', 'RENAMED', $e2dev) | Out-Null
+$label = (Invoke-E2 'e2label.exe' @($e2dev)).Trim()
+if ($label -ne 'RENAMED') { throw "e2label read '$label', not RENAMED" }
+Invoke-E2 'resize2fs.exe' @($e2dev, '40M') | Out-Null
+Invoke-E2 'e2fsck.exe' @('-f', '-n', $e2dev) | Out-Null
+Invoke-E2 'resize2fs.exe' @($e2dev) | Out-Null
+$sb = Invoke-E2 'tune2fs.exe' @('-l', $e2dev)
+if ($sb -notmatch 'Block count:\s+65536') { throw "resize2fs did not grow to the range: $sb" }
+Invoke-E2 'e2fsck.exe' @('-f', '-n', $e2dev) | Out-Null
+$bytes = [IO.File]::ReadAllBytes($e2img)
+foreach ($range in @(@(0, 1MB), @(65MB, 80MB))) {
+    for ($i = $range[0]; $i -lt $range[1]; $i += 4096) {
+        if ($bytes[$i] -ne 0xAA -or $bytes[$i + 4095] -ne 0xAA) { throw "e2fsprogs wrote outside its range at $i" }
+    }
+}
+Remove-Item -Force $e2img
+Write-Host 'Done. Licences: third-party\NOTICES.md (APSL 2.0, BlocksRuntime MIT, e2fsprogs GPL-2.0 with LGPL/BSD/MIT libraries).'

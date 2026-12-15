@@ -55,7 +55,10 @@ pub fn apply(p: &mut Partition, found: Found) {
     if let Some(used) = found.used {
         p.free_space = Some(p.size.saturating_sub(used));
     }
-    if matches!(fs, FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 | FsKind::Ntfs) {
+    if matches!(
+        fs,
+        FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 | FsKind::Ntfs
+    ) {
         p.resize_limits = probe::estimated_limits(p);
     }
     p.details_need_admin = false;

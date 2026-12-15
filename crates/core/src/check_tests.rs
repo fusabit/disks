@@ -274,7 +274,25 @@ fn windows_scan_results_are_read_like_chkdsk_means_them() {
         scan_message(CheckStatus::NotChecked, "Access is denied."),
         NOT_CHECKED_PERMISSION
     );
-    assert!(can_verify_on_windows(FsKind::Exfat) && !can_verify_on_windows(FsKind::Ext4));
+    assert!(can_verify_on_windows(FsKind::Exfat) && !can_verify_on_windows(FsKind::Btrfs));
+    assert!(can_verify_on_windows(FsKind::Ext4));
+}
+
+/// e2fsck -f -n: 0 clean, 4 problems it was not allowed to fix, 8 and up
+/// not checked (with its last line as the reason).
+#[test]
+fn e2fsck_results_are_read_by_exit_code() {
+    assert_eq!(e2fsck_status(Some(0)), CheckStatus::Ok);
+    assert_eq!(e2fsck_status(Some(4)), CheckStatus::Problems);
+    assert_eq!(e2fsck_status(Some(8)), CheckStatus::NotChecked);
+    assert_eq!(e2fsck_status(Some(12)), CheckStatus::NotChecked);
+    assert_eq!(e2fsck_status(None), CheckStatus::NotChecked);
+    let bad = "e2fsck 1.47.4 (6-Mar-2025)\nBad magic number in super-block\n";
+    assert_eq!(
+        e2fsck_message(CheckStatus::NotChecked, bad),
+        "Not checked: Bad magic number in super-block"
+    );
+    assert!(e2fsck_message(CheckStatus::Problems, "").contains("Queue a repair"));
 }
 
 /// A small, valid GPT on a disk of `blocks` 512-byte blocks.

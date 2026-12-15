@@ -151,14 +151,21 @@ pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<TableCmd<'a
             let (start, len) = (num(start)?, num(len)?);
             check(start, len)?;
             // Exactly one existing partition, and only inside it.
-            if !disk
-                .partitions
-                .iter()
-                .any(|p| p.offset == Some(start) && p.size >= len && p.fs != fusabit_core::FsKind::Unallocated)
-            {
-                return Err(format!("no partition of {} starts at byte {start} with {len} bytes", disk.id));
+            if !disk.partitions.iter().any(|p| {
+                p.offset == Some(start)
+                    && p.size >= len
+                    && p.fs != fusabit_core::FsKind::Unallocated
+            }) {
+                return Err(format!(
+                    "no partition of {} starts at byte {start} with {len} bytes",
+                    disk.id
+                ));
             }
-            if fusabit_core::ops::NewFs::Fat32.normalise_name(label).as_deref() != Ok(*label) {
+            if fusabit_core::ops::NewFs::Fat32
+                .normalise_name(label)
+                .as_deref()
+                != Ok(*label)
+            {
                 return Err(format!("{label:?} is not a FAT32 name"));
             }
             TableOp::Fat32 { start, len, label }
@@ -282,6 +289,9 @@ pub fn write_table(
             // A resumed move: the entry still names `from`, whatever
             // Windows mounted there meanwhile is held off too.
             TableOp::Move { from, .. } => Some(from),
+            // An ext2/3/4 resize (Windows gives a Linux partition no
+            // volume, so usually nothing is held).
+            TableOp::Edit { start, .. } => Some(start),
             _ => {
                 return Err(ToolError::Refused(format!(
                     "not a table change made this way on Windows: {}",
@@ -524,7 +534,10 @@ pub fn write_table(
                 // Never outside the partition (core promises it; checked).
                 let end = w.offset.checked_add(w.data.len()).filter(|&e| e <= len);
                 if end.is_none() || w.offset % b != 0 || w.data.len() % b != 0 {
-                    return Err(failed(format!("a FAT32 write at byte {} is outside the partition", w.offset)));
+                    return Err(failed(format!(
+                        "a FAT32 write at byte {} is outside the partition",
+                        w.offset
+                    )));
                 }
                 match &w.data {
                     fusabit_core::fat32::Data::Bytes(data) => write((start + w.offset) / b, data)?,
@@ -1686,12 +1699,19 @@ mod tests {
             optional: false,
             ok_exit: &[0],
         };
-        let p = |args: &[&str]| parse(&cmd(args), &d).map(|t| t.op == TableOp::Fat32 {
-            start: 1 << 20,
-            len: 40 << 30,
-            label: "BIG",
-        });
-        assert_eq!(p(&["fat32", "disk5", "GPT", "1048576", "42949672960", "BIG"]), Ok(true));
+        let p = |args: &[&str]| {
+            parse(&cmd(args), &d).map(|t| {
+                t.op == TableOp::Fat32 {
+                    start: 1 << 20,
+                    len: 40 << 30,
+                    label: "BIG",
+                }
+            })
+        };
+        assert_eq!(
+            p(&["fat32", "disk5", "GPT", "1048576", "42949672960", "BIG"]),
+            Ok(true)
+        );
         // Not a partition's start, longer than it, a name FAT32 would change.
         assert!(p(&["fat32", "disk5", "GPT", "2097152", "42949672960", "BIG"]).is_err());
         assert!(p(&["fat32", "disk5", "GPT", "1048576", "42949673472", "BIG"]).is_err());

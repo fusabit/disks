@@ -1,0 +1,109 @@
+Fusabit Disks: e2fsprogs 1.47.4 on Windows with our device layer.
+
+e2fsprogs' own Windows I/O manager (windows_io.c) opens whole disks and
+volumes. We use its POSIX manager (unix_io.c) instead, whose calls our
+force-included layer (third-party/windows/e2fs/fusabit-e2fs.h, with
+../fusabit-dev.h) limits to one partition's bytes. FUSABIT is defined
+only by that header.
+
+- configure, configure.ac: unix_io for MinGW hosts.
+- ext2_io.h: declare unix_io_manager as the default.
+- getsize.c, getsectsize.c: sizes through ioctl (our layer answers
+  BLKGETSIZE64, BLKSSZGET, BLKPBSZGET), not Windows' own calls.
+- misc/util.c: get_progname understands C:\...\e2label.exe.
+
+diff -ruN a/configure b/configure
+--- a/configure	2026-12-15 13:24:23.890136800 +0200
++++ b/configure	2026-12-15 13:24:23.909185800 +0200
+@@ -16815,7 +16815,7 @@
+ OS_IO_FILE=""
+ case "$host_os" in
+   mingw*)
+-    OS_IO_FILE=windows_io
++    OS_IO_FILE=unix_io # Fusabit: our device layer
+   ;;
+   *)
+     OS_IO_FILE=unix_io
+diff -ruN a/configure.ac b/configure.ac
+--- a/configure.ac	2026-12-15 13:24:23.986483400 +0200
++++ b/configure.ac	2026-12-15 13:24:24.005589400 +0200
+@@ -1989,7 +1989,7 @@
+ OS_IO_FILE=""
+ [case "$host_os" in
+   mingw*)
+-    OS_IO_FILE=windows_io
++    OS_IO_FILE=unix_io # Fusabit: our device layer
+   ;;
+   *)
+     OS_IO_FILE=unix_io
+diff -ruN a/lib/ext2fs/ext2_io.h b/lib/ext2fs/ext2_io.h
+--- a/lib/ext2fs/ext2_io.h	2026-12-15 13:24:24.081274100 +0200
++++ b/lib/ext2fs/ext2_io.h	2026-12-15 13:24:24.101397800 +0200
+@@ -146,7 +146,7 @@
+ 					    unsigned long long block,
+ 					    unsigned long long count);
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) && !defined(FUSABIT)
+ /* windows_io.c */
+ extern io_manager windows_io_manager;
+ #define default_io_manager windows_io_manager
+diff -ruN a/lib/ext2fs/getsectsize.c b/lib/ext2fs/getsectsize.c
+--- a/lib/ext2fs/getsectsize.c	2026-12-15 13:24:24.273185400 +0200
++++ b/lib/ext2fs/getsectsize.c	2026-12-15 13:24:24.292100900 +0200
+@@ -51,7 +51,7 @@
+  */
+ errcode_t ext2fs_get_device_sectsize(const char *file, int *sectsize)
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) && !defined(FUSABIT)
+ 	*sectsize = 512; // just guessing
+ 	return 0;
+ #else // not _WIN32
+@@ -117,7 +117,7 @@
+  */
+ errcode_t ext2fs_get_device_phys_sectsize(const char *file, int *sectsize)
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) && !defined(FUSABIT)
+ 
+ 	return ext2fs_get_device_sectsize(file, sectsize);
+ 
+diff -ruN a/lib/ext2fs/getsize.c b/lib/ext2fs/getsize.c
+--- a/lib/ext2fs/getsize.c	2026-12-15 13:24:24.174105400 +0200
++++ b/lib/ext2fs/getsize.c	2026-12-15 13:24:24.193225900 +0200
+@@ -63,7 +63,7 @@
+ #include "ext2_fs.h"
+ #include "ext2fs.h"
+ 
+-#if defined(__CYGWIN__) || defined (WIN32)
++#if (defined(__CYGWIN__) || defined (WIN32)) && !defined(FUSABIT)
+ #include "windows.h"
+ #include "winioctl.h"
+ 
+diff -ruN a/misc/util.c b/misc/util.c
+--- a/misc/util.c	2026-12-15 13:24:24.370027000 +0200
++++ b/misc/util.c	2026-12-15 13:24:24.388088900 +0200
+@@ -81,6 +81,22 @@
+ 	char	*cp;
+ 
+ 	cp = strrchr(argv_zero, '/');
++#ifdef FUSABIT
++	/* Windows: a path with backslashes, and e2label.exe is e2label. */
++	{
++		char *bs = strrchr(argv_zero, '\\');
++		size_t n;
++
++		if (bs && (!cp || bs > cp))
++			cp = bs;
++		if (cp)
++			argv_zero = cp + 1;
++		n = strlen(argv_zero);
++		if (n > 4 && !strcasecmp(argv_zero + n - 4, ".exe"))
++			argv_zero[n - 4] = 0;
++		return argv_zero;
++	}
++#endif
+ 	if (!cp )
+ 		return argv_zero;
+ 	else

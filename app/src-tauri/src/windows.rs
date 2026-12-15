@@ -837,7 +837,8 @@ pub fn window_test() -> i32 {
         std::process::exit(1)
     }
     fn main_window(h: &AppHandle) -> tauri::WebviewWindow {
-        h.get_webview_window("main").unwrap_or_else(|| fail("no main window"))
+        h.get_webview_window("main")
+            .unwrap_or_else(|| fail("no main window"))
     }
     fn wait(what: &str, secs: u64, done: impl Fn() -> bool) {
         let end = Instant::now() + Duration::from_secs(secs);
@@ -854,17 +855,23 @@ pub fn window_test() -> i32 {
     let handle = app.handle().clone();
     std::thread::spawn(move || {
         let h = &handle;
-        wait("the main window did not open", 30, || h.get_webview_window("main").is_some());
+        wait("the main window did not open", 30, || {
+            h.get_webview_window("main").is_some()
+        });
         // The page's scripts need a moment after the window appears.
         std::thread::sleep(Duration::from_secs(3));
         for round in 1..=2 {
             ABOUT_READY.store(false, Ordering::SeqCst);
             // Through the command the menu bar calls, from the main page.
             let _ = main_window(h).eval("window.__TAURI_INTERNALS__.invoke('open_about')");
-            wait("the About page did not load", 30, || ABOUT_READY.load(Ordering::SeqCst));
+            wait("the About page did not load", 30, || {
+                ABOUT_READY.load(Ordering::SeqCst)
+            });
             if round == 1 {
                 // Like its X button.
-                let w = h.get_webview_window("about").unwrap_or_else(|| fail("no About window"));
+                let w = h
+                    .get_webview_window("about")
+                    .unwrap_or_else(|| fail("no About window"));
                 let _ = w.close();
                 wait("the About window did not close", 10, || {
                     h.get_webview_window("about").is_none()

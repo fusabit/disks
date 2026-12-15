@@ -3,10 +3,10 @@
 Builds the Windows setup (.exe, NSIS) and checks it.
 
 .DESCRIPTION
-Builds the HFS+ tools if they are missing (build-fs-tools.ps1), runs
+Builds the HFS+ and ext tools if they are missing (build-fs-tools.ps1), runs
 `npm run tauri build` in app\ (which first builds the helper in
 release), then checks:
-  - the app, the helper and the HFS+ tools import only Windows' own DLLs
+  - the app, the helper and the file-system tools import only Windows' own DLLs
     (no Visual C++ runtime or other DLL a clean Windows may not have);
   - the app, copied with its helper and tools into an empty folder
     outside the repository and started with an empty environment, finds
@@ -36,14 +36,15 @@ function Stop-WithError([string]$Message) {
 }
 
 $Tools = Join-Path $RepoRoot 'target\fs-tools\bin'
-$ToolExes = @('newfs_hfs.exe', 'fsck_hfs.exe') | ForEach-Object { Join-Path $Tools $_ }
+$ToolExes = @('newfs_hfs.exe', 'fsck_hfs.exe', 'mke2fs.exe', 'e2fsck.exe', 'resize2fs.exe',
+    'tune2fs.exe', 'e2label.exe') | ForEach-Object { Join-Path $Tools $_ }
 
 if (-not $NoBuild) {
-    # The HFS+ tools the installer carries (fs-tools\), built from pinned,
-    # checksummed sources.
+    # The HFS+ and ext tools the installer carries (fs-tools\), built from
+    # pinned, checksummed sources.
     if (@($ToolExes | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -gt 0) {
         & (Join-Path $PSScriptRoot 'build-fs-tools.ps1')
-        if ($LASTEXITCODE -ne 0) { Stop-WithError "building the HFS+ tools failed (exit $LASTEXITCODE)." }
+        if ($LASTEXITCODE -ne 0) { Stop-WithError "building the file-system tools failed (exit $LASTEXITCODE)." }
     }
     Push-Location (Join-Path $RepoRoot 'app')
     try {
@@ -131,7 +132,7 @@ try {
     $p = [Diagnostics.Process]::Start($psi)
     $p.WaitForExit()
     if ($p.ExitCode -eq 0) {
-        Write-Host "  ok    the app finds its helper and HFS+ tools next to itself (self-check)" -ForegroundColor Green
+        Write-Host "  ok    the app finds its helper and file-system tools next to itself (self-check)" -ForegroundColor Green
     } else {
         Write-Host "  FAIL  self-check exit $($p.ExitCode)" -ForegroundColor Red
         $failed = $true

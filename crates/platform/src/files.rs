@@ -45,7 +45,11 @@ mod tests {
         std::fs::write(root.join("System Volume Information").join("x"), b"x").unwrap();
         std::fs::create_dir_all(root.join("$RECYCLE.BIN").join("S-1-5-21")).unwrap();
         assert_eq!(listed_has_files(&root), Some(false));
-        std::fs::write(root.join("$RECYCLE.BIN").join("S-1-5-21").join("$R1.txt"), b"x").unwrap();
+        std::fs::write(
+            root.join("$RECYCLE.BIN").join("S-1-5-21").join("$R1.txt"),
+            b"x",
+        )
+        .unwrap();
         assert_eq!(listed_has_files(&root), Some(true));
         std::fs::remove_dir_all(root.join("$RECYCLE.BIN")).unwrap();
         std::fs::write(root.join("notes.txt"), b"x").unwrap();

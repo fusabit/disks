@@ -247,7 +247,7 @@ mod tests;
 pub const NOT_CHECKED_FS_WINDOWS: &str = "Not checked: Windows can't verify this file system";
 
 /// Windows: what `Repair-Volume -Scan` (NTFS) and `chkdsk` (FAT, exFAT)
-/// check; the bundled `fsck_hfs` checks HFS+.
+/// check; the bundled `fsck_hfs` checks HFS+ and `e2fsck` ext2/3/4.
 pub fn can_verify_on_windows(fs: FsKind) -> bool {
     matches!(
         fs,
@@ -257,7 +257,41 @@ pub fn can_verify_on_windows(fs: FsKind) -> bool {
             | FsKind::Fat16
             | FsKind::Fat12
             | FsKind::HfsPlus
+            | FsKind::Ext2
+            | FsKind::Ext3
+            | FsKind::Ext4
     )
+}
+
+/// Reads `e2fsck -f -n` (exit 0: clean; 4: errors left uncorrected, which
+/// is how a read-only check reports problems; 8 and up: it could not
+/// check).
+pub fn e2fsck_status(code: Option<i32>) -> CheckStatus {
+    match code {
+        Some(0) => CheckStatus::Ok,
+        Some(c) if c & 4 != 0 && c < 8 => CheckStatus::Problems,
+        _ => CheckStatus::NotChecked,
+    }
+}
+
+/// The one-sentence message for `e2fsck -f -n`.
+pub fn e2fsck_message(status: CheckStatus, output: &str) -> String {
+    match status {
+        CheckStatus::Ok => NO_PROBLEMS.into(),
+        CheckStatus::Problems => {
+            "Problems found: the ext file system needs a repair. Queue a repair to fix it.".into()
+        }
+        CheckStatus::NotChecked => {
+            let last = output
+                .lines()
+                .map(str::trim)
+                .rfind(|l| !l.is_empty() && !l.starts_with("e2fsck "));
+            match last {
+                Some(l) => format!("Not checked: {l}"),
+                None => "Not checked: there is no ext file system on this partition.".into(),
+            }
+        }
+    }
 }
 
 /// Reads `fsck_hfs -n` (exit 0: clean; 8 with "corrupt": problems).
