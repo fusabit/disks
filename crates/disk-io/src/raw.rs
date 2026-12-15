@@ -292,6 +292,10 @@ pub fn write_table(
             // An ext2/3/4 resize (Windows gives a Linux partition no
             // volume, so usually nothing is held).
             TableOp::Edit { start, .. } => Some(start),
+            // A new MBR entry (New-Partition knows only six MBR types and
+            // makes a fourth partition extended): in free space, so
+            // nothing is there to hold.
+            TableOp::Add { start, .. } if parsed.scheme == "MBR" => Some(start),
             _ => {
                 return Err(ToolError::Refused(format!(
                     "not a table change made this way on Windows: {}",

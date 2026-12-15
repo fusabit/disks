@@ -186,12 +186,16 @@ fn needs_rescan(cmd: &ToolCommand, disk: &Disk) -> Option<(u64, Option<u64>)> {
 /// the range free, so `disk-io` checks the `add` against the disk as it
 /// is then (free space only).
 fn needs_free(cmd: &ToolCommand, disk: &Disk) -> Option<(u64, u64)> {
-    if cmd.program != Program::WinStorage {
-        return None;
-    }
     let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
-    let ["add", _, start, len, _] = a[..] else {
-        return None;
+    let (start, len) = match (cmd.program, &a[..]) {
+        (Program::WinStorage, ["add", _, start, len, _]) => (*start, *len),
+        // Our own MBR entry on Windows (`commands::windows::add_entry`).
+        (Program::PartitionTable, ["add", _, "MBR", start, len, ..])
+            if commands::windows::disk_number(&cmd.disk).is_some() =>
+        {
+            (*start, *len)
+        }
+        _ => return None,
     };
     let s: u64 = start.parse().ok()?;
     let e = s.checked_add(len.parse().ok()?)?;
@@ -1579,6 +1583,14 @@ mod tests {
         );
     }
 
+    fn table_cmd(disk: &str, args: &[&str]) -> ToolCommand {
+        ToolCommand {
+            program: Program::PartitionTable,
+            disk: disk.into(),
+            ..win_cmd(args)
+        }
+    }
+
     /// Format as HFS+ deletes the entry and adds it again in one step:
     /// the `add` is checked on a scan that lists the space free.
     #[test]
@@ -1608,6 +1620,33 @@ mod tests {
             needs_free(&win_cmd(&["delete", "4", &MIB.to_string()]), &d),
             None
         );
+        // On MBR the entry is our table writer's `add`: the same wait.
+        let mbr = table_cmd(
+            "PhysicalDrive4",
+            &[
+                "add",
+                "PhysicalDrive4",
+                "MBR",
+                &MIB.to_string(),
+                &(300 * MIB).to_string(),
+                "hfsplus",
+                "x",
+            ],
+        );
+        assert_eq!(needs_free(&mbr, &d), Some((MIB, 301 * MIB)));
+        let mbr_free = table_cmd(
+            "PhysicalDrive4",
+            &[
+                "add",
+                "PhysicalDrive4",
+                "MBR",
+                &(301 * MIB).to_string(),
+                &(99 * MIB).to_string(),
+                "linux",
+                "x",
+            ],
+        );
+        assert_eq!(needs_free(&mbr_free, &d), None);
     }
 
     /// The target of the next step is the partition at its start with the

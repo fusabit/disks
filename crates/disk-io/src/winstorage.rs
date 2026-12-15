@@ -90,12 +90,6 @@ function Chkdsk([string]$mp, [bool]$fix) {
     default { "CheckFailed (chkdsk exit $code)" }
   }
 }
-# Whether New-Partition -MbrType takes this type (only FAT12, FAT16,
-# Extended, Huge, IFS and FAT32); Set-Partition takes any.
-function NewPartitionKnows([uint16]$mt) {
-  $enum = (Get-Command New-Partition).Parameters['MbrType'].ParameterType
-  [Enum]::IsDefined($enum, [uint16]$mt)
-}
 function SetType($p, [string]$t) {
   if ($t.StartsWith('{')) {
     if ($p.GptType -ne $t) { Set-Partition -InputObject $p -GptType $t }
@@ -112,20 +106,9 @@ fn script(verb: &str) -> Option<&'static str> {
             r#"
 $size = [uint64](A 3); $t = A 4
 if ($t.StartsWith('{')) { $p = New-Partition -DiskNumber $n -Offset $at -Size $size -GptType $t }
-else {
-  # New-Partition knows only six MBR types (FAT12, FAT16, Extended, Huge,
-  # IFS, FAT32); Set-Partition takes any. Others (Linux 0x83, swap 0x82,
-  # HFS+ 0xAF) are made as IFS (0x07), then given their type.
-  $mt = [uint16]$t
-  if (NewPartitionKnows $mt) {
-    $p = New-Partition -DiskNumber $n -Offset $at -Size $size -MbrType $mt
-  } else {
-    $p = New-Partition -DiskNumber $n -Offset $at -Size $size -MbrType 7
-    Set-Partition -InputObject $p -MbrType $mt
-    $p = Get-Partition -DiskNumber $n | Where-Object { $_.Offset -eq $at }
-    if ([uint16]$p.MbrType -ne $mt) { throw "the new partition got MBR type $($p.MbrType) instead of $mt" }
-  }
-}
+# MBR entries are written by our own table writer: New-Partition knows
+# only six MBR types and turns a fourth partition into an extended one.
+else { throw "add makes GPT entries only (MBR: fusabit-write-table add)" }
 "added: offset $($p.Offset), size $($p.Size)"
 "#
         }
@@ -561,40 +544,12 @@ mod tests {
         assert!(!run(Some("all")).0, "a start that is no number still fails");
     }
 
-    /// MBR types New-Partition refuses (Linux 0x83, swap 0x82, HFS+ 0xAF)
-    /// are made as IFS and then set; ours that it knows are made directly.
+    /// `add` makes GPT entries only: MBR ones are our table writer's
+    /// (New-Partition made a fourth MBR partition extended, type 0x05).
     #[test]
-    fn mbr_types_new_partition_refuses_are_set_afterwards() {
+    fn add_makes_gpt_entries_only() {
         let add = script("add").unwrap();
-        assert!(
-            add.contains("-MbrType 7")
-                && add.contains("Set-Partition -InputObject $p -MbrType $mt")
-        );
-        let ps = system_root().join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        if !ps.exists() {
-            return;
-        }
-        let knows = |t: u16| {
-            let out = Command::new(&ps)
-                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
-                .arg(format!("{PRELUDE}\nNewPartitionKnows {t}"))
-                .env("FUSABIT_A1", ">4")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        for t in [0x83, 0x82, 0xAF] {
-            assert_eq!(knows(t), "False", "{t:#x}");
-        }
-        // NTFS/exFAT 0x07, FAT32 0x0C, FAT16 0x06: what we make on MBR.
-        for t in [0x07, 0x0C, 0x06] {
-            assert_eq!(knows(t), "True", "{t:#x}");
-        }
+        assert!(add.contains("-GptType $t") && !add.contains("-MbrType"));
     }
 
     /// Every script is valid Windows PowerShell (parsed by the real

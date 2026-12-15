@@ -470,7 +470,7 @@ fn check_win_storage(cmd: &ToolCommand, disk: &Disk) -> Result<(), ToolError> {
     };
     let types = |t: &str| {
         [GPT_BASIC_DATA, GPT_HFS, GPT_LINUX].contains(&t)
-            || ["6", "7", "12", "131", "175"].contains(&t)
+            || ["6", "7", "12", "14", "131", "175"].contains(&t)
     };
     let ok = match a[..] {
         ["release" | "eject", _, "all"] => true,
@@ -489,6 +489,10 @@ fn check_win_storage(cmd: &ToolCommand, disk: &Disk) -> Result<(), ToolError> {
                         .iter()
                         .any(|p| p.offset.map_or(true, |ps| s < ps + p.size && ps < e))
             }) && types(t)
+                // MBR entries are our table writer's (New-Partition makes a
+                // fourth partition extended): only GPT ones here.
+                && t.starts_with('{')
+                && disk.scheme == fusabit_core::PartitionScheme::Gpt
         }
         ["format", _, start, fs, _, t] => {
             starts(start).is_some() && ["NTFS", "FAT32", "exFAT", "FAT"].contains(&fs) && types(t)
@@ -974,6 +978,63 @@ mod tests {
             program: Program::PartitionTable,
             ..cmd(true, args)
         }
+    }
+
+    /// Windows MBR: new entries are our table writer's `add` (any of our
+    /// types, a primary entry), checked like every write; never over a
+    /// locked partition.
+    #[test]
+    fn windows_mbr_entries_are_added_by_our_table_writer() {
+        let mut d = image();
+        d.id = "PhysicalDrive7".into();
+        d.device_node = r"\\.\PhysicalDrive7".into();
+        d.scheme = fusabit_core::PartitionScheme::Mbr;
+        d.size = 1 << 30;
+        d.partitions[0].id = "Harddisk7Partition1".into();
+        d.partitions[0].offset = Some(1 << 20);
+        d.partitions[0].size = 1 << 28;
+        d.partitions[0].apfs_container = None;
+        let add = |start: u64, kind: &str| ToolCommand {
+            disk: "PhysicalDrive7".into(),
+            ..table(&[
+                "add",
+                "PhysicalDrive7",
+                "MBR",
+                &start.to_string(),
+                "104857600",
+                kind,
+                "x",
+            ])
+        };
+        let free = (1u64 << 20) + (1 << 28);
+        for kind in ["basic", "fat32", "fat16", "linux", "hfsplus"] {
+            check(&add(free, kind), &d, DEV).unwrap();
+            assert!(crate::raw::parse(&add(free, kind), &d).is_ok(), "{kind}");
+        }
+        // The scheme must be the disk's.
+        let gpt = ToolCommand {
+            disk: "PhysicalDrive7".into(),
+            ..table(&[
+                "add",
+                "PhysicalDrive7",
+                "GPT",
+                &free.to_string(),
+                "104857600",
+                "basic",
+                "x",
+            ])
+        };
+        assert!(crate::raw::parse(&gpt, &d).is_err());
+        // New-Partition is never used for an MBR entry.
+        let storage_add = ToolCommand {
+            program: Program::WinStorage,
+            disk: "PhysicalDrive7".into(),
+            ..cmd(true, &["add", "7", &free.to_string(), "104857600", "7"])
+        };
+        assert!(check(&storage_add, &d, DEV).is_err());
+        // Over a locked partition: refused.
+        d.partitions[0].locked = Some("Windows runs from it".into());
+        assert!(check(&add(1 << 20, "basic"), &d, DEV).is_err());
     }
 
     #[test]

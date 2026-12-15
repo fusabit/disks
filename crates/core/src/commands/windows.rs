@@ -229,6 +229,48 @@ pub fn format_name(fs: NewFs) -> Option<&'static str> {
 
 /// The partition type for `fs`: the GPT type GUID, or the MBR type byte
 /// (as a number) Windows uses for it.
+/// A new table entry at `start` of `len` bytes for `fs`. GPT: Windows'
+/// `New-Partition` (`add`, exactly there, with our type). MBR: our own
+/// table writer (`fusabit-write-table add`), always a primary entry with
+/// exactly the file system's type: `New-Partition` knows only six MBR
+/// types and turns a fourth partition into an extended one with a
+/// logical one inside, which is not what the preview shows.
+fn add_entry(
+    d: &Disk,
+    n: &str,
+    mbr: bool,
+    start: u64,
+    len: u64,
+    fs: NewFs,
+    name: &str,
+) -> Result<ToolCommand, String> {
+    if mbr {
+        type_arg(fs, true)?;
+        return Ok(add_mbr_entry(&d.id, start, len, fs, name));
+    }
+    let ty = type_arg(fs, false)?;
+    Ok(storage(
+        &d.id,
+        true,
+        &["add", n, &start.to_string(), &len.to_string(), &ty],
+    ))
+}
+
+fn add_mbr_entry(id: &str, start: u64, len: u64, fs: NewFs, name: &str) -> ToolCommand {
+    ToolCommand::table(
+        id,
+        &[
+            "add",
+            id,
+            "MBR",
+            &start.to_string(),
+            &len.to_string(),
+            super::entry_kind(fs).arg(),
+            name,
+        ],
+    )
+}
+
 pub fn type_arg(fs: NewFs, mbr: bool) -> Result<String, String> {
     if fs == NewFs::HfsPlus {
         return Ok(if mbr { "175".into() } else { GPT_HFS.into() });
@@ -242,8 +284,8 @@ pub fn type_arg(fs: NewFs, mbr: bool) -> Result<String, String> {
     Ok(match fs {
         NewFs::Ntfs | NewFs::Exfat => "7",
         NewFs::Fat32 => "12",
-        // 0x06 (FAT16 over 32 MB): New-Partition's -MbrType takes no 0x0E.
-        NewFs::Fat16 => "6",
+        // 0x0E (FAT16, LBA), what our table writer writes (EntryKind::Fat16).
+        NewFs::Fat16 => "14",
         _ => return Err(format!("{} can't be made on Windows.", fs.kind().label())),
     }
     .into())
@@ -326,9 +368,9 @@ pub fn for_operation(
             let (start, len) =
                 crate::ops::created_extent(region, *start, *size, super::block_of(d))
                     .ok_or("no room for the partition after alignment")?;
-            let (s, l) = (start.to_string(), len.to_string());
+            let s = start.to_string();
             let ty = type_arg(*fs, mbr)?;
-            let add = storage(id, true, &["add", n, &s, &l, &ty]);
+            let add = add_entry(d, n, mbr, start, len, *fs, &name)?;
             if *fs == NewFs::HfsPlus {
                 return Ok(vec![add, newfs_hfs(id, &device_arg(n, start, len), &name)]);
             }
@@ -376,7 +418,7 @@ pub fn for_operation(
                 // exactly where it was and typed for the new file system
                 // from the start, like a new partition.
                 let len = size_of(d, partition)?;
-                let (l, dev) = (len.to_string(), device_arg(n, start, len));
+                let dev = device_arg(n, start, len);
                 let make = if *fs == NewFs::HfsPlus {
                     newfs_hfs(id, &dev, &name)
                 } else {
@@ -385,7 +427,7 @@ pub fn for_operation(
                 return Ok(vec![
                     storage(id, true, &["release", n, &s]),
                     storage(id, true, &["delete", n, &s]),
-                    storage(id, true, &["add", n, &s, &l, &ty]),
+                    add_entry(d, n, mbr(before)?, start, len, *fs, &name)?,
                     make,
                 ]);
             }
@@ -639,11 +681,15 @@ fn big_fat32(
     let id = d.id.as_str();
     let len = len / super::block_of(d) * super::block_of(d);
     let (s, l) = (start.to_string(), len.to_string());
-    let linux = if mbr { "131" } else { GPT_LINUX };
     let scheme = if mbr { "MBR" } else { "GPT" };
+    let linux = if mbr {
+        add_mbr_entry(id, start, len, NewFs::Ext4, name)
+    } else {
+        storage(id, true, &["add", n, &s, &l, GPT_LINUX])
+    };
     let mut cmds = first;
     cmds.extend([
-        storage(id, true, &["add", n, &s, &l, linux]),
+        linux,
         fat32(id, mbr, start, len, name),
         super::table_edit(d, scheme, start, None, Some(crate::table::EntryKind::Fat32)),
         storage(id, false, &["scan", n, &s]),

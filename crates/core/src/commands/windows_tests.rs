@@ -111,10 +111,16 @@ fn create_is_new_partition_exactly_where_the_preview_puts_it() {
             format!("windows-storage format 7 {FREE_AT} NTFS Work '{GPT_BASIC_DATA}'"),
         ]
     );
+    // MBR: our own table writer, a primary entry of exactly this type
+    // (New-Partition knows only six MBR types and makes a fourth
+    // partition extended).
     let mbr = commands(disk(PartitionScheme::Mbr), create(NewFs::Fat32, "cam"));
     assert_eq!(
         mbr[0],
-        format!("windows-storage add 7 {FREE_AT} {} 12", 300 * MIB)
+        format!(
+            "fusabit-write-table add {DISK} MBR {FREE_AT} {} fat32 CAM",
+            300 * MIB
+        )
     );
     assert_eq!(
         mbr[1],
@@ -122,8 +128,16 @@ fn create_is_new_partition_exactly_where_the_preview_puts_it() {
     );
     let fat16 = commands(disk(PartitionScheme::Mbr), create(NewFs::Fat16, "old"));
     assert_eq!(
+        fat16[0],
+        format!(
+            "fusabit-write-table add {DISK} MBR {FREE_AT} {} fat16 OLD",
+            300 * MIB
+        )
+    );
+    // 0x0E, the type our table writer gives FAT16: kept by the format.
+    assert_eq!(
         fat16[1],
-        format!("windows-storage format 7 {FREE_AT} FAT OLD 6")
+        format!("windows-storage format 7 {FREE_AT} FAT OLD 14")
     );
 }
 
@@ -500,9 +514,13 @@ fn hfs_is_made_and_checked_by_the_bundled_tools_on_one_partition_only() {
             format!("newfs_hfs -J -v 'Mac Data' '{}'", dev(FREE_AT, 300 * MIB)),
         ]
     );
-    // MBR: type 0xAF.
+    // MBR: type 0xAF, by our table writer.
     let c = commands(disk(PartitionScheme::Mbr), create(NewFs::HfsPlus, ""));
-    assert!(c[0].ends_with(" 175"), "{c:?}");
+    assert!(
+        c[0].starts_with(&format!("fusabit-write-table add {DISK} MBR {FREE_AT} "))
+            && c[0].contains(" hfsplus "),
+        "{c:?}"
+    );
     assert!(c[1].contains("-v Untitled"), "{c:?}");
     // Format: release, the entry made again where it was with the HFS+
     // type (Windows gives an Apple type no volume to lock), newfs_hfs.
@@ -837,7 +855,11 @@ fn ext_is_made_renamed_checked_and_repaired_by_e2fsprogs_on_one_partition_only()
     );
     // MBR: type 0x83; no name, no -L; ext2 writes its inode tables.
     let c = commands(disk(PartitionScheme::Mbr), create(NewFs::Ext2, ""));
-    assert!(c[0].ends_with(" 131"), "{c:?}");
+    assert!(
+        c[0].starts_with(&format!("fusabit-write-table add {DISK} MBR {FREE_AT} "))
+            && c[0].contains(" linux"),
+        "{c:?}"
+    );
     assert_eq!(
         c[1],
         format!(
@@ -1018,4 +1040,89 @@ fn windows_messages_never_name_macos() {
         &run(disk(PartitionScheme::Mbr), &[create(NewFs::Fat16, "X")]),
         "MBR",
     );
+}
+
+/// Four primary partitions of mixed types on MBR, as one queue: every
+/// entry is written by our table writer (never New-Partition, which turned
+/// the fourth into an extended partition with a logical one inside, typed
+/// 0x05), each a primary entry of exactly its file system's type, and
+/// the table those commands write is the one the preview shows.
+#[test]
+fn four_primary_partitions_of_mixed_types_on_mbr_match_the_preview() {
+    let mut d = disk(PartitionScheme::Mbr);
+    d.partitions.clear();
+    let at = |mib: u64| mib * MIB;
+    let make = |fs: NewFs, name: &str, start: u64, size: u64| Operation::CreatePartition {
+        disk: DISK.into(),
+        offset: start,
+        size,
+        fs,
+        name: name.into(),
+        start: Some(start),
+    };
+    let ops = [
+        make(NewFs::Ntfs, "Win", at(1), at(300)),
+        make(NewFs::Fat32, "CAM", at(301), at(300)),
+        make(NewFs::Ext4, "linux", at(601), at(100)),
+        make(NewFs::HfsPlus, "Mac", at(701), at(100)),
+    ];
+    let p = run(d.clone(), &ops);
+    assert_eq!(p.error, None);
+
+    // The table the commands write, on an empty MBR in memory.
+    let sectors = d.size / 512;
+    let mut mbr = vec![0u8; 512];
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    for step in &p.steps {
+        assert!(
+            !step
+                .commands
+                .iter()
+                .any(|c| c.starts_with("windows-storage add")),
+            "{:?}",
+            step.commands
+        );
+        let add: Vec<&str> = step.commands[0].split(' ').collect();
+        assert_eq!(
+            &add[..4],
+            ["fusabit-write-table", "add", DISK, "MBR"],
+            "{add:?}"
+        );
+        let (start, len): (u64, u64) = (add[4].parse().unwrap(), add[5].parse().unwrap());
+        let kind = crate::table::EntryKind::from_arg(add[6]).unwrap();
+        mbr = crate::table::mbr_add(&mbr, sectors, start / 512, len / 512, kind).unwrap();
+    }
+    let entries: Vec<(u8, u64, u64)> = (0..4)
+        .map(|i| {
+            let e = &mbr[446 + i * 16..446 + (i + 1) * 16];
+            let u = |o: usize| u64::from(u32::from_le_bytes(e[o..o + 4].try_into().unwrap()));
+            (e[4], u(8) * 512, u(12) * 512)
+        })
+        .collect();
+    // Four primary entries, the asked types, no extended one.
+    assert_eq!(
+        entries,
+        [
+            (0x07, at(1), at(300)),
+            (0x0C, at(301), at(300)),
+            (0x83, at(601), at(100)),
+            (0xAF, at(701), at(100)),
+        ]
+    );
+    // The preview shows exactly those partitions.
+    let planned: Vec<(u64, u64)> = p.previews[0]
+        .regions
+        .iter()
+        .filter(|r| !matches!(r.content, RegionContent::Free))
+        .map(|r| (r.offset, r.size))
+        .collect();
+    let written: Vec<(u64, u64)> = entries.iter().map(|&(_, s, l)| (s, l)).collect();
+    assert_eq!(planned, written);
+
+    // A fifth primary partition does not fit an MBR: refused, never made
+    // extended behind the user's back.
+    let mut five = ops.to_vec();
+    five.push(make(NewFs::Exfat, "MORE", at(801), at(100)));
+    assert!(run(d, &five).error.is_some());
 }
