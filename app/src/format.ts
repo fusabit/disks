@@ -116,7 +116,7 @@ export function bestUsedFor(kind: FsKey): string {
       case "xfs":
         return "Linux systems. Windows cannot read it without extra tools.";
       case "unknown":
-        return "Unknown format. Windows can't read it; it may be empty or used by another system.";
+        return "Unknown format: Windows doesn't mount it. Check for errors reads it (as administrator) and shows what it holds; it may be empty or used by another system.";
     }
   }
   switch (kind) {
