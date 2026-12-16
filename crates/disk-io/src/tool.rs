@@ -385,12 +385,51 @@ fn run_windows_bundled(
         });
     }
     if !output.success && cmd.writes {
+        // Which volume was held while it ran, for the report and the log.
+        let mut text = collapse_repeats(&output.text());
+        if let Some(h) = &_held {
+            for note in &h.notes {
+                text.push_str(&format!("\nfusabit: {note}"));
+            }
+            if h.notes.is_empty() {
+                text.push_str("\nfusabit: no volume of this partition was found to lock");
+            }
+        }
         return Err(ToolError::Failed {
             command: cmd.display(),
-            output: output.text(),
+            output: text,
         });
     }
     Ok(output)
+}
+
+/// A tool's output with runs of the same line shown once, with how many
+/// times it came ("… (the same line 15938 times more)"): a tool that
+/// fails on every write would otherwise fill the report and the log.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn collapse_repeats(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut last: Option<&str> = None;
+    let mut more = 0usize;
+    let flush = |out: &mut Vec<String>, more: usize| {
+        if more > 0 {
+            if let Some(l) = out.last_mut() {
+                l.push_str(&format!(" (the same line {more} times more)"));
+            }
+        }
+    };
+    for line in text.lines() {
+        if last == Some(line) {
+            more += 1;
+            continue;
+        }
+        flush(&mut out, more);
+        more = 0;
+        out.push(line.to_string());
+        last = Some(line);
+    }
+    flush(&mut out, more);
+    out.join("\n")
 }
 
 #[cfg(not(windows))]
@@ -632,6 +671,16 @@ pub fn run_with_progress(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_lines_are_shown_once_with_a_count() {
+        let text = "fatresize 1.1.0\nError: denied\nError: denied\nError: denied\nError: no free clusters\nError: denied";
+        assert_eq!(
+            super::collapse_repeats(text),
+            "fatresize 1.1.0\nError: denied (the same line 2 times more)\nError: no free clusters\nError: denied"
+        );
+        assert_eq!(super::collapse_repeats("one"), "one");
+    }
+
     use super::*;
 
     /// On Windows no error text names macOS (it said "macOS was using it

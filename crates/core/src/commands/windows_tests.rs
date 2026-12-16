@@ -785,21 +785,11 @@ fn fat_resizes_with_fatresize_checked_before_and_after() {
             grow,
             vec![
                 format!("windows-storage scan 7 {EXFAT_AT}"),
-                // Typed Linux while it grows: no offline volume to block
-                // fatresize's writes; then its FAT type again.
                 format!(
-                    "fusabit-write-table edit {DISK} GPT {EXFAT_AT} {} linux",
+                    "fusabit-write-table edit {DISK} GPT {EXFAT_AT} {} -",
                     400 * MIB
                 ),
                 format!("fatresize -f -s {} {}", 400 * MIB, dev(400 * MIB)),
-                format!(
-                    "fusabit-write-table edit {DISK} GPT {EXFAT_AT} - {}",
-                    if fs == FsKind::Fat16 {
-                        "fat16"
-                    } else {
-                        "fat32"
-                    }
-                ),
                 format!("windows-storage scan 7 {EXFAT_AT}"),
             ],
             "{fs:?}"
@@ -846,16 +836,12 @@ fn fat_moves_and_resizes_like_on_the_mac() {
                 300 * MIB
             ),
             format!("windows-storage scan 7 {to}"),
-            format!(
-                "fusabit-write-table edit {DISK} GPT {to} {} linux",
-                400 * MIB
-            ),
+            format!("fusabit-write-table edit {DISK} GPT {to} {} -", 400 * MIB),
             format!(
                 r"fatresize -f -s {} '\\.\PhysicalDrive7@{to}+{}'",
                 400 * MIB,
                 400 * MIB
             ),
-            format!("fusabit-write-table edit {DISK} GPT {to} - fat32"),
             format!("windows-storage scan 7 {to}"),
         ]
     );
@@ -871,14 +857,9 @@ fn fat_moves_and_resizes_like_on_the_mac() {
     )
     .unwrap();
     let shown: Vec<String> = cmds.iter().map(ToolCommand::display).collect();
-    assert_eq!(shown.len(), 6, "{shown:?}");
+    assert_eq!(shown.len(), 5, "{shown:?}");
     assert!(shown[1] == format!("windows-storage scan 7 {to}"));
-    assert!(shown[2].ends_with(" linux"), "{shown:?}");
     assert!(shown[3].starts_with("fatresize -f -s "));
-    assert_eq!(
-        shown[4],
-        format!("fusabit-write-table edit {DISK} GPT {to} - fat32")
-    );
 }
 
 /// A FAT32 with 512-byte clusters (fatresize can't resize it) only moves,
@@ -1280,4 +1261,76 @@ fn four_primary_partitions_of_mixed_types_on_mbr_match_the_preview() {
     let mut five = ops.to_vec();
     five.push(make(NewFs::Exfat, "MORE", at(801), at(100)));
     assert!(run(d, &five).error.is_some());
+}
+
+/// No resize or move of an existing partition changes its table type,
+/// not even for a moment: a temporary type would stay behind if the step
+/// failed (or the helper was killed) before it was set back. Every table
+/// `edit` of a resize or move changes the size only (`-` as the kind).
+#[test]
+fn resizes_and_moves_never_change_a_partition_type() {
+    let check = |what: &str, cmds: &[String]| {
+        for c in cmds {
+            if c.starts_with("fusabit-write-table edit ") {
+                assert!(c.ends_with(" -"), "{what}: {c}");
+            }
+            assert!(!c.contains(" linux"), "{what}: {c}");
+        }
+    };
+    let ops = |cur: u64| {
+        [
+            ("shrink", cur - 20 * MIB, None),
+            ("grow", cur + 100 * MIB, None),
+            ("move right", cur, Some(FREE_AT)),
+            ("move right and grow", cur + 100 * MIB, Some(FREE_AT)),
+            ("move right and shrink", cur - 20 * MIB, Some(FREE_AT)),
+        ]
+    };
+    for scheme in [PartitionScheme::Gpt, PartitionScheme::Mbr] {
+        let mut disks = vec![
+            ("FAT32", with_fat(FsKind::Fat32, 4096)),
+            ("FAT16", with_fat(FsKind::Fat16, 8192)),
+            ("ext4", ext_disk(scheme.clone())),
+        ];
+        for (_, d) in &mut disks {
+            d.scheme = scheme.clone();
+            d.protection = crate::assess(d);
+        }
+        for (name, d) in disks {
+            let cur = d.partitions[1].size;
+            for (what, size, to) in ops(cur) {
+                let p = run(d.clone(), &[resize(2, size, to)]);
+                if let Some(e) = &p.error {
+                    panic!("{name} {what} on {scheme:?}: {}", e.message);
+                }
+                let shown: Vec<String> = p.steps.iter().flat_map(|s| s.commands.clone()).collect();
+                check(&format!("{name} {what} on {scheme:?}"), &shown);
+            }
+            // An interrupted move that also grew, resumed.
+            let fs = d.partitions[1].fs;
+            let cmds = crate::commands::resume_move(
+                &d,
+                &crate::ops::current_layout(&d),
+                EXFAT_AT,
+                FREE_AT,
+                cur,
+                cur + 100 * MIB,
+                fs,
+            )
+            .unwrap();
+            let shown: Vec<String> = cmds.iter().map(ToolCommand::display).collect();
+            check(&format!("{name} resumed on {scheme:?}"), &shown);
+        }
+    }
+    // NTFS grows and moves natively or with our copy: no type change.
+    for (what, size, to) in ops(500 * MIB) {
+        let p = run(
+            disk(PartitionScheme::Gpt),
+            &[resize(1, size.min(500 * MIB), to.map(|_| 1100 * MIB))],
+        );
+        if p.error.is_none() {
+            let shown: Vec<String> = p.steps.iter().flat_map(|s| s.commands.clone()).collect();
+            check(&format!("NTFS {what}"), &shown);
+        }
+    }
 }

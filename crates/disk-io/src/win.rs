@@ -32,9 +32,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows_sys::Win32::Storage::FileSystem::{IOCTL_VOLUME_IS_OFFLINE, IOCTL_VOLUME_ONLINE};
 use windows_sys::Win32::System::Ioctl::{
-    DISK_GEOMETRY_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
-    IOCTL_DISK_UPDATE_PROPERTIES, VOLUME_DISK_EXTENTS,
+    DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
+    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_UPDATE_PROPERTIES,
+    PARTITION_INFORMATION_EX, VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -48,6 +50,11 @@ pub(crate) const GENERIC_WRITE: u32 = 0x4000_0000;
 const ACCESS_DENIED: i32 = 5;
 const SHARING_VIOLATION: i32 = 32;
 const LOCK_VIOLATION: i32 = 33;
+/// ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND: no such device.
+const FILE_NOT_FOUND: i32 = 2;
+const PATH_NOT_FOUND: i32 = 3;
+/// ERROR_INVALID_FUNCTION: the device is not a volume.
+const INVALID_FUNCTION: i32 = 1;
 
 /// Positioned reads and writes, as `std::os::unix::fs::FileExt` has them.
 pub trait FileExt {
@@ -301,14 +308,140 @@ pub(crate) fn volumes() -> Vec<(String, Extents)> {
 }
 
 /// Volumes locked and dismounted by us; unlocked when dropped (the
-/// handles close), after which Windows may mount them again.
-pub struct Held(#[allow(dead_code)] Vec<OwnedHandle>);
+/// handles close), after which Windows may mount them again. `notes`
+/// says which, and how they were found (for a failure's report).
+pub struct Held {
+    #[allow(dead_code)]
+    handles: Vec<OwnedHandle>,
+    pub notes: Vec<String>,
+}
 
 impl Held {
+    fn new(handles: Vec<OwnedHandle>) -> Held {
+        Held {
+            handles,
+            notes: Vec::new(),
+        }
+    }
+
     /// Adds the volumes `other` holds.
     pub fn extend(&mut self, other: Held) {
-        self.0.extend(other.0);
+        self.handles.extend(other.handles);
+        self.notes.extend(other.notes);
     }
+}
+
+/// The number Windows gives the partition starting at `start` among
+/// `(PartitionNumber, StartingOffset)` of a drive layout (0: an unused
+/// MBR slot).
+pub(crate) fn partition_number_in(layout: &[(u32, u64)], start: u64) -> Option<u32> {
+    layout
+        .iter()
+        .find(|&&(m, s)| m != 0 && s == start)
+        .map(|&(m, _)| m)
+}
+
+/// `(PartitionNumber, StartingOffset)` of every entry of disk `n`'s
+/// layout as Windows holds it now (`IOCTL_DISK_GET_DRIVE_LAYOUT_EX`,
+/// read access only: nothing is written).
+fn drive_layout(n: u32) -> std::io::Result<Vec<(u32, u64)>> {
+    let h = open_volume(&format!(r"\\.\PhysicalDrive{n}"), GENERIC_READ)?;
+    // Room for 256 entries (GPT has 128, MBR with logical ones fewer).
+    let room =
+        size_of::<DRIVE_LAYOUT_INFORMATION_EX>() + 256 * size_of::<PARTITION_INFORMATION_EX>();
+    let mut buf = vec![0u64; room.div_ceil(8)];
+    ioctl(
+        h.as_raw_handle() as HANDLE,
+        IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+        buf.as_mut_ptr() as *mut c_void,
+        (buf.len() * 8) as u32,
+    )?;
+    // SAFETY: the buffer holds a DRIVE_LAYOUT_INFORMATION_EX with
+    // `PartitionCount` entries (at most the room given, checked below).
+    let l = unsafe { &*(buf.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
+    let count = (l.PartitionCount as usize).min(256);
+    // SAFETY: as above; the array continues past its declared 1.
+    let entries = unsafe { std::slice::from_raw_parts(l.PartitionEntry.as_ptr(), count) };
+    Ok(entries
+        .iter()
+        .map(|e| (e.PartitionNumber, e.StartingOffset as u64))
+        .collect())
+}
+
+/// Locks and dismounts the volume on the partition of disk `n` that
+/// starts at `start`, opened through the partition's own device name
+/// (`\\?\GLOBALROOT\Device\HarddiskN\PartitionM`, M from Windows' layout
+/// of the disk). This reaches the volume also when the mount manager no
+/// longer lists it, or lists it without extents: after one of our table
+/// writes, with automount off, Windows makes it offline (writes to its
+/// sectors through the disk: "not ready", os error 21), or keeps the old
+/// file system's volume after a type change (writes: "access denied").
+/// An offline volume is brought online first, so it can be locked and
+/// dismounted. `Ok(None)`: no partition starts there, or it has no volume.
+fn lock_partition_volume(n: u32, start: u64) -> Result<Option<Held>, LockError> {
+    let layout = drive_layout(n)
+        .map_err(|e| LockError::Other(format!("could not read the layout of disk {n}: {e}")))?;
+    let Some(m) = partition_number_in(&layout, start) else {
+        return Ok(None);
+    };
+    let path = format!(r"\\?\GLOBALROOT\Device\Harddisk{n}\Partition{m}");
+    let h = match open_volume(&path, GENERIC_READ | GENERIC_WRITE) {
+        Ok(h) => h,
+        Err(e) if matches!(e.raw_os_error(), Some(FILE_NOT_FOUND | PATH_NOT_FOUND)) => {
+            return Ok(None)
+        }
+        Err(e) => return Err(LockError::Other(format!("could not open {path}: {e}"))),
+    };
+    let raw = h.as_raw_handle() as HANDLE;
+    // A volume spread over several disks is never ours to lock.
+    let mut ext = vec![0u64; (size_of::<VOLUME_DISK_EXTENTS>() * 16).div_ceil(8)];
+    if ioctl(
+        raw,
+        IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+        ext.as_mut_ptr() as *mut c_void,
+        (ext.len() * 8) as u32,
+    )
+    .is_ok()
+    {
+        // SAFETY: a VOLUME_DISK_EXTENTS with at most 16 entries.
+        let v = unsafe { &*(ext.as_ptr() as *const VOLUME_DISK_EXTENTS) };
+        let k = (v.NumberOfDiskExtents as usize).min(16);
+        // SAFETY: as above.
+        let ex = unsafe { std::slice::from_raw_parts(v.Extents.as_ptr(), k) };
+        if ex.iter().any(|e| e.DiskNumber != n) {
+            return Err(LockError::Other(format!(
+                "{path} also uses another disk; it can't be changed here"
+            )));
+        }
+    }
+    // IOCTL_VOLUME_IS_OFFLINE succeeds only for an offline volume.
+    let offline = ioctl(raw, IOCTL_VOLUME_IS_OFFLINE, std::ptr::null_mut(), 0).is_ok();
+    if offline {
+        ioctl(raw, IOCTL_VOLUME_ONLINE, std::ptr::null_mut(), 0).map_err(|e| {
+            LockError::Other(format!("could not bring the volume {path} online: {e}"))
+        })?;
+    }
+    if let Err(e) = ioctl(raw, FSCTL_LOCK_VOLUME, std::ptr::null_mut(), 0) {
+        return match e.raw_os_error() {
+            // Not a volume (a partition Windows made none for): nothing
+            // claims its sectors.
+            Some(INVALID_FUNCTION) => Ok(None),
+            Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION) => Err(LockError::InUse(path)),
+            _ => Err(LockError::Other(format!("could not lock {path}: {e}"))),
+        };
+    }
+    ioctl(raw, FSCTL_DISMOUNT_VOLUME, std::ptr::null_mut(), 0)
+        .map_err(|e| LockError::Other(format!("could not dismount {path}: {e}")))?;
+    let mut held = Held::new(vec![h]);
+    held.notes.push(format!(
+        "locked and dismounted {path}{}",
+        if offline {
+            " (it was offline: brought online first)"
+        } else {
+            ""
+        }
+    ));
+    Ok(Some(held))
 }
 
 /// Why a volume could not be locked.
@@ -323,6 +456,21 @@ pub enum LockError {
 /// starts at `start`, or all of them (`None`). Nothing found is fine (a
 /// partition Windows has no volume for).
 pub fn lock_volumes(n: u32, start: Option<u64>) -> Result<Held, LockError> {
+    // One partition: its volume through the partition's own device, which
+    // finds it whatever the mount manager lists. Only if Windows' layout
+    // can't be read or shows none there, by the mount manager's list.
+    let mut notes = Vec::new();
+    if let Some(s) = start {
+        match lock_partition_volume(n, s) {
+            Ok(Some(held)) => return Ok(held),
+            // No volume found that way: the list below, as before.
+            Ok(None) => {}
+            Err(LockError::Other(why)) if why.starts_with("could not read the layout") => {
+                notes.push(why)
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let mut held = Vec::new();
     for (path, extents) in volumes() {
         let ours = extents
@@ -348,9 +496,13 @@ pub fn lock_volumes(n: u32, start: Option<u64>) -> Result<Held, LockError> {
         }
         ioctl(raw, FSCTL_DISMOUNT_VOLUME, std::ptr::null_mut(), 0)
             .map_err(|e| LockError::Other(format!("could not dismount {path}: {e}")))?;
+        notes.push(format!("locked and dismounted {path}"));
         held.push(h);
     }
-    Ok(Held(held))
+    Ok(Held {
+        handles: held,
+        notes,
+    })
 }
 
 /// Locks and dismounts every volume of disk `n` that can be locked now;
@@ -381,7 +533,7 @@ pub fn lock_volumes_best_effort(n: u32, only: Option<&[String]>) -> (Held, Vec<(
         let _ = ioctl(raw, FSCTL_DISMOUNT_VOLUME, std::ptr::null_mut(), 0);
         held.push(h);
     }
-    (Held(held), skipped)
+    (Held::new(held), skipped)
 }
 
 /// Opens the whole disk read-only (administrator rights needed), for the
@@ -596,5 +748,27 @@ pub fn eject_device(n: u32) -> Result<(), String> {
                 Err(first)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::partition_number_in;
+
+    /// The partition is found by its start; unused MBR slots (number 0)
+    /// never match, also at offset 0.
+    #[test]
+    fn the_partition_is_found_by_where_it_starts() {
+        let layout = [
+            (0, 0),
+            (1, 1 << 20),
+            (2, 301 << 20),
+            (0, 0),
+            (5, 1601 << 20),
+        ];
+        assert_eq!(partition_number_in(&layout, 301 << 20), Some(2));
+        assert_eq!(partition_number_in(&layout, 1601 << 20), Some(5));
+        assert_eq!(partition_number_in(&layout, 0), None);
+        assert_eq!(partition_number_in(&layout, 302 << 20), None);
     }
 }

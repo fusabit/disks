@@ -2346,7 +2346,7 @@ fn fits_exactly(i: &Inventory, op: Operation, over: Operation, start: u64, end: 
             .any(|&(o, s, free)| !free && o == start && o + s == end),
         "{op:?}: {l:?}"
     );
-    let e = plan(i, &[over.clone()], RELEASE)
+    let e = plan(i, std::slice::from_ref(&over), RELEASE)
         .error
         .unwrap_or_else(|| panic!("{over:?} was accepted"));
     assert!(
