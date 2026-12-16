@@ -255,7 +255,7 @@ export function snapStep(max: number): number {
  *  in a plain browser with demo data, where core is not there). */
 async function placementIn(free: { offset: number; size: number }): Promise<NewPlacement> {
   const minStart = Math.ceil(free.offset / MIB) * MIB;
-  const fallback = { minStart, maxEnd: Math.max(minStart, Math.floor((free.offset + free.size - MIB) / MIB) * MIB) };
+  const fallback = { minStart, maxEnd: Math.max(minStart, free.offset + free.size) };
   try {
     return (await api.newPlacement(free.offset, free.size)) ?? { minStart, maxEnd: minStart };
   } catch {
@@ -945,7 +945,7 @@ export function resizeDialog(opts: {
    *  which also knows FAT's limits; recreated: a new partition's). */
   const maxAt = (s: number) =>
     recreate && opts.recreate
-      ? Math.max(0, Math.min(Math.floor((hi - s - MIB) / MIB) * MIB, maxSizeFor(opts.recreate.fs)))
+      ? Math.max(0, Math.min(hi - s, maxSizeFor(opts.recreate.fs)))
       : fixedSize()
         ? info.current
         : s === info.start

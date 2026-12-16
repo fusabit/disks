@@ -338,9 +338,9 @@ fn sizes_are_checked() {
         err(&plan(&i, &[create(off, MIB, NewFs::Fat32, "A")], DEV)),
         "FAT32 needs at least 274 MB, so that it can be resized later; this one would have 1.0 MB."
     );
-    let too_big = plan(&i, &[create(off, free, NewFs::Exfat, "A")], DEV);
+    let too_big = plan(&i, &[create(off, free + MIB, NewFs::Exfat, "A")], DEV);
     assert!(err(&too_big).starts_with("At most "), "{}", err(&too_big));
-    let max = max_new_partition_size(free);
+    let max = max_new_partition_size(off, free);
     assert_eq!(
         plan(&i, &[create(off, max, NewFs::Exfat, "A")], DEV).error,
         None
@@ -564,10 +564,7 @@ fn resize_range_comes_from_limits_and_free_space() {
 
     // Deleting the next partition makes room to grow.
     let p = plan(&i, &[delete("disk5s2")], DEV);
-    assert_eq!(
-        p.previews[0].resize[0].max,
-        600_813_568 + max_new_partition_size(499_122_176)
-    );
+    assert_eq!(p.previews[0].resize[0].max, 600_813_568 + 499_122_176);
 }
 
 #[test]
@@ -997,7 +994,7 @@ fn unread_partitions_are_estimated_and_shrink_without_free_space() {
         .position(|r| matches!(&r.content, RegionContent::Existing { partition } if partition == "disk5s1"))
         .unwrap();
     let after = match regions.get(i + 1) {
-        Some(r) if matches!(r.content, RegionContent::Free) => max_new_partition_size(r.size),
+        Some(r) if matches!(r.content, RegionContent::Free) => r.size,
         _ => 0,
     };
     assert_eq!(info.max_end, info.start + info.current + after);
@@ -1844,29 +1841,36 @@ fn placed(p: &Plan) -> ((u64, u64), Vec<(u64, u64)>) {
 
 #[test]
 fn new_placement_is_whole_mib_inside_the_free_space() {
-    // A region that starts and ends off a MiB.
+    // A region that starts and ends off a MiB: whole-MiB starts, the end
+    // exactly at the region's end.
     let p = new_placement(10 * MIB + 512, 100 * MIB).unwrap();
     assert_eq!(p.min_start, 11 * MIB);
-    assert_eq!(p.max_end, 109 * MIB);
-    assert_eq!(p.max_size_at(11 * MIB), 98 * MIB);
-    assert_eq!(p.max_size_at(60 * MIB), 49 * MIB);
+    assert_eq!(p.max_end, 110 * MIB + 512);
+    assert_eq!(p.max_size_at(11 * MIB), 99 * MIB + 512);
+    assert_eq!(p.max_size_at(60 * MIB), 50 * MIB + 512);
     assert_eq!(p.max_size_at(10 * MIB), 0, "before the first MiB");
     assert_eq!(p.max_size_at(60 * MIB + 4096), 0, "not a whole MiB");
-    assert_eq!(p.max_size_at(109 * MIB), 0);
-    assert_eq!(p.last_start(20 * MIB), Some(89 * MIB));
+    assert_eq!(p.max_size_at(110 * MIB), 512);
+    assert_eq!(p.last_start(20 * MIB), Some(90 * MIB));
     assert_eq!(
-        p.last_start(20 * MIB + 1),
-        Some(88 * MIB),
+        p.last_start(20 * MIB + 1024),
+        Some(89 * MIB),
         "rounded down to a MiB"
     );
-    assert_eq!(p.last_start(98 * MIB), Some(11 * MIB));
-    assert_eq!(p.last_start(98 * MIB + 1), None);
-    // An aligned region: a MiB stays free at its end, as before.
+    assert_eq!(p.last_start(99 * MIB + 512), Some(11 * MIB));
+    assert_eq!(p.last_start(99 * MIB + 1024), None);
+    // An aligned region: the whole region fits, nothing is kept free.
     let a = new_placement(100 * MIB, 50 * MIB).unwrap();
-    assert_eq!((a.min_start, a.max_end), (100 * MIB, 149 * MIB));
-    assert_eq!(a.max_size_at(a.min_start), max_new_partition_size(50 * MIB));
+    assert_eq!((a.min_start, a.max_end), (100 * MIB, 150 * MIB));
+    assert_eq!(a.max_size_at(a.min_start), 50 * MIB);
+    assert_eq!(max_new_partition_size(100 * MIB, 50 * MIB), 50 * MIB);
+    assert_eq!(
+        max_new_partition_size(10 * MIB + 512, 100 * MIB),
+        99 * MIB + 512
+    );
     // Too small for anything.
     assert_eq!(new_placement(100 * MIB + 1, MIB), None);
+    assert_eq!(max_new_partition_size(100 * MIB + 1, MIB), 0);
 }
 
 #[test]
@@ -1893,7 +1897,9 @@ fn a_new_partition_goes_at_the_start_the_end_or_between() {
         free.iter().any(|&(o, sz)| o == off && o + sz == last),
         "{free:?}"
     );
-    assert_eq!(s + len, pl.max_end);
+    // As far right as a whole-MiB start allows (the disk's end is not on
+    // a MiB).
+    assert!(s + len <= pl.max_end && pl.max_end - (s + len) < MIB);
 
     // In the middle: free space on both sides.
     let mid = (pl.min_start + last) / 2 / MIB * MIB;
@@ -2286,4 +2292,233 @@ fn other_partitions_on_a_locked_disk_stay_editable_but_never_overlap() {
         p,
     );
     assert!(moved.error.is_some());
+}
+
+/// A at 1 MiB (100 MiB), 100 MiB free, B at 201 MiB (200 MiB), 100 MiB
+/// free, C at 501 MiB (100 MiB), then free space up to a disk end that is
+/// not on a MiB. ext4 and NTFS with known limits, so each can grow,
+/// shrink and move.
+fn gaps_disk(scheme: PartitionScheme) -> Disk {
+    let mut d = test_image();
+    d.scheme = scheme;
+    d.size = 1024 * MIB + 7 * 512;
+    let limits = Some(ResizeLimits {
+        min: 10 * MIB,
+        max: 0,
+        ..Default::default()
+    });
+    let mut a = part("disk5s1", MIB, 100 * MIB, FsKind::Ext4, "A");
+    let mut b = part("disk5s2", 201 * MIB, 200 * MIB, FsKind::Ntfs, "B");
+    let mut c = part("disk5s3", 501 * MIB, 100 * MIB, FsKind::Ext4, "C");
+    for p in [&mut a, &mut b, &mut c] {
+        p.resize_limits = limits;
+    }
+    d.partitions = vec![a, b, c];
+    d.protection = assess(&d);
+    d
+}
+
+/// Where the free space at the end of `gaps_disk` ends: the last usable
+/// sector (GPT keeps its backup header and entries after it).
+fn last_usable(d: &Disk) -> u64 {
+    match d.scheme {
+        PartitionScheme::Gpt => d.size - 33 * 512,
+        _ => d.size,
+    }
+}
+
+fn layout_of(p: &Plan) -> Vec<(u64, u64, bool)> {
+    p.previews[0]
+        .regions
+        .iter()
+        .map(|r| (r.offset, r.size, matches!(r.content, RegionContent::Free)))
+        .collect()
+}
+
+/// `op` plans, and the region at `start` ends exactly at `end`; `over`
+/// (the same with one sector more, or a MiB further) is refused.
+fn fits_exactly(i: &Inventory, op: Operation, over: Operation, start: u64, end: u64) {
+    let p = plan(i, std::slice::from_ref(&op), RELEASE);
+    assert_eq!(p.error.as_ref().map(|e| &e.message), None, "{op:?}");
+    let l = layout_of(&p);
+    assert!(
+        l.iter()
+            .any(|&(o, s, free)| !free && o == start && o + s == end),
+        "{op:?}: {l:?}"
+    );
+    let e = plan(i, &[over.clone()], RELEASE)
+        .error
+        .unwrap_or_else(|| panic!("{over:?} was accepted"));
+    assert!(
+        e.message.starts_with("At most") || e.message.starts_with("It can start at"),
+        "{over:?}: {}",
+        e.message
+    );
+}
+
+#[test]
+fn partitions_fill_free_space_exactly_on_gpt_and_mbr() {
+    for scheme in [PartitionScheme::Gpt, PartitionScheme::Mbr] {
+        let d = gaps_disk(scheme.clone());
+        let end = last_usable(&d);
+        let i = inv(vec![d.clone()]);
+        let now = plan(&i, &[], RELEASE);
+        assert_eq!(now.error, None, "{scheme:?}");
+
+        // The ranges the UI gets reach the next partition exactly.
+        let info = |id: &str| {
+            now.previews[0]
+                .resize
+                .iter()
+                .find(|r| r.partition == id)
+                .unwrap()
+                .clone()
+        };
+        let b = info("disk5s2");
+        assert_eq!(
+            (b.min_start, b.max_end, b.max),
+            (101 * MIB, 501 * MIB, 300 * MIB)
+        );
+        let c = info("disk5s3");
+        assert_eq!((c.max_end, c.max), (end, end - 501 * MIB));
+        let pl = new_placement(101 * MIB, 100 * MIB).unwrap();
+        assert_eq!((pl.min_start, pl.max_end), (101 * MIB, 201 * MIB));
+
+        // New partition: the whole gap (both ends), at its start with
+        // free space after, ending at the next partition with free space
+        // before, and filling the space at the end of the disk.
+        let at = |start: Option<u64>, size: u64, off: u64| Operation::CreatePartition {
+            disk: "disk5".into(),
+            offset: off,
+            size,
+            fs: NewFs::Ext4,
+            name: "N".into(),
+            start,
+        };
+        fits_exactly(
+            &i,
+            at(None, 100 * MIB, 101 * MIB),
+            at(None, 100 * MIB + 512, 101 * MIB),
+            101 * MIB,
+            201 * MIB,
+        );
+        fits_exactly(
+            &i,
+            at(Some(101 * MIB), 100 * MIB, 101 * MIB),
+            at(Some(101 * MIB), 100 * MIB + 512, 101 * MIB),
+            101 * MIB,
+            201 * MIB,
+        );
+        fits_exactly(
+            &i,
+            at(Some(131 * MIB), 70 * MIB, 101 * MIB),
+            at(Some(131 * MIB), 70 * MIB + 512, 101 * MIB),
+            131 * MIB,
+            201 * MIB,
+        );
+        let tail = end - 601 * MIB;
+        fits_exactly(
+            &i,
+            at(None, tail, 601 * MIB),
+            at(None, tail + 512, 601 * MIB),
+            601 * MIB,
+            end,
+        );
+        fits_exactly(
+            &i,
+            at(Some(700 * MIB), end - 700 * MIB, 601 * MIB),
+            at(Some(700 * MIB), end - 700 * MIB + 512, 601 * MIB),
+            700 * MIB,
+            end,
+        );
+
+        // Grow up to the next partition, and up to the last usable sector.
+        let rs = |id: &str, size: u64, start: Option<u64>| Operation::ResizePartition {
+            disk: "disk5".into(),
+            partition: id.into(),
+            offset: None,
+            size,
+            new_start: start,
+        };
+        fits_exactly(
+            &i,
+            rs("disk5s2", 300 * MIB, None),
+            rs("disk5s2", 300 * MIB + 512, None),
+            201 * MIB,
+            501 * MIB,
+        );
+        fits_exactly(
+            &i,
+            rs("disk5s1", 200 * MIB, None),
+            rs("disk5s1", 200 * MIB + 512, None),
+            MIB,
+            201 * MIB,
+        );
+        fits_exactly(
+            &i,
+            rs("disk5s3", end - 501 * MIB, None),
+            rs("disk5s3", end - 501 * MIB + 512, None),
+            501 * MIB,
+            end,
+        );
+
+        // Move right at the same size, ending at the next partition.
+        fits_exactly(
+            &i,
+            rs("disk5s2", 200 * MIB, Some(301 * MIB)),
+            rs("disk5s2", 200 * MIB, Some(302 * MIB)),
+            301 * MIB,
+            501 * MIB,
+        );
+        // Move left at the same size, starting where the one before ends.
+        fits_exactly(
+            &i,
+            rs("disk5s2", 200 * MIB, Some(101 * MIB)),
+            rs("disk5s2", 200 * MIB, Some(100 * MIB)),
+            101 * MIB,
+            301 * MIB,
+        );
+        // Shrink and move right, ending at the next partition.
+        fits_exactly(
+            &i,
+            rs("disk5s2", 150 * MIB, Some(351 * MIB)),
+            rs("disk5s2", 150 * MIB + 512, Some(351 * MIB)),
+            351 * MIB,
+            501 * MIB,
+        );
+        // Move left while growing over both free spaces.
+        fits_exactly(
+            &i,
+            rs("disk5s2", 400 * MIB, Some(101 * MIB)),
+            rs("disk5s2", 400 * MIB + 512, Some(101 * MIB)),
+            101 * MIB,
+            501 * MIB,
+        );
+        // Move right while growing, ending at the last usable sector.
+        fits_exactly(
+            &i,
+            rs("disk5s3", end - 601 * MIB, Some(601 * MIB)),
+            rs("disk5s3", end - 601 * MIB + 512, Some(601 * MIB)),
+            601 * MIB,
+            end,
+        );
+        // Move left at the same size into free space after a deleted
+        // partition, ending where B starts.
+        let p = plan(
+            &i,
+            &[delete("disk5s1"), rs("disk5s2", 200 * MIB, Some(MIB))],
+            RELEASE,
+        );
+        assert_eq!(p.error, None, "{scheme:?}");
+        // After a shrink, grow back to exactly where it was.
+        let p = plan(
+            &i,
+            &[
+                rs("disk5s2", 100 * MIB, None),
+                rs("disk5s2", 300 * MIB, None),
+            ],
+            RELEASE,
+        );
+        assert_eq!(p.error, None, "{scheme:?}");
+    }
 }

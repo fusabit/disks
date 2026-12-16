@@ -43,12 +43,18 @@ requests exactly like the app's:
      chkdsk path on removable media
   6. repair NTFS, exFAT and ext4
   7. test files (checksums) on NTFS, FAT32, exFAT and ext4
-  8. NTFS: shrink, move right, move back left while growing
-  9. ext4: shrink, grow, move right, move back left
- 10. FAT32 resize: shrink and grow (with fatresize bundled)
- 11. moves at their size: HFS+ right; FAT16 deleted, exFAT moved right,
-     FAT32 moved right and back left
- 12. unmount and mount a partition
+  8. NTFS: shrink, move right up to the next partition, move back left
+     while growing, move left to the start of the free space
+  9. ext4: shrink, grow up to the next partition, shrink while moving
+     right, move left while growing
+ 10. FAT32 resize: shrink, grow up to the next partition (fatresize)
+ 11. moves: HFS+ right and back left; FAT16 deleted, exFAT moved right
+     into its place; FAT32 moved right and left
+ 12. unmount and mount the exFAT partition
+
+Every partition is made with free space before and after it, and the
+moves end exactly where the next partition starts or start exactly
+where the free space begins.
  13. new MBR table + NTFS, FAT32, FAT16 and ext4 in one Apply; check
  14. new GPT table + exFAT filling the stick (leaves it usable)
  15. eject: the stick is ejected like "Safely remove"; unplug it after
@@ -324,7 +330,11 @@ $Policies = @{ NoDrives = $pol0.NoDrives; NoDriveAutoRun = $pol0.NoDriveAutoRun;
 
 $GptLinux = '{0fc63daf-8483-4772-8e79-3d69d8477de4}'
 $GptHfs = '{48465300-0000-11aa-aa11-00306543ecac}'
-$Ntfs = 1 * $MiB; $Fat32 = 301 * $MiB; $Fat16 = 601 * $MiB; $Exfat = 701 * $MiB; $Ext = 801 * $MiB; $Hfs = 1001 * $MiB
+# Free space before and after every partition, so each can move both ways:
+#   1-101 free | NTFS 101-401 | 401-501 free | FAT32 501-801 | 801-901 free |
+#   FAT16 901-1001 | exFAT 1001-1101 | 1101-1201 free | ext4 1201-1401 |
+#   1401-1501 free | HFS+ 1501-1601 | free to the end   (MiB)
+$Ntfs = 101 * $MiB; $Fat32 = 501 * $MiB; $Fat16 = 901 * $MiB; $Exfat = 1001 * $MiB; $Ext = 1201 * $MiB; $Hfs = 1501 * $MiB
 
 try {
     # ------------------------------------------------------------ 1
@@ -336,21 +346,21 @@ try {
 
     # ------------------------------------------------------------ 2
     $null = Apply "2. Create NTFS, FAT32, FAT16, exFAT, ext4, HFS+" @(
-        @{ kind = 'createPartition'; disk = $DiskId; offset = $Ntfs; size = 300 * $MiB; fs = 'ntfs'; name = 'USB NTFS' },
+        @{ kind = 'createPartition'; disk = $DiskId; offset = $Ntfs; size = 300 * $MiB; fs = 'ntfs'; name = 'USB NTFS'; start = $Ntfs },
         @{ kind = 'createPartition'; disk = $DiskId; offset = $Fat32; size = 300 * $MiB; fs = 'fat32'; name = 'USB FAT32'; start = $Fat32 },
         @{ kind = 'createPartition'; disk = $DiskId; offset = $Fat16; size = 100 * $MiB; fs = 'fat16'; name = 'USB FAT16'; start = $Fat16 },
         @{ kind = 'createPartition'; disk = $DiskId; offset = $Exfat; size = 100 * $MiB; fs = 'exfat'; name = 'USB exFAT'; start = $Exfat },
         @{ kind = 'createPartition'; disk = $DiskId; offset = $Ext; size = 200 * $MiB; fs = 'ext4'; name = 'usbext4'; start = $Ext },
         @{ kind = 'createPartition'; disk = $DiskId; offset = $Hfs; size = 100 * $MiB; fs = 'hfsPlus'; name = 'USB HFS'; start = $Hfs }
     )
-    Expect ((FsSoon $Ntfs) -eq 'NTFS' -and (LabelOf (Part $Ntfs)) -eq 'USB NTFS') "NTFS at 1 MiB, named USB NTFS"
-    Expect ((FsSoon $Fat32) -eq 'FAT32' -and (Part $Fat32).Size -eq 300 * $MiB) "FAT32 at 301 MiB, 300 MiB"
-    Expect ((FsSoon $Fat16) -eq 'FAT') "FAT16 at 601 MiB"
-    Expect ((FsSoon $Exfat) -eq 'exFAT') "exFAT at 701 MiB"
+    Expect ((FsSoon $Ntfs) -eq 'NTFS' -and (LabelOf (Part $Ntfs)) -eq 'USB NTFS') "NTFS at 101 MiB, named USB NTFS"
+    Expect ((FsSoon $Fat32) -eq 'FAT32' -and (Part $Fat32).Size -eq 300 * $MiB) "FAT32 at 501 MiB, 300 MiB"
+    Expect ((FsSoon $Fat16) -eq 'FAT') "FAT16 at 901 MiB"
+    Expect ((FsSoon $Exfat) -eq 'exFAT') "exFAT at 1001 MiB"
     $x = Part $Ext
-    Expect ($x -and $x.GptType -eq $GptLinux -and (ExtLabel $x) -eq 'usbext4') "ext4 at 801 MiB, Linux type, named usbext4"
+    Expect ($x -and $x.GptType -eq $GptLinux -and (ExtLabel $x) -eq 'usbext4') "ext4 at 1201 MiB, Linux type, named usbext4"
     $h = Part $Hfs
-    Expect ($h -and $h.GptType -eq $GptHfs -and $h.Size -eq 100 * $MiB) "HFS+ at 1001 MiB, HFS+ type"
+    Expect ($h -and $h.GptType -eq $GptHfs -and $h.Size -eq 100 * $MiB) "HFS+ at 1501 MiB, HFS+ type"
     Assert-Clean 'after creating'
 
     # ------------------------------------------------------------ 3
@@ -425,44 +435,53 @@ try {
     } catch { Stopped 'steps 1-7' $_ }
 
     # ------------------------------------------------------------ 8
+    # NTFS 101-401 MiB, free 1-101 and 401-501, FAT32 from 501.
     try {
     $null = Apply "8a. Shrink NTFS to 200 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Ntfs)); offset = $Ntfs; size = 200 * $MiB })
     Expect ((Part $Ntfs).Size -eq 200 * $MiB) "NTFS 200 MiB"
     Expect (Same (Hash-Of (Part $Ntfs) 'ntfs.bin') $ntfsHash) "the NTFS file is unchanged"
-    $to = $Ntfs + 100 * $MiB
-    $null = Apply "8b. Move NTFS 100 MiB right" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Ntfs)); offset = $Ntfs; size = 200 * $MiB; newStart = $to })
+    $to = $Ntfs + 200 * $MiB
+    $null = Apply "8b. Move NTFS 200 MiB right, up to FAT32" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Ntfs)); offset = $Ntfs; size = 200 * $MiB; newStart = $to })
     $p = Part $to
-    Expect ($p -and $p.Size -eq 200 * $MiB -and (FsSoon $to) -eq 'NTFS') "NTFS 100 MiB later, same size"
+    Expect ($p -and $p.Size -eq 200 * $MiB -and $to + $p.Size -eq $Fat32 -and (FsSoon $to) -eq 'NTFS') "NTFS 200 MiB later, same size, ends where FAT32 starts"
     Expect (Same (Hash-Of $p 'ntfs.bin') $ntfsHash) "the NTFS file is unchanged"
     Expect ((CheckOf (Part $to)) -eq 'ok') "check of the moved NTFS: clean"
     $null = Apply "8c. Move NTFS back left while growing to 300 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $to)); offset = $to; size = 300 * $MiB; newStart = $Ntfs })
     $p = Part $Ntfs
-    Expect ($p -and $p.Size -eq 300 * $MiB -and (FsSoon $Ntfs) -eq 'NTFS' -and (Vol $p).Size -gt 280 * $MiB) "NTFS at 1 MiB, 300 MiB, volume fills it"
+    Expect ($p -and $p.Size -eq 300 * $MiB -and (FsSoon $Ntfs) -eq 'NTFS' -and (Vol $p).Size -gt 280 * $MiB) "NTFS at 101 MiB, 300 MiB, volume fills it"
     Expect (Same (Hash-Of $p 'ntfs.bin') $ntfsHash) "the NTFS file is unchanged"
-    Expect ((CheckOf (Part $Ntfs)) -eq 'ok') "check: clean"
+    $null = Apply "8d. Move NTFS 100 MiB left, to the start of the free space" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Ntfs)); offset = $Ntfs; size = 300 * $MiB; newStart = 1 * $MiB })
+    $p = Part (1 * $MiB)
+    Expect ($p -and $p.Size -eq 300 * $MiB -and (FsSoon (1 * $MiB)) -eq 'NTFS') "NTFS at 1 MiB, 300 MiB"
+    Expect (Same (Hash-Of $p 'ntfs.bin') $ntfsHash) "the NTFS file is unchanged"
+    Expect ((CheckOf $p) -eq 'ok') "check: clean"
     } catch { Stopped 'step 8' $_ }
 
     # ------------------------------------------------------------ 9
+    # ext4 1201-1401 MiB, free 1101-1201 and 1401-1501, HFS+ from 1501.
     try {
     $null = Apply "9a. Shrink ext4 to 150 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Ext)); offset = $Ext; size = 150 * $MiB })
     Expect ((Part $Ext).Size -eq 150 * $MiB) "ext4 150 MiB"
     Expect (Same (Hash-ExtFile (Part $Ext) 'ext.bin') $extHash) "the ext4 file is unchanged"
-    $null = Apply "9b. Grow ext4 to 200 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Ext)); offset = $Ext; size = 200 * $MiB })
-    Expect ((Part $Ext).Size -eq 200 * $MiB) "ext4 200 MiB"
+    $null = Apply "9b. Grow ext4 to 300 MiB, up to HFS+" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Ext)); offset = $Ext; size = 300 * $MiB })
+    Expect ((Part $Ext).Size -eq 300 * $MiB -and $Ext + 300 * $MiB -eq $Hfs) "ext4 300 MiB, ends where HFS+ starts"
     Expect (Same (Hash-ExtFile (Part $Ext) 'ext.bin') $extHash) "the ext4 file is unchanged"
     Expect ((CheckOf (Part $Ext)) -eq 'ok') "e2fsck -n: clean"
-    $null = Apply "9c. Shrink ext4 to 150 MiB and move it 50 MiB right" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Ext)); offset = $Ext; size = 150 * $MiB; newStart = $Ext + 50 * $MiB })
-    $x = Part ($Ext + 50 * $MiB)
-    Expect ($x -and $x.Size -eq 150 * $MiB) "ext4 50 MiB later, 150 MiB"
+    $to = $Hfs - 150 * $MiB
+    $null = Apply "9c. Shrink ext4 to 150 MiB and move it right, up to HFS+" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Ext)); offset = $Ext; size = 150 * $MiB; newStart = $to })
+    $x = Part $to
+    Expect ($x -and $x.Size -eq 150 * $MiB) "ext4 at 1351 MiB, 150 MiB"
     Expect (Same (Hash-ExtFile $x 'ext.bin') $extHash) "the ext4 file is unchanged"
-    $null = Apply "9d. Move ext4 back left while growing to 200 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $x); offset = $x.Offset; size = 200 * $MiB; newStart = $Ext })
-    $x = Part $Ext
-    Expect ($x -and $x.Size -eq 200 * $MiB) "ext4 at 801 MiB, 200 MiB"
+    $left = $Exfat + 100 * $MiB
+    $null = Apply "9d. Move ext4 left to the start of the free space while growing to 200 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $x); offset = $x.Offset; size = 200 * $MiB; newStart = $left })
+    $x = Part $left
+    Expect ($x -and $x.Size -eq 200 * $MiB) "ext4 at 1101 MiB (right after exFAT), 200 MiB"
     Expect (Same (Hash-ExtFile $x 'ext.bin') $extHash) "the ext4 file is unchanged"
     Expect ((CheckOf $x) -eq 'ok') "e2fsck -n: clean"
     } catch { Stopped 'step 9' $_ }
 
     # ------------------------------------------------------------ 10
+    # FAT32 501-801 MiB, free 401-501 and 801-901, FAT16 from 901.
     try {
     if (-not (Test-Path -LiteralPath (Join-Path $Bin 'fatresize.exe'))) {
         Fail "10. FAT32 resize: target\fs-tools\bin\fatresize.exe is missing (build-fs-tools.ps1)"
@@ -472,9 +491,9 @@ try {
     Expect ($p.Size -eq 280 * $MiB -and (FsSoon $Fat32) -eq 'FAT32') "FAT32 280 MiB"
     Expect (Same (Hash-Of $p 'fat.bin') $fatHash) "the FAT32 file is unchanged"
     Expect ((CheckOf (Part $Fat32)) -eq 'ok') "chkdsk: clean"
-    $null = Apply "10b. Grow FAT32 to 300 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Fat32)); offset = $Fat32; size = 300 * $MiB })
+    $null = Apply "10b. Grow FAT32 to 400 MiB, up to FAT16" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Fat32)); offset = $Fat32; size = 400 * $MiB })
     $p = Part $Fat32
-    Expect ($p.Size -eq 300 * $MiB -and (Vol $p).Size -gt 285 * $MiB) "FAT32 300 MiB, volume fills it ($((Vol $p).Size))"
+    Expect ($p.Size -eq 400 * $MiB -and $Fat32 + $p.Size -eq $Fat16 -and (Vol $p).Size -gt 380 * $MiB) "FAT32 400 MiB up to FAT16, volume fills it ($((Vol $p).Size))"
     Expect (Same (Hash-Of $p 'fat.bin') $fatHash) "the FAT32 file is unchanged"
     Expect ((CheckOf (Part $Fat32)) -eq 'ok') "chkdsk: clean"
     }
@@ -486,23 +505,35 @@ try {
     $h = Part ($Hfs + 200 * $MiB)
     Expect ($h -and $h.GptType -eq $GptHfs -and $h.Size -eq 100 * $MiB) "HFS+ 200 MiB later"
     Expect ((CheckOf $h) -eq 'ok') "fsck_hfs: clean"
-    $null = Apply "11b. Delete FAT16; move exFAT 100 MiB right into its place" @(
+    # ext4 ends at 1301 MiB after 9d: HFS+ moves left to exactly there.
+    $back = $Exfat + 300 * $MiB
+    $null = Apply "11b. Move HFS+ left, right after ext4" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $h); offset = $h.Offset; size = 100 * $MiB; newStart = $back })
+    $h = Part $back
+    Expect ($h -and $h.GptType -eq $GptHfs -and $h.Size -eq 100 * $MiB) "HFS+ at 1301 MiB"
+    Expect ((CheckOf $h) -eq 'ok') "fsck_hfs: clean"
+    # exFAT is at 901 MiB (formatted from FAT16), FAT16 at 1001 MiB.
+    $null = Apply "11c. Delete FAT16; move exFAT 100 MiB right into its place" @(
         @{ kind = 'deletePartition'; disk = $DiskId; partition = (PartId (Part $Exfat)); offset = $Exfat },
         @{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Fat16)); offset = $Fat16; size = 100 * $MiB; newStart = $Exfat }
     )
     $e = Part $Exfat
-    Expect ($e -and (FsSoon $Exfat) -eq 'exFAT' -and $e.Size -eq 100 * $MiB) "exFAT now at 701 MiB"
+    Expect ($e -and (FsSoon $Exfat) -eq 'exFAT' -and $e.Size -eq 100 * $MiB) "exFAT now at 1001 MiB, up to ext4"
     Expect (Same (Hash-Of $e 'exfat.bin') $exHash) "the exFAT file is unchanged"
     Expect ((CheckOf (Part $Exfat)) -eq 'ok') "chkdsk: clean"
-    $null = Apply "11c. Move FAT32 100 MiB right" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Fat32)); offset = $Fat32; size = (Part $Fat32).Size; newStart = $Fat32 + 100 * $MiB })
-    $p = Part ($Fat32 + 100 * $MiB)
-    Expect ($p -and (FsSoon ($Fat32 + 100 * $MiB)) -eq 'FAT32') "FAT32 100 MiB later"
+    # FAT32 501-901 MiB after 10b; free 401-501 (after NTFS) and 901-1001.
+    $size = (Part $Fat32).Size
+    $right = $Exfat - $size
+    $null = Apply "11d. Move FAT32 right, up to exFAT" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Fat32)); offset = $Fat32; size = $size; newStart = $right })
+    $p = Part $right
+    Expect ($p -and (FsSoon $right) -eq 'FAT32' -and $right + $p.Size -eq $Exfat) "FAT32 moved right, ends where exFAT starts"
     Expect (Same (Hash-Of $p 'fat.bin') $fatHash) "the FAT32 file is unchanged"
-    Expect ((CheckOf (Part ($Fat32 + 100 * $MiB))) -eq 'ok') "chkdsk: clean"
-    $null = Apply "11d. Move FAT32 back left" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part ($Fat32 + 100 * $MiB))); offset = $Fat32 + 100 * $MiB; size = (Part ($Fat32 + 100 * $MiB)).Size; newStart = $Fat32 })
-    $p = Part $Fat32
-    Expect ($p -and (FsSoon $Fat32) -eq 'FAT32') "FAT32 back at 301 MiB"
+    Expect ((CheckOf (Part $right)) -eq 'ok') "chkdsk: clean"
+    $left = 301 * $MiB
+    $null = Apply "11e. Move FAT32 left, right after NTFS" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $right)); offset = $right; size = (Part $right).Size; newStart = $left })
+    $p = Part $left
+    Expect ($p -and (FsSoon $left) -eq 'FAT32') "FAT32 at 301 MiB"
     Expect (Same (Hash-Of $p 'fat.bin') $fatHash) "the FAT32 file is unchanged"
+    Expect ((CheckOf $p) -eq 'ok') "chkdsk: clean"
     Assert-Clean 'after the moves'
     } catch { Stopped 'step 11' $_ }
 
@@ -510,16 +541,19 @@ try {
     try {
     Write-Host ""
     Write-Host "12. Unmount and mount"
-    $e = Part $Exfat
+    # The exFAT partition with exfat.bin: at 1001 MiB after 11c, still at
+    # 901 MiB if 11c failed.
+    $at = if ((FsOf (Part $Exfat)) -eq 'exFAT') { $Exfat } else { $Fat16 }
+    $e = Part $at
     $null = LetterOf $e
     $r = Invoke-Task @{ kind = 'mount'; partition = (PartId $e); mount = $false }
     Start-Sleep 1
-    Expect ((Finished $r) -and -not (Vol (Part $Exfat)).DriveLetter) "unmounted: no drive letter"
-    $r = Invoke-Task @{ kind = 'mount'; partition = (PartId (Part $Exfat)); mount = $true }
+    Expect ((Finished $r) -and -not (Vol (Part $at)).DriveLetter) "unmounted: no drive letter"
+    $r = Invoke-Task @{ kind = 'mount'; partition = (PartId (Part $at)); mount = $true }
     Start-Sleep 1
-    $l = (Vol (Part $Exfat)).DriveLetter
+    $l = (Vol (Part $at)).DriveLetter
     Expect ((Finished $r) -and $l) "mounted: drive letter $l`:"
-    if ($l) { Expect (Same (Hash-Of (Part $Exfat) 'exfat.bin') $exHash) "its file reads back" }
+    if ($l) { Expect (Same (Hash-Of (Part $at) 'exfat.bin') $exHash) "its file reads back" }
     } catch { Stopped 'step 12' $_ }
 
     # ------------------------------------------------------------ 13
@@ -535,7 +569,7 @@ try {
     Expect ((Parts).Count -eq 4) "four partitions ($((Parts).Count))"
     Expect ((FsSoon (1 * $MiB)) -eq 'NTFS') "NTFS at 1 MiB"
     Expect ((FsSoon (301 * $MiB)) -eq 'FAT32') "FAT32 at 301 MiB"
-    Expect ((FsSoon (601 * $MiB)) -eq 'FAT') "FAT16 at 601 MiB"
+    Expect ((FsSoon (601 * $MiB)) -eq 'FAT') "FAT16 at 901 MiB"
     $x = Part (701 * $MiB)
     Expect ($x -and [int]$x.MbrType -eq 0x83) "ext4 at 701 MiB, type 0x83"
     $r = Invoke-Task @{ kind = 'check'; partition = $null }

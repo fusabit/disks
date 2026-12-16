@@ -1150,7 +1150,8 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
         _ => 0,
     };
     let start = sim.regions[idx].offset;
-    let max_end = start + current + max_new_partition_size(following);
+    // Up to the next partition or the last usable sector, exactly.
+    let max_end = start + current + following;
     let mut max = if fixed { current } else { max_end - start };
     let mut fat_max = None;
     if commands::is_resizable_fat(p.fs) {
@@ -1358,8 +1359,9 @@ pub fn created_extent(
 pub struct NewPlacement {
     /// The first whole MiB of the free region.
     pub min_start: u64,
-    /// The last whole MiB a new partition may end at (a MiB is kept free
-    /// before the region's end, as for a partition at the region's start).
+    /// Where a new partition may end at the latest: the end of the free
+    /// region, exactly (where the next partition starts, or the last
+    /// usable sector), so a partition can fill the space completely.
     pub max_end: u64,
 }
 
@@ -1385,12 +1387,14 @@ impl NewPlacement {
 /// `None` when not even one MiB fits.
 pub fn new_placement(offset: u64, size: u64) -> Option<NewPlacement> {
     let min_start = round_up_mib(offset);
-    let max_end = (offset + size).saturating_sub(MIB) / MIB * MIB;
-    (max_end > min_start).then_some(NewPlacement { min_start, max_end })
+    let max_end = offset + size;
+    (max_end >= min_start + MIB).then_some(NewPlacement { min_start, max_end })
 }
 
-pub fn max_new_partition_size(free_region_size: u64) -> u64 {
-    (free_region_size.saturating_sub(MIB) / MIB) * MIB
+/// The largest new partition in the free region at `offset` with `size`
+/// bytes: from its first whole MiB to its very end.
+pub fn max_new_partition_size(offset: u64, size: u64) -> u64 {
+    new_placement(offset, size).map_or(0, |p| p.max_size_at(p.min_start))
 }
 
 fn protection_text(reasons: &[ProtectionReason], windows: bool) -> String {
@@ -1642,7 +1646,7 @@ fn simulate(
             let end = region.offset + region.size;
             let placement = new_placement(region.offset, region.size);
             let max = match (*start, placement) {
-                (None, _) => max_new_partition_size(region.size),
+                (None, _) => max_new_partition_size(region.offset, region.size),
                 (Some(s), _) if s % MIB != 0 => {
                     return Err("A new partition must start on a whole MiB.".into())
                 }
@@ -1655,7 +1659,7 @@ fn simulate(
                 return Err(problem);
             }
             if *size > max {
-                if region.size < fs.min_size() + MIB {
+                if max_new_partition_size(region.offset, region.size) < fs.min_size() {
                     return Err(format!(
                         "This free space is too small for {}.",
                         fs.kind().label()

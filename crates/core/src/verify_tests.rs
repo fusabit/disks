@@ -65,7 +65,7 @@ fn expected(before: &Disk, op: Operation) -> DiskPreview {
 
 fn fill(before: &Disk, fs: NewFs) -> (DiskPreview, u64, u64) {
     let free = crate::ops::current_layout(before).regions[0].clone();
-    let size = crate::ops::max_new_partition_size(free.size);
+    let size = crate::ops::max_new_partition_size(free.offset, free.size);
     let e = expected(
         before,
         Operation::CreatePartition {

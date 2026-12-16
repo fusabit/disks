@@ -785,11 +785,21 @@ fn fat_resizes_with_fatresize_checked_before_and_after() {
             grow,
             vec![
                 format!("windows-storage scan 7 {EXFAT_AT}"),
+                // Typed Linux while it grows: no offline volume to block
+                // fatresize's writes; then its FAT type again.
                 format!(
-                    "fusabit-write-table edit {DISK} GPT {EXFAT_AT} {} -",
+                    "fusabit-write-table edit {DISK} GPT {EXFAT_AT} {} linux",
                     400 * MIB
                 ),
                 format!("fatresize -f -s {} {}", 400 * MIB, dev(400 * MIB)),
+                format!(
+                    "fusabit-write-table edit {DISK} GPT {EXFAT_AT} - {}",
+                    if fs == FsKind::Fat16 {
+                        "fat16"
+                    } else {
+                        "fat32"
+                    }
+                ),
                 format!("windows-storage scan 7 {EXFAT_AT}"),
             ],
             "{fs:?}"
@@ -836,12 +846,16 @@ fn fat_moves_and_resizes_like_on_the_mac() {
                 300 * MIB
             ),
             format!("windows-storage scan 7 {to}"),
-            format!("fusabit-write-table edit {DISK} GPT {to} {} -", 400 * MIB),
+            format!(
+                "fusabit-write-table edit {DISK} GPT {to} {} linux",
+                400 * MIB
+            ),
             format!(
                 r"fatresize -f -s {} '\\.\PhysicalDrive7@{to}+{}'",
                 400 * MIB,
                 400 * MIB
             ),
+            format!("fusabit-write-table edit {DISK} GPT {to} - fat32"),
             format!("windows-storage scan 7 {to}"),
         ]
     );
@@ -857,9 +871,14 @@ fn fat_moves_and_resizes_like_on_the_mac() {
     )
     .unwrap();
     let shown: Vec<String> = cmds.iter().map(ToolCommand::display).collect();
-    assert_eq!(shown.len(), 5, "{shown:?}");
+    assert_eq!(shown.len(), 6, "{shown:?}");
     assert!(shown[1] == format!("windows-storage scan 7 {to}"));
+    assert!(shown[2].ends_with(" linux"), "{shown:?}");
     assert!(shown[3].starts_with("fatresize -f -s "));
+    assert_eq!(
+        shown[4],
+        format!("fusabit-write-table edit {DISK} GPT {to} - fat32")
+    );
 }
 
 /// A FAT32 with 512-byte clusters (fatresize can't resize it) only moves,

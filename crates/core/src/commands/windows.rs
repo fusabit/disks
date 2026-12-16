@@ -190,6 +190,7 @@ fn fatresize(disk: &str, dev: &str, size: u64) -> ToolCommand {
 fn fat_resize_move(
     d: &Disk,
     n: &str,
+    fs: FsKind,
     listed: u64,
     from: u64,
     to: u64,
@@ -234,18 +235,32 @@ fn fat_resize_move(
         cmds.push(scan(to));
     }
     if size > len {
-        cmds.extend(fat_grow(d, n, scheme, to, size));
+        cmds.extend(fat_grow(d, n, fs, scheme, to, size));
     }
     cmds.push(scan(to));
     Ok(cmds)
 }
 
 /// Grows a FAT file system at `at` to `size` bytes: the table entry
-/// first, then fatresize fills it.
-fn fat_grow(d: &Disk, n: &str, scheme: &str, at: u64, size: u64) -> Vec<ToolCommand> {
+/// first, then fatresize fills it. While the guard has automount off, a
+/// basic-data entry whose size changed gets an offline volume, and
+/// Windows refuses every write to its sectors through the disk ("The
+/// device is not ready", os error 21; fatresize: "Input/output error
+/// during write"). So the entry is grown with the Linux type (no volume,
+/// as for ext and our big FAT32), fatresize writes, and only then does
+/// the entry get its FAT type back (GPT basic data; MBR 0x0C for FAT32,
+/// 0x0E for FAT16, the LBA types our table writer uses).
+fn fat_grow(d: &Disk, n: &str, fs: FsKind, scheme: &str, at: u64, size: u64) -> Vec<ToolCommand> {
+    use crate::table::EntryKind;
+    let fat = if fs == FsKind::Fat16 {
+        EntryKind::Fat16
+    } else {
+        EntryKind::Fat32
+    };
     vec![
-        super::table_edit(d, scheme, at, Some(size), None),
+        super::table_edit(d, scheme, at, Some(size), Some(EntryKind::Linux)),
         fatresize(&d.id, &device_arg(n, at, size), size),
+        super::table_edit(d, scheme, at, None, Some(fat)),
     ]
 }
 
@@ -626,7 +641,7 @@ pub fn for_operation(
             }
             let to = new_start.unwrap_or(from);
             if fat {
-                return fat_resize_move(d, n, p.size, from, to, size);
+                return fat_resize_move(d, n, p.fs, p.size, from, to, size);
             }
             if ext {
                 // ext2/3/4 like on the Mac: resized in place with our table
@@ -975,7 +990,7 @@ pub fn resume_move(
     if size > len && super::is_ext(fs) {
         cmds.extend(ext_grow(d, &n, scheme, to, size));
     } else if size > len && super::is_resizable_fat(fs) {
-        cmds.extend(fat_grow(d, &n, scheme, to, size));
+        cmds.extend(fat_grow(d, &n, fs, scheme, to, size));
         cmds.push(read_only_check(id, &n, fs, to, size));
     } else if size > len {
         cmds.push(storage(
