@@ -122,6 +122,38 @@ pub fn detect_fs(start: &[u8]) -> Option<FsKind> {
     parse_fat(start).map(|f| f.kind)
 }
 
+/// How many bytes of its partition the file system at its start says it
+/// covers, read from its first [`PROBE_LEN`] bytes: ext (blocks), NTFS
+/// (sectors plus the backup boot sector after them), exFAT
+/// (VolumeLength), HFS+ (total blocks) and FAT (total sectors). The table
+/// writer refuses to make a partition smaller than this: a file system is
+/// always shrunk before its table entry. `None`: none of these.
+pub fn fs_size(start: &[u8]) -> Option<(FsKind, u64)> {
+    if let Some(ext) = parse_ext(start) {
+        return Some((ext.kind, ext.size()));
+    }
+    let boot = start.get(..512)?;
+    if is_ntfs(start) {
+        let sector = u16_at(boot, 0x0B);
+        let sectors = u64::from_le_bytes(boot[0x28..0x30].try_into().ok()?);
+        return Some((FsKind::Ntfs, sectors.checked_add(1)?.checked_mul(sector)?));
+    }
+    if boot[510] == 0x55 && boot[511] == 0xAA && &boot[3..11] == b"EXFAT   " {
+        let length = u64::from_le_bytes(boot[0x48..0x50].try_into().ok()?);
+        let shift = u32::from(boot[0x6C]);
+        if !(9..=12).contains(&shift) {
+            return None;
+        }
+        return Some((FsKind::Exfat, length.checked_mul(1 << shift)?));
+    }
+    if matches!(start.get(1024..1026), Some(b"H+" | b"HX")) {
+        let h = start.get(1024..1024 + 0x30)?;
+        let be = |at: usize| u32::from_be_bytes(h[at..at + 4].try_into().unwrap()) as u64;
+        return Some((FsKind::HfsPlus, be(0x28) * be(0x2C)));
+    }
+    parse_fat(start).map(|f| (f.kind, f.size))
+}
+
 /// The minimum size from `resize2fs -P` ("Estimated minimum size of the
 /// filesystem: N", in file-system blocks), in bytes.
 pub fn resize2fs_minimum(output: &str, block_size: u64) -> Option<u64> {

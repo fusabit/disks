@@ -23,6 +23,7 @@
 //! back ([`recover`]). Nothing is written to the disk itself.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -77,6 +78,15 @@ struct State {
     held: Option<win::Held>,
     saved: Saved,
     done: bool,
+}
+
+/// How many guards this process holds: while one does, an Apply runs and
+/// no volume it changes may be reached by a drive letter (`winstorage`).
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// True while an Apply's guard holds a disk in this process.
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::SeqCst) > 0
 }
 
 pub struct Guard {
@@ -394,6 +404,7 @@ impl Guard {
                 }
             }
         }
+        ACTIVE.fetch_add(1, Ordering::SeqCst);
         Ok(Guard {
             marker,
             state: Mutex::new(State {
@@ -497,6 +508,7 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
         let mut s = self.state.lock().unwrap();
         s.held = None;
         if !s.done {

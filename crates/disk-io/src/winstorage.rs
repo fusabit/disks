@@ -61,6 +61,18 @@ function Opt([string]$name) { $v = [Environment]::GetEnvironmentVariable("FUSABI
 function Mounted([scriptblock]$body) {
   $have = @((Part).AccessPaths | Where-Object { $_ -and $_ -notlike '\\?\*' })
   if ($have.Count) { return (& $body $have[0]) }
+  # During an Apply on removable media: the volume by its own name only
+  # (\\?\Volume{...}), never a drive letter, which Windows Search and
+  # others would see and write to (IndexerVolumeGuid).
+  if (Opt 'NOMOUNT') {
+    $v = $null
+    for ($i = 0; $i -lt 20 -and -not $v; $i++) {
+      if ($i) { Update-HostStorageCache; Start-Sleep -Milliseconds 500 }
+      $v = @((Part).AccessPaths | Where-Object { $_ -like '\\?\Volume{*' }) | Select-Object -First 1
+    }
+    if (-not $v) { throw "FUSABIT-NO-VOLUME-NAME: Windows lists no volume name for the partition at byte $at." }
+    return (& $body $v)
+  }
   $letter = Opt 'LETTER'
   if ($letter) {
     if ($letter -notmatch '^[D-Z]:$') { throw "bad temporary drive letter: $letter" }
@@ -271,6 +283,66 @@ pub fn run(cmd: &ToolCommand, disk: &Disk) -> Result<ToolOutput, ToolError> {
 /// Verbs whose script mounts the volume for the command (`Mounted`).
 const MOUNTS: [&str; 5] = ["format", "label", "scan", "resize", "repair"];
 
+/// Checks (read-only scan, and repair): during an Apply the volume is
+/// locked and dismounted first, like before any change, so the check
+/// never runs on a volume something else has open.
+const CHECKS: [&str; 2] = ["scan", "repair"];
+
+/// What the script says when a volume has no name to reach it by.
+const NO_VOLUME_NAME: &str = "FUSABIT-NO-VOLUME-NAME";
+
+/// The note when a removable volume needed a temporary drive letter after
+/// all (format, rename, resize only; never a check).
+pub const LETTER_FALLBACK: &str = "FUSABIT-LETTER-FALLBACK";
+
+/// Whether `verb` runs without any drive letter or mount folder: during an
+/// Apply on removable media, which allows no mount folders and whose
+/// drive letters Windows Search writes to.
+fn by_volume_name(verb: &str, apply: bool, removable: bool) -> bool {
+    apply && removable && MOUNTS.contains(&verb)
+}
+
+/// Whether the volume is locked and dismounted (and brought online)
+/// before `verb` runs: every check during an Apply, and every command
+/// reaching a removable volume by its name.
+fn offline_first(verb: &str, apply: bool, removable: bool) -> bool {
+    apply && (CHECKS.contains(&verb) || by_volume_name(verb, apply, removable))
+}
+
+/// Whether a command reaching the volume by its name may try once more
+/// with a temporary drive letter: only changes, only when Windows could
+/// not use the volume without one.
+fn letter_fallback(verb: &str, r: &Result<ToolOutput, ToolError>) -> bool {
+    if CHECKS.contains(&verb) {
+        return false;
+    }
+    let text = match r {
+        Ok(o) if !o.success => o.text(),
+        Err(ToolError::Failed { output, .. }) => output.clone(),
+        _ => return false,
+    };
+    text.contains(NO_VOLUME_NAME) || text.contains("Invalid Parameter")
+}
+
+/// Locks and dismounts the volume of the partition at `start` (an offline
+/// one brought online first), waiting while something has it open, and
+/// lets it go again: what a check or command then opens is mounted afresh
+/// and nothing else has it.
+fn lock_and_dismount(cmd: &ToolCommand, n: u32, start: u64) -> Result<(), ToolError> {
+    let held = crate::winbusy::lock_volumes_waiting(n, Some(start)).map_err(|e| match e {
+        crate::win::LockError::InUse(v) => ToolError::Busy {
+            command: cmd.display(),
+            output: crate::winbusy::in_use_message(&v),
+        },
+        crate::win::LockError::Other(why) => ToolError::Failed {
+            command: cmd.display(),
+            output: why,
+        },
+    })?;
+    drop(held);
+    Ok(())
+}
+
 /// What the script says when Windows refuses a mount folder.
 const FOLDER_REFUSED: &str = "FUSABIT-FOLDER-REFUSED";
 
@@ -314,6 +386,29 @@ fn mounted(cmd: &ToolCommand, disk: &Disk, verb: &str) -> Result<ToolOutput, Too
     // A disk whose descriptor can't be read is taken for a fixed one: a
     // refused folder still falls back to a letter.
     let removable = crate::win::removable_media(n).unwrap_or(false);
+    let apply = crate::winguard::active();
+    if offline_first(verb, apply, removable) {
+        let start = cmd
+            .args
+            .get(2)
+            .and_then(|a| a.parse::<u64>().ok())
+            .ok_or_else(|| ToolError::Refused(format!("no start in {}", cmd.display())))?;
+        lock_and_dismount(cmd, n, start)?;
+    }
+    if by_volume_name(verb, apply, removable) {
+        let r = powershell(cmd, verb, &[("NOMOUNT", "1"), ("REMOVABLE", "1")]);
+        if !letter_fallback(verb, &r) {
+            return r;
+        }
+        let mut letter = crate::winletter::TempLetter::take(n).map_err(failed)?;
+        let l = letter.letter.clone();
+        let r = powershell(cmd, verb, &[("LETTER", &l), ("REMOVABLE", "1")]);
+        let mut notes = vec![format!(
+            "{LETTER_FALLBACK}: Windows could not use the volume by its name, so it got the temporary drive letter {l} for this command"
+        )];
+        notes.extend(letter.release());
+        return with_notes(r, &notes);
+    }
     if !removable {
         let folder = crate::winletter::new_mount_folder().map_err(failed)?;
         let folder_text = folder.to_string_lossy().into_owned();
@@ -845,6 +940,51 @@ function Chkdsk([string]$mp, [bool]$fix) { "chkdsk fix=$fix" }
             }
         }
         assert!(script("resize").unwrap().contains("if ($now -ne $size) { throw"));
+    }
+
+    /// During an Apply, every check locks and dismounts the volume first,
+    /// and on removable media nothing gets a drive letter (Windows Search
+    /// wrote IndexerVolumeGuid to a volume while chkdsk checked it at a
+    /// temporary letter); only a change Windows can't make by the volume's
+    /// name may fall back to a letter, which the helper logs.
+    #[test]
+    fn during_an_apply_checks_are_offline_and_removable_media_get_no_letter() {
+        for verb in MOUNTS {
+            assert!(by_volume_name(verb, true, true), "{verb}");
+            assert!(!by_volume_name(verb, true, false), "{verb}");
+            assert!(!by_volume_name(verb, false, true), "{verb}");
+            assert!(offline_first(verb, true, true), "{verb}");
+        }
+        for verb in CHECKS {
+            assert!(offline_first(verb, true, false), "{verb}");
+            // Check for errors outside an Apply: as before.
+            assert!(!offline_first(verb, false, false), "{verb}");
+        }
+        assert!(!offline_first("format", true, false));
+        let failed = |text: &str| -> Result<ToolOutput, ToolError> {
+            Err(ToolError::Failed {
+                command: "x".into(),
+                output: text.into(),
+            })
+        };
+        let no_name = failed("FUSABIT-NO-VOLUME-NAME: Windows lists no volume name");
+        let invalid = failed("Format-Volume : Invalid Parameter");
+        for verb in ["format", "label", "resize"] {
+            assert!(letter_fallback(verb, &no_name), "{verb}");
+            assert!(letter_fallback(verb, &invalid), "{verb}");
+            assert!(!letter_fallback(verb, &failed("disk full")), "{verb}");
+        }
+        // A check never gets a letter.
+        for verb in CHECKS {
+            assert!(!letter_fallback(verb, &no_name), "{verb}");
+        }
+        assert_eq!(LETTER_FALLBACK, "FUSABIT-LETTER-FALLBACK");
+        // The script: the volume's own name before any mount point is
+        // added.
+        let named = PRELUDE.find("if (Opt 'NOMOUNT')").unwrap();
+        let added = PRELUDE.find("Add-PartitionAccessPath").unwrap();
+        assert!(named < added);
+        assert!(PRELUDE[named..added].contains(r"'\\?\Volume{*'"));
     }
 
     /// Every script is valid Windows PowerShell (parsed by the real

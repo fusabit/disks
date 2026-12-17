@@ -224,6 +224,18 @@ pub(crate) fn parse<'a>(cmd: &'a ToolCommand, disk: &Disk) -> Result<TableCmd<'a
     Ok(TableCmd { scheme, op })
 }
 
+/// Whether a table entry may get `new` bytes: never fewer than the file
+/// system at its start (`first`, its first bytes) covers.
+pub(crate) fn shrink_allowed(first: &[u8], new: u64) -> Result<(), String> {
+    match fusabit_core::probe::fs_size(first) {
+        Some((kind, fs)) if fs > new => Err(format!(
+            "the {} file system in this partition still covers {fs} bytes, more than the {new} bytes the partition would keep: the file system must be shrunk first. Nothing was changed.",
+            kind.label()
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn block(disk: &Disk) -> u64 {
     disk.block_size.filter(|&b| b >= 512).unwrap_or(512)
 }
@@ -350,6 +362,19 @@ pub fn write_table(
             .map_err(|e| io_error(e, "write", cmd))
     };
 
+    // A partition is never made smaller than the file system in it: the
+    // file system is always shrunk first (fatresize, resize2fs,
+    // ntfsresize). Anything else would cut off its end.
+    if let TableOp::Edit {
+        start,
+        size: Some(new),
+        ..
+    } = parsed.op
+    {
+        let len = (PROBE_LEN as u64).div_ceil(b) * b;
+        let first = read(start / b, len)?;
+        shrink_allowed(&first, new).map_err(ToolError::Refused)?;
+    }
     let done = match (parsed.scheme, &parsed.op) {
         (scheme, TableOp::New) => {
             let mut id = [0u8; 16];
@@ -1424,6 +1449,31 @@ pub fn read_blocks(disk: &Disk, lba: u64, len: u64) -> std::io::Result<Vec<u8>> 
 mod tests {
     use super::*;
     use std::fs::OpenOptions;
+
+    /// A table entry is never made smaller than the file system in it:
+    /// the shrink order (file system first) is enforced where the table
+    /// is written, for every file system that says its size.
+    #[test]
+    fn an_entry_is_never_shrunk_below_its_file_system() {
+        // FAT32: 280 MiB in 512-byte sectors (as fatresize leaves it).
+        let mut fat = vec![0u8; PROBE_LEN];
+        fat[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+        fat[11..13].copy_from_slice(&512u16.to_le_bytes());
+        fat[13] = 8;
+        fat[14..16].copy_from_slice(&32u16.to_le_bytes());
+        fat[16] = 2;
+        fat[32..36].copy_from_slice(&573_440u32.to_le_bytes());
+        fat[36..40].copy_from_slice(&560u32.to_le_bytes());
+        fat[510] = 0x55;
+        fat[511] = 0xAA;
+        let fs = 280 * 1024 * 1024;
+        shrink_allowed(&fat, fs).unwrap();
+        shrink_allowed(&fat, fs + 512).unwrap();
+        let e = shrink_allowed(&fat, fs - 512).unwrap_err();
+        assert!(e.contains("FAT32") && e.contains("must be shrunk first"), "{e}");
+        // Nothing we can read: allowed (a new or unknown partition).
+        shrink_allowed(&vec![0u8; PROBE_LEN], 1).unwrap();
+    }
 
     /// A scratch file standing in for a disk (never a device).
     fn scratch(name: &str, len: usize) -> (std::path::PathBuf, File) {

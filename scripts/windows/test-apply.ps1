@@ -172,6 +172,7 @@ function Apply([string]$what, [object[]]$Operations) {
         return
     }
     $r = Invoke-Helper $Operations
+    $script:LastRun = $r
     $fin = $r.Events | Where-Object { $_.type -eq 'finished' } | Select-Object -Last 1
     $ok = $r.Code -eq 0 -and $fin -and -not $fin.error
     Expect $ok "Apply finished (exit $($r.Code))"
@@ -245,6 +246,22 @@ function Hash-Of($p, [string]$name) {
 }
 # Equal and not empty: a missing partition or file never counts as the same.
 function Same($a, $b) { return [bool]$a -and [bool]$b -and $a -eq $b }
+# The changes the last Apply reported, in order.
+function Changes { @($script:LastRun.Events | Where-Object { $_.type -eq 'changed' } | ForEach-Object { [string]$_.change }) }
+function IndexOf([string[]]$list, [string]$prefix) {
+    for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i].StartsWith($prefix)) { return $i } }
+    return -1
+}
+# A FAT resize reports both changes in the order they happened: on a
+# shrink the file system first, then the table entry; on a grow the
+# other way round.
+function Expect-ResizeOrder([bool]$shrink) {
+    $c = Changes
+    $fs = IndexOf $c $(if ($shrink) { 'shrank the FAT file system' } else { 'grew the FAT file system' })
+    $tbl = IndexOf $c 'changed the partition table entry'
+    $ok = $fs -ge 0 -and $tbl -ge 0 -and $(if ($shrink) { $fs -lt $tbl } else { $tbl -lt $fs })
+    Expect $ok "the report lists $(if ($shrink) { 'the file system shrunk, then the table entry' } else { 'the table entry, then the file system grown' }) ($($c -join ' | '))"
+}
 function DevOf($p) { "\\.\PhysicalDrive$n@$($p.Offset)+$($p.Size)" }
 # debugfs parses its command line on spaces: a folder without any.
 $ExtFiles = Join-Path $ScratchDir 'ext-files'
@@ -605,7 +622,9 @@ try {
     Expect ($r.Code -eq 2) "shrinking FAT32 below its smallest size is refused (exit $($r.Code))"
     foreach ($step in @(@('10d. Shrink FAT32 to 280 MiB', 280), @('10e. Grow FAT32 to 340 MiB', 340), @('10f. Shrink FAT32 back to 300 MiB', 300))) {
         $p = Part $Base
+        $wasSize = $p.Size
         $null = Apply $step[0] @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $Base; size = $step[1] * $MiB })
+        Expect-ResizeOrder ($step[1] * $MiB -lt $wasSize)
         $p = Part $Base
         $v = Vol $p
         Expect ($p -and $p.Size -eq $step[1] * $MiB -and (FsSoon $p) -eq 'FAT32') "FAT32 is $($step[1]) MiB ($($p.Size))"

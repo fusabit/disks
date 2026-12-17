@@ -363,3 +363,45 @@ fn estimated_limits_use_what_macos_reports_without_root() {
     p.fs = FsKind::Apfs;
     assert_eq!(estimated_limits(&p), None);
 }
+
+/// What each file system says it covers of its partition: the table
+/// writer never makes a partition smaller than this (a file system is
+/// shrunk before its table entry).
+#[test]
+fn every_file_system_says_how_much_of_its_partition_it_covers() {
+    // ext4: 65,536 blocks of 4 KiB.
+    let e = ext(2, 65_536, 1000, 0x3C, 0x2C2, 0x46B, "");
+    assert_eq!(fs_size(&e), Some((FsKind::Ext4, 256 * 1024 * 1024)));
+    // NTFS: sectors of the volume plus the backup boot sector after it.
+    let mut ntfs = vec![0u8; PROBE_LEN];
+    ntfs[3..11].copy_from_slice(b"NTFS    ");
+    ntfs[11..13].copy_from_slice(&512u16.to_le_bytes());
+    ntfs[0x28..0x30].copy_from_slice(&(2_097_151u64).to_le_bytes());
+    ntfs[510] = 0x55;
+    ntfs[511] = 0xAA;
+    assert_eq!(fs_size(&ntfs), Some((FsKind::Ntfs, 1024 * 1024 * 1024)));
+    // exFAT: VolumeLength sectors of 2^BytesPerSectorShift bytes.
+    let mut exfat = vec![0u8; PROBE_LEN];
+    exfat[3..11].copy_from_slice(b"EXFAT   ");
+    exfat[0x48..0x50].copy_from_slice(&(614_400u64).to_le_bytes());
+    exfat[0x6C] = 9;
+    exfat[510] = 0x55;
+    exfat[511] = 0xAA;
+    assert_eq!(fs_size(&exfat), Some((FsKind::Exfat, 300 * 1024 * 1024)));
+    exfat[0x6C] = 30;
+    assert_eq!(fs_size(&exfat), None, "absurd sector size");
+    // HFS+: total blocks of the block size (big-endian, header at 1024).
+    let mut hfs = vec![0u8; PROBE_LEN];
+    hfs[1024..1026].copy_from_slice(b"H+");
+    hfs[1024 + 0x28..1024 + 0x2C].copy_from_slice(&4096u32.to_be_bytes());
+    hfs[1024 + 0x2C..1024 + 0x30].copy_from_slice(&25_600u32.to_be_bytes());
+    assert_eq!(fs_size(&hfs), Some((FsKind::HfsPlus, 100 * 1024 * 1024)));
+    // FAT32 as fatresize left it: total sectors of its boot sector.
+    let f = fat(512, 8, 32, 0, 573_440, 560, true);
+    assert_eq!(fs_size(&f), Some((FsKind::Fat32, 280 * 1024 * 1024)));
+    // Nothing we know (APFS, zeros).
+    let mut apfs = vec![0u8; PROBE_LEN];
+    apfs[32..36].copy_from_slice(b"NXSB");
+    assert_eq!(fs_size(&apfs), None);
+    assert_eq!(fs_size(&vec![0u8; PROBE_LEN]), None);
+}

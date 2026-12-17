@@ -1033,9 +1033,31 @@ pub fn change(cmd: &ToolCommand, d_label: impl Fn(&str) -> String) -> Option<Str
     let at = |s: &str| format!("the partition at {}", d_label(s));
     // A bundled tool on one partition (`device_arg`).
     if let Program::Bundled(tool) = cmd.program {
-        let (_, start, _) = a.iter().find_map(|x| parse_device_arg(x))?;
+        let (_, start, len) = a.iter().find_map(|x| parse_device_arg(x))?;
         let at = d_label(&start.to_string());
         return match tool {
+            // fatresize -f -s <bytes> on the partition's current range: a
+            // shrink comes before the table entry shrinks (its range is
+            // still the larger one), a grow after it grew.
+            super::FsTool::Fatresize => {
+                let to: u64 = a
+                    .iter()
+                    .position(|x| *x == "-s")
+                    .and_then(|i| a.get(i + 1))
+                    .and_then(|v| v.parse().ok())?;
+                Some(if to < len {
+                    format!(
+                        "shrank the FAT file system of the partition at {at} from {} to {} (before its partition)",
+                        size(&len.to_string()),
+                        size(&to.to_string())
+                    )
+                } else {
+                    format!(
+                        "grew the FAT file system of the partition at {at} to {}",
+                        size(&to.to_string())
+                    )
+                })
+            }
             super::FsTool::NewfsHfs => {
                 let name = a
                     .iter()

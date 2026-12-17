@@ -47,7 +47,8 @@ requests exactly like the app's:
      while growing, move left to the start of the free space
   9. ext4: shrink, grow up to the next partition, shrink while moving
      right, move left while growing
- 10. FAT32 resize: shrink, grow up to the next partition (fatresize)
+ 10. FAT32 resize: shrink, grow up to the next partition (fatresize);
+     the report lists the file system and the table entry in order
  11. moves: HFS+ right and back left; FAT16 deleted, exFAT moved right
      into its place; FAT32 moved right and left
  12. unmount and mount the exFAT partition
@@ -66,7 +67,8 @@ where the free space begins.
  16. eject: the stick is ejected like "Safely remove"; unplug it after
 
 After every Apply the files keep their checksums and the file systems
-check clean. Prints ok / FAIL per check and a summary, like
+check clean, and no volume of the stick got a drive letter during it
+(checks run on the locked, dismounted volume by its own name). Prints ok / FAIL per check and a summary, like
 test-apply.ps1.
 
 .EXAMPLE
@@ -214,6 +216,13 @@ function Finished($r) {
     return ($r.Code -eq 0 -and $fin -and -not $fin.error)
 }
 function CheckItems($r) { @($r.Events | Where-Object { $_.type -eq 'checked' } | ForEach-Object { $_.items }) }
+# During an Apply no volume of the stick may get a drive letter (Windows
+# Search wrote IndexerVolumeGuid to one while chkdsk checked it): the
+# helper says so in a note when one needed a temporary letter after all.
+function Expect-NoLetter([string]$what, $r) {
+    $notes = @($r.Events | Where-Object { $_.type -eq 'note' -and [string]$_.message -match 'temporary drive letter' })
+    if ($notes.Count) { Fail "$what`: a volume got a temporary drive letter during the Apply ($($notes[0].message))" }
+}
 function Apply([string]$what, [object[]]$Operations) {
     Write-Host ""
     Write-Host "$what"
@@ -222,6 +231,8 @@ function Apply([string]$what, [object[]]$Operations) {
         return $false
     }
     $r = Invoke-Helper $Operations
+    $script:LastRun = $r
+    Expect-NoLetter $what $r
     $ok = Finished $r
     Expect $ok "Apply finished (exit $($r.Code))"
     Start-Sleep -Seconds 2
@@ -316,6 +327,22 @@ function Hash-ExtFile($p, [string]$name) {
     return $h
 }
 function Same($a, $b) { return [bool]$a -and [bool]$b -and $a -eq $b }
+# The changes the last Apply reported, in order.
+function Changes { @($script:LastRun.Events | Where-Object { $_.type -eq 'changed' } | ForEach-Object { [string]$_.change }) }
+function IndexOf([string[]]$list, [string]$prefix) {
+    for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i].StartsWith($prefix)) { return $i } }
+    return -1
+}
+# A FAT resize reports both changes in the order they happened: on a
+# shrink the file system first, then the table entry; on a grow the
+# other way round.
+function Expect-ResizeOrder([bool]$shrink) {
+    $c = Changes
+    $fs = IndexOf $c $(if ($shrink) { 'shrank the FAT file system' } else { 'grew the FAT file system' })
+    $tbl = IndexOf $c 'changed the partition table entry'
+    $ok = $fs -ge 0 -and $tbl -ge 0 -and $(if ($shrink) { $fs -lt $tbl } else { $tbl -lt $fs })
+    Expect $ok "the report lists $(if ($shrink) { 'the file system shrunk, then the table entry' } else { 'the table entry, then the file system grown' }) ($($c -join ' | '))"
+}
 function Stopped([string]$what, $err) {
     Fail "$what stopped: $($err.Exception.Message.Trim()) (test-removable.ps1 line $($err.InvocationInfo.ScriptLineNumber))"
 }
@@ -493,11 +520,13 @@ try {
         Fail "10. FAT32 resize: target\fs-tools\bin\fatresize.exe is missing (build-fs-tools.ps1)"
     } else {
     $null = Apply "10a. Shrink FAT32 to 280 MiB" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Fat32)); offset = $Fat32; size = 280 * $MiB })
+    Expect-ResizeOrder $true
     $p = Part $Fat32
     Expect ($p.Size -eq 280 * $MiB -and (FsSoon $Fat32) -eq 'FAT32') "FAT32 280 MiB"
     Expect (Same (Hash-Of $p 'fat.bin') $fatHash) "the FAT32 file is unchanged"
     Expect ((CheckOf (Part $Fat32)) -eq 'ok') "chkdsk: clean"
     $null = Apply "10b. Grow FAT32 to 400 MiB, up to FAT16" @(@{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId (Part $Fat32)); offset = $Fat32; size = 400 * $MiB })
+    Expect-ResizeOrder $false
     $p = Part $Fat32
     Expect ($p.Size -eq 400 * $MiB -and $Fat32 + $p.Size -eq $Fat16 -and (Vol $p).Size -gt 380 * $MiB) "FAT32 400 MiB up to FAT16, volume fills it ($((Vol $p).Size))"
     Expect (Same (Hash-Of $p 'fat.bin') $fatHash) "the FAT32 file is unchanged"

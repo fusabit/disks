@@ -156,6 +156,10 @@ fn hold(disk: &str) -> Result<Box<dyn Hold>, String> {
     }
 }
 
+/// The note disk-io adds when a removable volume needed a temporary drive
+/// letter during an Apply (`disk_io::winstorage::LETTER_FALLBACK`).
+const LETTER_FALLBACK: &str = "FUSABIT-LETTER-FALLBACK";
+
 /// The start of a partition a command names that the step's snapshot
 /// `disk` does not list (an earlier command of the step made or moved
 /// it): the helper scans again first, so `disk-io` checks the command
@@ -995,6 +999,16 @@ fn run_commands(
                 }));
             }
             Ok(out) => {
+                // Windows: a removable volume needed a temporary drive
+                // letter after all (test-removable.ps1 fails on this).
+                for line in out.stderr.lines().filter(|l| l.contains(LETTER_FALLBACK)) {
+                    crate::log::note(line);
+                    let message = line
+                        .split_once(": ")
+                        .map_or(line, |(_, rest)| rest)
+                        .to_string();
+                    emit(Event::Note { message });
+                }
                 if let Some(change) = cmd.change_with_output(&out.stdout) {
                     emit(Event::Changed { step: i, change });
                 }

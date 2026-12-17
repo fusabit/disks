@@ -1467,3 +1467,35 @@ fn ntfs_is_resized_by_windows_to_whole_mib_only() {
     // Less than a MiB more: nothing to do.
     assert!(run(d, &[resize(1, 500 * MIB + 4096, None)]).error.is_some());
 }
+
+/// A FAT shrink reports both changes in the order they happen: the file
+/// system first (fatresize, on the partition's current, larger range),
+/// then the table entry; a grow the entry first, then the file system.
+#[test]
+fn fat_resizes_report_the_file_system_and_the_entry_in_order() {
+    let d = with_fat(FsKind::Fat32, 4096);
+    let changes = |size: u64| -> Vec<String> {
+        let op = resize(2, size, None);
+        for_operation(&op, &d, &crate::ops::current_layout(&d))
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.change())
+            .collect()
+    };
+    let shrink = changes(280 * MIB);
+    assert_eq!(shrink.len(), 2, "{shrink:?}");
+    assert!(
+        shrink[0].starts_with("shrank the FAT file system of the partition at ")
+            && shrink[0].contains("from 315 MB to 294 MB (before its partition)"),
+        "{shrink:?}"
+    );
+    assert!(shrink[1].starts_with("changed the partition table entry"), "{shrink:?}");
+    let grow = changes(400 * MIB);
+    assert_eq!(grow.len(), 2, "{grow:?}");
+    assert!(grow[0].starts_with("changed the partition table entry"), "{grow:?}");
+    assert!(
+        grow[1].starts_with("grew the FAT file system of the partition at ")
+            && grow[1].ends_with("to 419 MB"),
+        "{grow:?}"
+    );
+}
