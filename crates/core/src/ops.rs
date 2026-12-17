@@ -52,6 +52,51 @@ pub enum NewFs {
 /// 1 TiB.
 const TIB: u64 = 1024 * 1024 * MIB;
 
+/// Most clusters a FAT16 file system can have: with more, every reader
+/// (Windows, macOS, `probe::parse_fat`) counts it as FAT32.
+pub const FAT16_MAX_CLUSTERS: u64 = 65_524;
+
+/// The largest FAT16 cluster that both Windows and macOS make and read:
+/// 32 KiB (Windows uses 64 KiB only from 2 GB on, which macOS's
+/// `newfs_msdos` never makes).
+pub const FAT16_MAX_CLUSTER: u64 = 32 * 1024;
+
+/// The largest partition that still gets at most [`FAT16_MAX_CLUSTERS`]
+/// clusters of `cluster` bytes with `sector`-byte sectors, for the
+/// smallest layout any formatter writes: one reserved sector, a root
+/// directory of 512 entries (32 bytes each), two FATs just large enough
+/// for every cluster (2 bytes per cluster, plus the 2 reserved entries).
+/// One sector more and a formatter using `cluster` makes 65,525 clusters
+/// (FAT32 to every reader); a formatter with more overhead makes fewer.
+/// Windows gave a 2,147,466,752-byte partition 65,535 clusters of 32 KiB.
+pub const fn fat16_max_size(sector: u64, cluster: u64) -> u64 {
+    let reserved = 1;
+    let root = (512u64 * 32).div_ceil(sector);
+    let fat = ((FAT16_MAX_CLUSTERS + 2) * 2).div_ceil(sector);
+    let per_cluster = cluster / sector;
+    // Up to one cluster's worth of sectors (less one) after the last
+    // cluster stays unused, so it doesn't add a cluster.
+    let sectors = reserved + root + 2 * fat + (FAT16_MAX_CLUSTERS + 1) * per_cluster - 1;
+    sectors * sector
+}
+
+/// 2147401728 as "2,147,401,728".
+fn group_digits(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// FAT16's largest partition: 2,147,401,728 bytes (4,194,144 sectors of
+/// 512 bytes; 4 KiB sectors give the same).
+pub const FAT16_MAX_SIZE: u64 = fat16_max_size(512, FAT16_MAX_CLUSTER);
+
 /// The smallest partition a file system may have, the one rule for New
 /// Partition and Format (`NewFs::min_size`) and for Resize/Move (no
 /// partition is shrunk below it): a partition the app makes can always be
@@ -162,13 +207,13 @@ impl NewFs {
         smallest_size(self.kind())
     }
 
-    /// Largest partition for this file system: FAT16 2 GiB (the largest
-    /// `diskutil` formats: 65,524 clusters of 32 KiB), FAT32 2 TiB (its
+    /// Largest partition for this file system: FAT16 [`FAT16_MAX_SIZE`]
+    /// (65,524 clusters of 32 KiB, exactly), FAT32 2 TiB (its
     /// 32-bit sector count, 512-byte sectors), ext2/ext3 16 TiB (32-bit
     /// block numbers, 4 KiB blocks; ext4 is made with 64-bit ones).
     pub fn max_size(self) -> u64 {
         match self {
-            NewFs::Fat16 => 2048 * MIB,
+            NewFs::Fat16 => FAT16_MAX_SIZE,
             // 2^32 - 1 sectors of 512 bytes, whole MiB (`fat32::MAX_SIZE`).
             NewFs::Fat32 => crate::fat32::MAX_SIZE,
             NewFs::Ext3 | NewFs::Ext2 => 16 * TIB,
@@ -189,14 +234,25 @@ impl NewFs {
         }
         if size > self.max_size() {
             let (why, instead) = match self {
-                NewFs::Fat16 => ("FAT16 can't address more", "FAT32 or exFAT"),
+                NewFs::Fat16 => (
+                    "more would need over 65,524 clusters of 32 KiB, which makes it FAT32",
+                    "FAT32 or exFAT",
+                ),
                 NewFs::Fat32 => ("its sector count is 32 bits", "exFAT"),
                 _ => ("its block numbers are 32 bits", "ext4"),
             };
+            // Close to the limit both round to the same text: exact bytes.
+            let (max, have) = (format_bytes(self.max_size()), format_bytes(size));
+            let (max, have) = if max == have {
+                (
+                    format!("{} bytes", group_digits(self.max_size())),
+                    format!("{} bytes", group_digits(size)),
+                )
+            } else {
+                (max, have)
+            };
             return Some(format!(
-                "{label} can be at most {} ({why}); this one would have {}. Choose {instead} for a partition this large.",
-                format_bytes(self.max_size()),
-                format_bytes(size)
+                "{label} can be at most {max} ({why}); this one would have {have}. Choose {instead} for a partition this large."
             ));
         }
         None

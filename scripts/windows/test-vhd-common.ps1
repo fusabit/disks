@@ -89,6 +89,10 @@ function Format-Quietly($Partition, [string]$Fs, [string]$Label) {
 # ---- "New table + one partition filling the disk" (test-apply.ps1 step 15,
 # test-removable.ps1 step 14).
 
+# FAT16's largest size (core::ops::FAT16_MAX_SIZE, unit-tested there):
+# 65,524 clusters of 32 KiB; one sector more is FAT32 to every reader.
+$Fat16Max = [long]2147401728
+
 # The end of the last usable sector of disk $Disk (bytes) under a new
 # $Scheme table: GPT keeps 33 sectors at the end (backup entries and
 # header), MBR none. Usually not a whole number of MiB on GPT.
@@ -102,8 +106,10 @@ function Get-LastUsable($Disk, [string]$Scheme) {
 # Every file system Windows makes, on GPT and MBR: what to ask for, the
 # partition type it must get, and what Windows calls the file system
 # (none for HFS+ and ext, which the helper's check reads instead). Each
-# partition starts at 1 MiB and ends at the last usable sector; FAT16 (at
-# most 2 GiB) starts on the first whole MiB from which it reaches it.
+# partition starts at 1 MiB and ends at the last usable sector. FAT16 gets
+# exactly its largest size, $Fat16Max (core's FAT16_MAX_SIZE: 65,524
+# clusters of 32 KiB), from the last whole MiB where it still fits, so it
+# ends less than 1 MiB before the last usable sector (Max: the size).
 # Trim: bytes left free at the end; one MBR case (NTFS) ends 7 sectors
 # before the end, so MBR gets a size that is no whole number of MiB too
 # (VHDs, and many sticks, are a whole number of MiB).
@@ -114,7 +120,7 @@ function Get-FillCases {
     $first = { param([long]$end) 1MB }
     $fat16 = {
         param([long]$end)
-        $s = [long][math]::Ceiling(($end - 2GB) / 1MB) * 1MB
+        $s = [long][math]::Floor(($end - $Fat16Max) / 1MB) * 1MB
         if ($s -lt 1MB) { $s = 1MB }
         $s
     }
@@ -132,12 +138,13 @@ function Get-FillCases {
         foreach ($f in $fs) {
             [pscustomobject]@{
                 Scheme = $scheme; Fs = $f.Fs; Name = $f.Name; Windows = $f.Windows; Start = $f.Start; Trim = 0
+                Max = if ($f.Fs -eq 'fat16') { $Fat16Max } else { 0 }
                 Type = if ($scheme -eq 'gpt') { $f.Gpt } else { $f.Mbr }
             }
         }
     }
     [pscustomobject]@{
-        Scheme = 'mbr'; Fs = 'ntfs'; Name = 'Odd NTFS'; Windows = 'NTFS'; Start = $first; Trim = 7 * 512
+        Scheme = 'mbr'; Fs = 'ntfs'; Name = 'Odd NTFS'; Windows = 'NTFS'; Start = $first; Trim = 7 * 512; Max = 0
         Type = 'MBR 0x07'
     }
 }

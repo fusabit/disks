@@ -10,7 +10,8 @@
 #      must start at 1 MiB with exactly the planned size, hold the file
 #      system (its signature on disk), have a fitting partition type, and
 #      be mounted and known to macOS (except ext2/3/4, which macOS can't
-#      mount); FAT16 as large as it can be (2 GiB);
+#      mount); FAT16 as large as it can be (core's FAT16_MAX_SIZE,
+#      2,147,401,728 bytes: 65,524 clusters of 32 KiB);
 #   2. the bug from a USB stick: `diskutil eraseDisk` leaves an EFI System
 #      partition at 20 KB; one queue deletes it and creates one partition
 #      filling the disk at 1 MiB. Same checks.
@@ -34,6 +35,8 @@ chmod 700 "$WORK"
 trap 'rm -rf "$WORK"' EXIT
 
 MIB=1048576
+# core::ops::FAT16_MAX_SIZE: 65,524 clusters of 32 KiB, the largest FAT16.
+FAT16_MAX=2147401728
 SIZE="$(plutil -extract TotalSize raw - <<<"$(diskutil info -plist "$DISK")")"
 
 run_helper() {
@@ -122,7 +125,7 @@ for scheme in gpt mbr; do
     name="new-$scheme-$fs"
     size="$(fill_size "$scheme")"
     # FAT16 takes at most 2 GiB (core's limit): as large as it can be.
-    [[ $fs == fat16 ]] && (( size > 2048 * MIB )) && size=$((2048 * MIB))
+    [[ $fs == fat16 ]] && (( size > FAT16_MAX )) && size=$FAT16_MAX
     run_helper "$name" "{\"version\":1,\"disks\":[\"$DISK\"],\"imagesOnly\":true,\"operations\":[
       {\"kind\":\"newPartitionTable\",\"disk\":\"$DISK\",\"scheme\":\"$scheme\"},
       {\"kind\":\"createPartition\",\"disk\":\"$DISK\",\"offset\":$MIB,\"size\":$size,\"fs\":\"$fs\",\"name\":\"\"}]}"
@@ -153,7 +156,7 @@ check_result exfat "$size" FDisk_partition_scheme "$name"
 size="$(fill_size gpt)"
 for fs in apfs hfsPlus exfat fat32 fat16 ext4 ext3 ext2 ntfs; do
   size="$(fill_size gpt)"
-  [[ $fs == fat16 ]] && (( size > 2048 * MIB )) && size=$((2048 * MIB))
+  [[ $fs == fat16 ]] && (( size > FAT16_MAX )) && size=$FAT16_MAX
   diskutil unmountDisk "$DISK" >/dev/null
   diskutil eraseDisk free none GPT "$DISK" >/dev/null
   efi="$(diskutil list "$DISK" | grep -oE "${DISK}s[0-9]+$" | head -1)"

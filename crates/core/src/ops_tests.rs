@@ -1616,13 +1616,17 @@ fn every_file_system_can_be_made_with_its_own_tool() {
 
 #[test]
 fn size_limits_explain_what_fits() {
-    // FAT16: 33 MiB (what fatresize can still resize) to 2 GiB (what
-    // diskutil formats).
+    // FAT16: 33 MiB (what fatresize can still resize) to 65,524 clusters
+    // of 32 KiB (`FAT16_MAX_SIZE`).
     assert_eq!(NewFs::Fat16.size_problem(33 * MIB), None);
-    assert_eq!(NewFs::Fat16.size_problem(2048 * MIB), None);
+    assert_eq!(NewFs::Fat16.size_problem(FAT16_MAX_SIZE), None);
+    assert_eq!(
+        NewFs::Fat16.size_problem(FAT16_MAX_SIZE + 512).unwrap(),
+        "FAT16 can be at most 2,147,401,728 bytes (more would need over 65,524 clusters of 32 KiB, which makes it FAT32); this one would have 2,147,402,240 bytes. Choose FAT32 or exFAT for a partition this large."
+    );
     assert_eq!(
         NewFs::Fat16.size_problem(3000 * MIB).unwrap(),
-        "FAT16 can be at most 2.1 GB (FAT16 can't address more); this one would have 3.1 GB. Choose FAT32 or exFAT for a partition this large."
+        "FAT16 can be at most 2.1 GB (more would need over 65,524 clusters of 32 KiB, which makes it FAT32); this one would have 3.1 GB. Choose FAT32 or exFAT for a partition this large."
     );
     assert_eq!(
         NewFs::Fat16.size_problem(4 * MIB).unwrap(),
@@ -2521,4 +2525,95 @@ fn partitions_fill_free_space_exactly_on_gpt_and_mbr() {
         );
         assert_eq!(p.error, None, "{scheme:?}");
     }
+}
+
+
+/// FAT16's largest size, exactly: with the smallest layout any formatter
+/// writes (1 reserved sector, 512 root entries, two FATs just covering
+/// every cluster) and 32 KiB clusters, `FAT16_MAX_SIZE` gives 65,524
+/// clusters and one sector more 65,525 (FAT32 to every reader). Windows
+/// made 65,535 clusters of a 2,147,466,752-byte partition.
+#[test]
+fn fat16_max_size_is_exactly_65524_clusters_of_32_kib() {
+    assert_eq!(FAT16_MAX_SIZE, 2_147_401_728);
+    assert_eq!(FAT16_MAX_SIZE, NewFs::Fat16.max_size());
+    assert_eq!(FAT16_MAX_SIZE % 512, 0);
+    let clusters = |bytes: u64| {
+        let sectors = bytes / 512;
+        // Each FAT: 65,526 entries of 2 bytes in 256 sectors.
+        assert_eq!(((FAT16_MAX_CLUSTERS + 2) * 2).div_ceil(512), 256);
+        (sectors - 1 - 32 - 2 * 256) / 64
+    };
+    assert_eq!(clusters(FAT16_MAX_SIZE), 65_524);
+    assert_eq!(clusters(FAT16_MAX_SIZE + 512), 65_525);
+    assert!(crate::probe::fat_kind_of_clusters(65_524) == FsKind::Fat16);
+    assert!(crate::probe::fat_kind_of_clusters(65_525) == FsKind::Fat32);
+    assert!(clusters(2_147_466_752) > FAT16_MAX_CLUSTERS);
+    // 4 KiB sectors: the same limit (more overhead, but a whole cluster
+    // less one 4 KiB sector stays unused).
+    assert_eq!(fat16_max_size(4096, FAT16_MAX_CLUSTER), FAT16_MAX_SIZE);
+}
+
+/// The planner, the dialogs (`size_problem`, `max_size`) and the helper
+/// (which plans again with core) use the same FAT16 limit: create and
+/// format at it are accepted, one sector more is refused, and a FAT16
+/// with 32 KiB clusters never grows past it.
+#[test]
+fn fat16_is_never_made_or_grown_past_its_largest_size() {
+    for scheme in [PartitionScheme::Gpt, PartitionScheme::Mbr] {
+        let mut d = test_image();
+        d.scheme = scheme.clone();
+        d.size = 4096 * MIB;
+        let i = inv(vec![d.clone()]);
+        let mk = |size: u64| Operation::CreatePartition {
+            disk: d.id.clone(),
+            offset: MIB,
+            size,
+            fs: NewFs::Fat16,
+            name: "".into(),
+            start: Some(MIB),
+        };
+        let table = Operation::NewPartitionTable {
+            disk: d.id.clone(),
+            scheme: match scheme {
+                PartitionScheme::Gpt => TableScheme::Gpt,
+                _ => TableScheme::Mbr,
+            },
+        };
+        let ok = plan(&i, &[table.clone(), mk(FAT16_MAX_SIZE)], RELEASE);
+        assert_eq!(ok.error, None, "{scheme:?}");
+        let past = plan(&i, &[table.clone(), mk(FAT16_MAX_SIZE + 512)], RELEASE);
+        assert!(
+            past.error.is_some() && err(&past).contains("65,524 clusters"),
+            "{scheme:?}: {:?}",
+            past.error
+        );
+    }
+    // Format: a partition one sector too large is refused, at it accepted.
+    for (size, ok) in [(FAT16_MAX_SIZE, true), (FAT16_MAX_SIZE + 512, false)] {
+        let mut d = test_image();
+        d.size = 4096 * MIB;
+        d.partitions[2].size = size;
+        let p = plan(
+            &inv(vec![d]),
+            &[Operation::FormatPartition {
+                disk: "disk5".into(),
+                partition: "disk5s3".into(),
+                offset: None,
+                fs: NewFs::Fat16,
+                name: "".into(),
+            }],
+            RELEASE,
+        );
+        assert_eq!(p.error.is_none(), ok, "{size}: {:?}", p.error);
+    }
+    // Grow: fatresize's limit for 32 KiB clusters stays below it.
+    let info = crate::probe::FatInfo {
+        kind: FsKind::Fat16,
+        cluster_size: FAT16_MAX_CLUSTER,
+        size: 1024 * MIB,
+        ..crate::probe::fat_as_diskutil_makes(FsKind::Fat16).unwrap()
+    };
+    let l = crate::probe::fat_limits(&info, 10 * MIB).unwrap();
+    assert!(l.max <= FAT16_MAX_SIZE, "{}", l.max);
 }

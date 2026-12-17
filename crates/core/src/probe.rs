@@ -206,12 +206,10 @@ pub fn parse_fat(start: &[u8]) -> Option<FatInfo> {
     let root_sectors = (root_entries * 32).div_ceil(sector);
     let data = total.checked_sub(reserved + fats * fat_size + root_sectors)?;
     let clusters = data / per_cluster;
-    let kind = match clusters {
-        0 => return None,
-        1..=4084 => FsKind::Fat12,
-        4085..=65524 => FsKind::Fat16,
-        _ => FsKind::Fat32,
-    };
+    if clusters == 0 {
+        return None;
+    }
+    let kind = fat_kind_of_clusters(clusters);
     Some(FatInfo {
         kind,
         cluster_size: sector * per_cluster,
@@ -285,6 +283,16 @@ pub fn fat_smallest(info: &FatInfo) -> Option<u64> {
     let sectors = reserved + info.fats.max(1) * fat_sectors + root_sectors;
     let bytes = sectors * sector + clusters * cluster + info.cluster_size.max(cluster);
     Some(bytes.div_ceil(MIB) * MIB)
+}
+
+/// The FAT type a cluster count makes (as Microsoft defines it, and every
+/// reader counts): FAT16 up to `ops::FAT16_MAX_CLUSTERS`.
+pub fn fat_kind_of_clusters(clusters: u64) -> FsKind {
+    match clusters {
+        0..=4084 => FsKind::Fat12,
+        4085..=crate::ops::FAT16_MAX_CLUSTERS => FsKind::Fat16,
+        _ => FsKind::Fat32,
+    }
 }
 
 /// The boot sector `diskutil eraseVolume` writes for a new FAT16 or FAT32

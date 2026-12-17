@@ -49,8 +49,8 @@ with what was asked:
      HFS+, ext4, ext3, ext2), on GPT and on MBR: a new table plus one
      partition filling the disk up to the last usable sector (on GPT not
      a whole number of MiB), exactly at the planned start and size, with
-     its type, file system and a clean check (FAT16, at most 2 GiB, ends
-     at the last usable sector)
+     its type, file system and a clean check (FAT16: exactly its largest size, 65,524
+     clusters of 32 KiB, and one sector more refused)
  16. FAT32 over 32 GB on a 40 GB expandable VHD (our own formatter):
      create, chkdsk, a test file, format again
 
@@ -743,9 +743,21 @@ try {
         $d = Get-Disk -Number $n
         $end = (Get-LastUsable $d $case.Scheme) - $case.Trim
         $at = & $case.Start $end
-        $size = $end - $at
+        $size = if ($case.Max) { $case.Max } else { $end - $at }
         $what = "$($case.Scheme.ToUpper()) $($case.Fs)"
-        $ok = Apply "15. $what`: new table + $($case.Fs) from byte $at to $(if ($case.Trim) { "$($case.Trim) bytes before " })the last usable sector ($size bytes, $(if ($size % $MiB) { 'not ' })a whole MiB)" @(
+        if ($case.Max) {
+            # One sector past FAT16's largest size: refused before anything runs.
+            $ops = @(
+                @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = $case.Scheme },
+                @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = $size + 512; fs = $case.Fs; name = $case.Name; start = $at - $MiB }
+            )
+            Write-Host ""
+            Write-Host "15. $what`: $($size + 512) bytes, one sector past the largest FAT16, must be refused"
+            $r = Invoke-Helper $ops
+            $why = [string](@($r.Events | Where-Object { $_.type -eq 'refused' }) | Select-Object -First 1).message
+            Expect ($r.Code -eq 2 -and $why -match '65,524 clusters' -and -not ($r.Events | Where-Object { $_.type -eq 'changed' })) "$what`: refused for its cluster count, nothing changed (exit $($r.Code))"
+        }
+        $ok = Apply "15. $what`: new table + $($case.Fs) from byte $at to $(if ($case.Trim) { "$($case.Trim) bytes before " })$(if ($case.Max) { 'at most 1 MiB before ' })the last usable sector ($size bytes, $(if ($size % $MiB) { 'not ' })a whole MiB)" @(
             @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = $case.Scheme },
             @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = $size; fs = $case.Fs; name = $case.Name; start = $at }
         )
