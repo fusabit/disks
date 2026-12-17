@@ -1414,9 +1414,6 @@ pub fn locked_conflict(cmd: &ToolCommand, d: &Disk) -> Option<String> {
             return (!locked.is_empty() || d.table_locked.is_some())
                 .then(|| format!("{} has locked partitions", d.id))
         }
-        (Program::WinStorage, ["add", _, start, size, ..]) => {
-            vec![(num(start)?, num(size)?.max(1))]
-        }
         (Program::WinStorage, [_, _, start, ..]) => vec![(num(start)?, 1)],
         (Program::WinStorage, _) => return Some(format!("unknown command: {}", cmd.display())),
         (Program::PartitionTable, _) => match table_extents(cmd, d, &locked, &args) {

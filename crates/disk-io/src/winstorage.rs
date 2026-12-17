@@ -159,18 +159,15 @@ function SetType($p, [string]$t) {
 /// The script for one verb (after the prelude).
 fn script(verb: &str) -> Option<&'static str> {
     Some(match verb {
-        "add" => {
-            r#"
-$size = [uint64](A 3); $t = A 4
-if ($t.StartsWith('{')) { $p = New-Partition -DiskNumber $n -Offset $at -Size $size -GptType $t }
-# MBR entries are written by our own table writer: New-Partition knows
-# only six MBR types and turns a fourth partition into an extended one.
-else { throw "add makes GPT entries only (MBR: fusabit-write-table add)" }
-"added: offset $($p.Offset), size $($p.Size)"
-"#
-        }
         "format" => {
             r#"
+# A partition our table writer just made: Windows lists it (the helper
+# waited for that), but may keep it offline while automount is off.
+$p0 = Part
+if ($p0.IsOffline) {
+  try { Set-Partition -InputObject $p0 -IsOffline $false }
+  catch { [Console]::Error.WriteLine("note: the partition could not be brought online ($_)") }
+}
 SetType (Part) (A 5)
 $fs = A 3; $label = A 4
 Mounted {
@@ -198,7 +195,11 @@ Mounted { Set-Volume -InputObject (Get-Volume -Partition (Part)) -NewFileSystemL
             r#"
 $size = [uint64](A 3)
 Mounted { Resize-Partition -InputObject (Part) -Size $size }
-"resized: $((Part).Size)"
+# Exactly the planned size, or the step fails here (core asks only for
+# whole MiB, which Windows can align).
+$now = (Part).Size
+if ($now -ne $size) { throw "Windows resized the partition to $now bytes, not $size." }
+"resized: $now"
 "#
         }
         "scan" => {
@@ -611,9 +612,7 @@ mod tests {
             let s = script(verb).unwrap();
             assert!(s.contains("Mounted {"), "{verb}");
         }
-        for verb in ["add", "delete"] {
-            assert!(!script(verb).unwrap().contains("Mounted"), "{verb}");
-        }
+        assert!(!script("delete").unwrap().contains("Mounted"));
         // The format itself and the label run inside the mount.
         let f = script("format").unwrap();
         let inside = &f[f.find("Mounted {").unwrap()..];
@@ -829,12 +828,23 @@ function Chkdsk([string]$mp, [bool]$fix) { "chkdsk fix=$fix" }
         assert!(!run(Some("all")).0, "a start that is no number still fails");
     }
 
-    /// `add` makes GPT entries only: MBR ones are our table writer's
-    /// (New-Partition made a fourth MBR partition extended, type 0x05).
+    /// Windows never makes a table entry: New-Partition refused a
+    /// partition up to the last usable sector ("Not enough available
+    /// capacity": it aligns sizes to 1 MiB) and made a fourth MBR
+    /// partition extended. Every new entry is our table writer's `add`.
+    /// A resize must give exactly the planned size.
     #[test]
-    fn add_makes_gpt_entries_only() {
-        let add = script("add").unwrap();
-        assert!(add.contains("-GptType $t") && !add.contains("-MbrType"));
+    fn windows_never_makes_a_table_entry_and_resizes_exactly() {
+        assert!(script("add").is_none());
+        assert!(!fusabit_core::commands::windows::VERBS
+            .iter()
+            .any(|(v, _)| *v == "add"));
+        for (verb, _) in fusabit_core::commands::windows::VERBS {
+            if let Some(body) = script(verb) {
+                assert!(!body.contains("New-Partition"), "{verb}");
+            }
+        }
+        assert!(script("resize").unwrap().contains("if ($now -ne $size) { throw"));
     }
 
     /// Every script is valid Windows PowerShell (parsed by the real

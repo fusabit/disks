@@ -56,8 +56,14 @@ Every partition is made with free space before and after it, and the
 moves end exactly where the next partition starts or start exactly
 where the free space begins.
  13. new MBR table + NTFS, FAT32, FAT16 and ext4 in one Apply; check
- 14. new GPT table + exFAT filling the stick (leaves it usable)
- 15. eject: the stick is ejected like "Safely remove"; unplug it after
+ 14. for every file system (NTFS, FAT32, FAT16, exFAT, HFS+, ext4, ext3,
+     ext2), on GPT and on MBR: a new table plus one partition filling the
+     stick up to the last usable sector (usually not a whole number of
+     MiB), exactly at the planned start and size, with its type, file
+     system and a clean check (FAT16, at most 2 GiB, ends at the last
+     usable sector)
+ 15. new GPT table + exFAT filling the stick (leaves it usable)
+ 16. eject: the stick is ejected like "Safely remove"; unplug it after
 
 After every Apply the files keep their checksums and the file systems
 check clean. Prints ok / FAIL per check and a summary, like
@@ -581,26 +587,55 @@ try {
 
     # ------------------------------------------------------------ 14
     try {
-    $size = [long][math]::Floor(((Get-Disk -Number $n).Size - 2 * $MiB) / $MiB) * $MiB
-    $null = Apply "14. New GPT table + exFAT filling the stick" @(
-        @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = 'gpt' },
-        @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = $size; fs = 'exfat'; name = 'Fusabit' }
-    )
-    $ps = @(Parts)
-    Expect ($ps.Count -eq 1 -and (FsSoon $MiB) -eq 'exFAT') "one exFAT partition ($($ps.Count))"
-    Expect ([bool](Vol (Part $MiB)).DriveLetter) "it has a drive letter ($((Vol (Part $MiB)).DriveLetter):)"
+    Write-Host ""
+    Write-Host "14. New table + one partition filling the stick, every file system, GPT and MBR"
+    foreach ($case in (Get-FillCases)) {
+        Assert-Stick
+        $end = (Get-LastUsable (Get-Disk -Number $n) $case.Scheme) - $case.Trim
+        $at = & $case.Start $end
+        $size = $end - $at
+        $what = "$($case.Scheme.ToUpper()) $($case.Fs)"
+        $ok = Apply "14. $what`: new table + $($case.Fs) from byte $at to $(if ($case.Trim) { "$($case.Trim) bytes before " })the last usable sector ($size bytes, $(if ($size % $MiB) { 'not ' })a whole MiB)" @(
+            @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = $case.Scheme },
+            @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = $size; fs = $case.Fs; name = $case.Name; start = $at }
+        )
+        if (-not $ok) { continue }
+        $ps = @(Parts)
+        Expect ([string](Get-Disk -Number $n).PartitionStyle -eq $case.Scheme.ToUpper()) "$what`: the stick is $($case.Scheme.ToUpper())"
+        $p = Part $at
+        Expect ($ps.Count -eq 1 -and $p -and $p.Size -eq $size) "$what`: one partition, exactly at $at with $size bytes ($(($ps | ForEach-Object { "$($_.Offset)+$($_.Size)" }) -join ', '))"
+        Expect ((Fill-TypeOf $p) -eq $case.Type) "$what`: partition type $($case.Type) ($(Fill-TypeOf $p))"
+        if ($case.Windows) {
+            $fs = FsSoon $at
+            Expect ($fs -eq $case.Windows) "$what`: Windows reads it as $($case.Windows) ($fs)"
+        }
+        Expect ((CheckOf (Part $at)) -eq 'ok') "$what`: checked clean"
+    }
+    Assert-Clean 'after filling the stick'
     } catch { Stopped 'step 14' $_ }
 
     # ------------------------------------------------------------ 15
     try {
+    $size = (Get-LastUsable (Get-Disk -Number $n) 'gpt') - 1 * $MiB
+    $null = Apply "15. New GPT table + exFAT filling the stick" @(
+        @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = 'gpt' },
+        @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = $size; fs = 'exfat'; name = 'Fusabit' }
+    )
+    $ps = @(Parts)
+    Expect ($ps.Count -eq 1 -and (FsSoon $MiB) -eq 'exFAT' -and (Part $MiB).Size -eq $size) "one exFAT partition up to the last usable sector ($($ps.Count))"
+    Expect ([bool](Vol (Part $MiB)).DriveLetter) "it has a drive letter ($((Vol (Part $MiB)).DriveLetter):)"
+    } catch { Stopped 'step 15' $_ }
+
+    # ------------------------------------------------------------ 16
+    try {
     Write-Host ""
-    Write-Host "15. Eject"
+    Write-Host "16. Eject"
     $r = Invoke-Task @{ kind = 'eject' }
     Start-Sleep 3
     $still = Get-Disk | Where-Object { [string]$_.SerialNumber -eq $Identity.Serial -and [string]$_.FriendlyName -eq $Identity.Model -and [long]$_.Size -eq $Identity.Size }
     Expect ((Finished $r) -and -not $still) "the stick was ejected (exit $($r.Code))"
     Assert-Clean 'after the eject'
-    } catch { Stopped 'step 15' $_ }
+    } catch { Stopped 'step 16' $_ }
 } catch {
     Fail "the test stopped: $($_.Exception.Message.Trim()) (test-removable.ps1 line $($_.InvocationInfo.ScriptLineNumber))"
 } finally {

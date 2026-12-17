@@ -516,24 +516,6 @@ fn check_win_storage(cmd: &ToolCommand, disk: &Disk) -> Result<(), ToolError> {
         ["release" | "eject", _, "all"] => true,
         // Eject is always of the whole disk.
         ["eject", ..] => false,
-        ["add", _, start, size, t] => {
-            let (Ok(s), Ok(l)) = (start.parse::<u64>(), size.parse::<u64>()) else {
-                return refuse(format!("bad numbers: {}", cmd.display()));
-            };
-            // Only free space: nothing listed there now.
-            let end = s.checked_add(l).filter(|&e| e <= disk.size);
-            end.is_some_and(|e| {
-                l > 0
-                    && !disk
-                        .partitions
-                        .iter()
-                        .any(|p| p.offset.map_or(true, |ps| s < ps + p.size && ps < e))
-            }) && types(t)
-                // MBR entries are our table writer's (New-Partition makes a
-                // fourth partition extended): only GPT ones here.
-                && t.starts_with('{')
-                && disk.scheme == fusabit_core::PartitionScheme::Gpt
-        }
         ["format", _, start, fs, _, t] => {
             starts(start).is_some() && ["NTFS", "FAT32", "exFAT", "FAT"].contains(&fs) && types(t)
         }
@@ -1056,11 +1038,12 @@ mod tests {
         }
     }
 
-    /// Windows MBR: new entries are our table writer's `add` (any of our
-    /// types, a primary entry), checked like every write; never over a
-    /// locked partition.
+    /// Windows: new entries are our table writer's `add` (any of our
+    /// types; on MBR a primary entry), checked like every write; never
+    /// over a locked partition. Windows itself (`windows-storage add`,
+    /// New-Partition) never makes one.
     #[test]
-    fn windows_mbr_entries_are_added_by_our_table_writer() {
+    fn windows_entries_are_added_by_our_table_writer() {
         let mut d = image();
         d.id = "PhysicalDrive7".into();
         d.device_node = r"\\.\PhysicalDrive7".into();
@@ -1101,13 +1084,31 @@ mod tests {
             ])
         };
         assert!(crate::raw::parse(&gpt, &d).is_err());
-        // New-Partition is never used for an MBR entry.
-        let storage_add = ToolCommand {
+        // New-Partition is never used, on MBR or GPT.
+        let storage_add = |t: &str| ToolCommand {
             program: Program::WinStorage,
             disk: "PhysicalDrive7".into(),
-            ..cmd(true, &["add", "7", &free.to_string(), "104857600", "7"])
+            ..cmd(true, &["add", "7", &free.to_string(), "104857600", t])
         };
-        assert!(check(&storage_add, &d, DEV).is_err());
+        assert!(check(&storage_add("7"), &d, DEV).is_err());
+        // GPT: our table writer too, with any whole number of blocks up to
+        // the last usable sector (New-Partition refused such a size: "Not
+        // enough available capacity").
+        let mut g = d.clone();
+        g.scheme = fusabit_core::PartitionScheme::Gpt;
+        let last = g.size - 34 * 512;
+        let len = (last - free).to_string();
+        assert_ne!((last - free) % (1 << 20), 0);
+        for kind in ["basic", "linux", "hfsplus"] {
+            let add = ToolCommand {
+                disk: "PhysicalDrive7".into(),
+                ..table(&["add", "PhysicalDrive7", "GPT", &free.to_string(), &len, kind, "x"])
+            };
+            check(&add, &g, DEV).unwrap();
+            assert!(crate::raw::parse(&add, &g).is_ok(), "{kind}");
+        }
+        let basic = fusabit_core::commands::windows::GPT_BASIC_DATA;
+        assert!(check(&storage_add(basic), &g, DEV).is_err());
         // Over a locked partition: refused.
         d.partitions[0].locked = Some("Windows runs from it".into());
         assert!(check(&add(1 << 20, "basic"), &d, DEV).is_err());

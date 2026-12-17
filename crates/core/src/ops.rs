@@ -1153,6 +1153,10 @@ fn move_range(d: &Disk, sim: &DiskPreview, id: &str) -> Result<(Range, Option<St
     // Up to the next partition or the last usable sector, exactly.
     let max_end = start + current + following;
     let mut max = if fixed { current } else { max_end - start };
+    if d.is_windows() && p.fs == FsKind::Ntfs && !fixed {
+        // Windows resizes NTFS to whole MiB only (`commands::windows::ntfs_size`).
+        max = (max / MIB * MIB).max(current);
+    }
     let mut fat_max = None;
     if commands::is_resizable_fat(p.fs) {
         max = max.min(limits.max.max(current));
@@ -1821,6 +1825,15 @@ fn simulate(
                 .iter()
                 .find(|p| p.id == *partition)
                 .map_or(FsKind::Unknown, |p| p.fs);
+            // NTFS on Windows: whole MiB only, as the commands will do it.
+            let size = &if d.is_windows() && fs == FsKind::Ntfs {
+                commands::windows::ntfs_size(*size, current)
+            } else {
+                *size
+            };
+            if *size == current && !moves {
+                return Err("The partition already has this size and place.".into());
+            }
             if r.fixed && *size != current {
                 return Err(format!(
                     "{} Keep the size at {}.",

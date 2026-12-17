@@ -180,7 +180,7 @@ fn needs_rescan(cmd: &ToolCommand, disk: &Disk) -> Option<(u64, Option<u64>)> {
     (!listed).then_some((at, len))
 }
 
-/// The range of a Windows `add` where the step's snapshot `disk` still
+/// The range of a Windows table `add` where the step's snapshot `disk` still
 /// lists a partition (an earlier `delete` of the step removed it, as
 /// formatting as HFS+ does): the helper scans again until Windows lists
 /// the range free, so `disk-io` checks the `add` against the disk as it
@@ -188,9 +188,9 @@ fn needs_rescan(cmd: &ToolCommand, disk: &Disk) -> Option<(u64, Option<u64>)> {
 fn needs_free(cmd: &ToolCommand, disk: &Disk) -> Option<(u64, u64)> {
     let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
     let (start, len) = match (cmd.program, &a[..]) {
-        (Program::WinStorage, ["add", _, start, len, _]) => (*start, *len),
-        // Our own MBR entry on Windows (`commands::windows::add_entry`).
-        (Program::PartitionTable, ["add", _, "MBR", start, len, ..])
+        // Our own table entry on Windows, GPT or MBR
+        // (`commands::windows::add_entry`).
+        (Program::PartitionTable, ["add", _, _, start, len, ..])
             if commands::windows::disk_number(&cmd.disk).is_some() =>
         {
             (*start, *len)
@@ -1562,8 +1562,6 @@ mod tests {
         // Listed already, or naming no partition: no extra scan.
         let known = win_cmd(&["label", "4", &MIB.to_string(), "X"]);
         assert_eq!(needs_rescan(&known, &d), None);
-        let add = win_cmd(&["add", "4", &at.to_string(), "1", "6"]);
-        assert_eq!(needs_rescan(&add, &d), None);
         assert_eq!(needs_rescan(&win_cmd(&["release", "4", "all"]), &d), None);
     }
 
@@ -1592,61 +1590,42 @@ mod tests {
     }
 
     /// Format as HFS+ deletes the entry and adds it again in one step:
-    /// the `add` is checked on a scan that lists the space free.
+    /// the `add` (our table writer's, on GPT and MBR) is checked on a scan
+    /// that lists the space free.
     #[test]
     fn an_add_where_the_step_just_deleted_waits_for_the_space_to_be_free() {
         let d = win_disk(&[(MIB, 300 * MIB), (400 * MIB, 100 * MIB)]);
-        let again = win_cmd(&[
-            "add",
-            "4",
-            &MIB.to_string(),
-            &(300 * MIB).to_string(),
-            "175",
-        ]);
-        assert_eq!(needs_free(&again, &d), Some((MIB, 301 * MIB)));
-        // Overlapping only the end of a listed partition counts too.
-        let tail = win_cmd(&["add", "4", &(450 * MIB).to_string(), &MIB.to_string(), "6"]);
-        assert_eq!(needs_free(&tail, &d), Some((450 * MIB, 451 * MIB)));
-        // Free space already, or not an add: no extra scan.
-        let free = win_cmd(&[
-            "add",
-            "4",
-            &(301 * MIB).to_string(),
-            &(99 * MIB).to_string(),
-            "6",
-        ]);
-        assert_eq!(needs_free(&free, &d), None);
+        let add = |scheme: &str, start: u64, len: u64| {
+            table_cmd(
+                "PhysicalDrive4",
+                &[
+                    "add",
+                    "PhysicalDrive4",
+                    scheme,
+                    &start.to_string(),
+                    &len.to_string(),
+                    "hfsplus",
+                    "x",
+                ],
+            )
+        };
+        for scheme in ["GPT", "MBR"] {
+            assert_eq!(
+                needs_free(&add(scheme, MIB, 300 * MIB), &d),
+                Some((MIB, 301 * MIB))
+            );
+            // Overlapping only the end of a listed partition counts too.
+            assert_eq!(
+                needs_free(&add(scheme, 450 * MIB, MIB), &d),
+                Some((450 * MIB, 451 * MIB))
+            );
+            // Free space already: no extra scan.
+            assert_eq!(needs_free(&add(scheme, 301 * MIB, 99 * MIB), &d), None);
+        }
         assert_eq!(
             needs_free(&win_cmd(&["delete", "4", &MIB.to_string()]), &d),
             None
         );
-        // On MBR the entry is our table writer's `add`: the same wait.
-        let mbr = table_cmd(
-            "PhysicalDrive4",
-            &[
-                "add",
-                "PhysicalDrive4",
-                "MBR",
-                &MIB.to_string(),
-                &(300 * MIB).to_string(),
-                "hfsplus",
-                "x",
-            ],
-        );
-        assert_eq!(needs_free(&mbr, &d), Some((MIB, 301 * MIB)));
-        let mbr_free = table_cmd(
-            "PhysicalDrive4",
-            &[
-                "add",
-                "PhysicalDrive4",
-                "MBR",
-                &(301 * MIB).to_string(),
-                &(99 * MIB).to_string(),
-                "linux",
-                "x",
-            ],
-        );
-        assert_eq!(needs_free(&mbr_free, &d), None);
     }
 
     /// The target of the next step is the partition at its start with the

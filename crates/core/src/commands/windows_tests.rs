@@ -104,8 +104,10 @@ fn create_is_new_partition_exactly_where_the_preview_puts_it() {
     assert_eq!(
         gpt,
         [
+            // Our table writer on GPT too: New-Partition refused sizes it
+            // can't align to 1 MiB ("Not enough available capacity").
             format!(
-                "windows-storage add 7 {FREE_AT} {} '{GPT_BASIC_DATA}'",
+                "fusabit-write-table add {DISK} GPT {FREE_AT} {} basic Work",
                 300 * MIB
             ),
             format!("windows-storage format 7 {FREE_AT} NTFS Work '{GPT_BASIC_DATA}'"),
@@ -244,7 +246,8 @@ fn windows_offers_only_what_it_can_do() {
     let c = &p.steps[0].commands;
     // Made with the Linux type (no offline volume), written, retyped.
     assert!(
-        c[0].starts_with("windows-storage add 7 ") && c[0].ends_with(&format!("'{GPT_LINUX}'")),
+        c[0].starts_with(&format!("fusabit-write-table add {DISK} GPT "))
+            && c[0].contains(" linux "),
         "{c:?}"
     );
     assert!(
@@ -300,18 +303,22 @@ fn locked_partitions_refuse_every_windows_command() {
         vec!["release", "7", "all"],
         vec!["label", "7", &at, "x"],
         vec!["resize", "7", &at, "1"],
-        vec!["add", "7", "0", "2097152", "7"],
     ] {
         assert!(
             super::super::locked_conflict(&cmd(&args), &d).is_some(),
             "{args:?}"
         );
     }
-    let free = FREE_AT.to_string();
-    assert_eq!(
-        super::super::locked_conflict(&cmd(&["add", "7", &free, "1048576", "7"]), &d),
-        None
-    );
+    let add = |start: u64| ToolCommand {
+        program: Program::PartitionTable,
+        ..ToolCommand::new(
+            DISK,
+            true,
+            &["add", DISK, "GPT", &start.to_string(), "2097152", "basic", "x"],
+        )
+    };
+    assert!(super::super::locked_conflict(&add(NTFS_AT), &d).is_some());
+    assert_eq!(super::super::locked_conflict(&add(FREE_AT), &d), None);
     let table = ToolCommand {
         program: Program::PartitionTable,
         ..ToolCommand::new(DISK, true, &["new", DISK, "GPT"])
@@ -510,7 +517,10 @@ fn hfs_is_made_and_checked_by_the_bundled_tools_on_one_partition_only() {
     assert_eq!(
         c,
         vec![
-            format!("windows-storage add 7 {FREE_AT} {} '{GPT_HFS}'", 300 * MIB),
+            format!(
+                "fusabit-write-table add {DISK} GPT {FREE_AT} {} hfsplus 'Mac Data'",
+                300 * MIB
+            ),
             format!("newfs_hfs -J -v 'Mac Data' '{}'", dev(FREE_AT, 300 * MIB)),
         ]
     );
@@ -539,7 +549,7 @@ fn hfs_is_made_and_checked_by_the_bundled_tools_on_one_partition_only() {
         vec![
             format!("windows-storage release 7 {EXFAT_AT}"),
             format!("windows-storage delete 7 {EXFAT_AT}"),
-            format!("windows-storage add 7 {EXFAT_AT} {} '{GPT_HFS}'", 300 * MIB),
+            format!("fusabit-write-table add {DISK} GPT {EXFAT_AT} {} hfsplus H", 300 * MIB),
             format!("newfs_hfs -J -v H '{}'", dev(EXFAT_AT, 300 * MIB)),
         ]
     );
@@ -909,7 +919,7 @@ fn fat32_over_32_gb_uses_our_formatter_and_chkdsk() {
             // volume, written, then typed FAT32 by our table writer.
             format!("windows-storage release 7 {EXFAT_AT}"),
             format!("windows-storage delete 7 {EXFAT_AT}"),
-            format!("windows-storage add 7 {EXFAT_AT} {big} '{GPT_LINUX}'"),
+            format!("fusabit-write-table add {DISK} GPT {EXFAT_AT} {big} linux BIG"),
             format!("fusabit-write-table fat32 {DISK} GPT {EXFAT_AT} {big} BIG"),
             format!("fusabit-write-table edit {DISK} GPT {EXFAT_AT} - fat32"),
             format!("windows-storage scan 7 {EXFAT_AT}"),
@@ -980,7 +990,7 @@ fn ext_is_made_renamed_checked_and_repaired_by_e2fsprogs_on_one_partition_only()
         c,
         vec![
             format!(
-                "windows-storage add 7 {FREE_AT} {} '{GPT_LINUX}'",
+                "fusabit-write-table add {DISK} GPT {FREE_AT} {} linux linux",
                 300 * MIB
             ),
             format!(
@@ -1020,7 +1030,7 @@ fn ext_is_made_renamed_checked_and_repaired_by_e2fsprogs_on_one_partition_only()
         [
             format!("windows-storage release 7 {at}"),
             format!("windows-storage delete 7 {at}"),
-            format!("windows-storage add 7 {at} {} '{GPT_LINUX}'", 300 * MIB),
+            format!("fusabit-write-table add {DISK} GPT {at} {} linux ''", 300 * MIB),
         ]
     );
     assert!(c[3].starts_with("mke2fs -F -q -t ext3 "), "{c:?}");
@@ -1333,4 +1343,127 @@ fn resizes_and_moves_never_change_a_partition_type() {
             check(&format!("NTFS {what}"), &shown);
         }
     }
+}
+
+/// A new table plus one partition filling the disk, for every file system
+/// Windows makes, on GPT and MBR, with a size that is no whole number of
+/// MiB (up to the last usable sector): the entry is our table writer's
+/// `add` with exactly the preview's start and size. Windows'
+/// New-Partition refused such a size ("Not enough available capacity").
+#[test]
+fn a_partition_filling_the_disk_is_added_exactly_by_our_table_writer() {
+    for (scheme, name, extra) in [
+        (TableScheme::Gpt, "GPT", 0),
+        (TableScheme::Gpt, "GPT", 7 * 512),
+        (TableScheme::Mbr, "MBR", 7 * 512),
+    ] {
+        let mut d = disk(PartitionScheme::Gpt);
+        d.size = 2048 * MIB + extra;
+        let end = match scheme {
+            TableScheme::Gpt => d.size - 33 * 512,
+            TableScheme::Mbr => d.size,
+        };
+        let len = end - MIB;
+        assert_ne!(len % MIB, 0, "{name} {extra}");
+        for fs in NewFs::WINDOWS {
+            let p = run(
+                d.clone(),
+                &[
+                    Operation::NewPartitionTable {
+                        disk: DISK.into(),
+                        scheme,
+                    },
+                    Operation::CreatePartition {
+                        disk: DISK.into(),
+                        offset: MIB,
+                        size: len,
+                        fs,
+                        name: "".into(),
+                        start: None,
+                    },
+                ],
+            );
+            assert_eq!(p.error, None, "{name} {fs:?}");
+            let r = &p.previews[0].regions;
+            assert!(
+                r.iter()
+                    .any(|r| r.offset == MIB && r.size == len && !matches!(r.content, RegionContent::Free)),
+                "{name} {fs:?}: {r:?}"
+            );
+            let c = &p.steps[1].commands;
+            let add = format!("fusabit-write-table add {DISK} {name} {MIB} {len} ");
+            assert!(c[0].starts_with(&add), "{name} {fs:?}: {c:?}");
+            assert!(
+                !c.iter().any(|c| c.starts_with("windows-storage add")),
+                "{c:?}"
+            );
+            // Every later command names exactly that partition.
+            for cmd in &c[1..] {
+                if let Some(dev) = cmd.split('\'').find_map(parse_device_arg) {
+                    assert_eq!((dev.1, dev.2), (MIB, len), "{cmd}");
+                }
+            }
+        }
+    }
+}
+
+/// NTFS is resized by Windows (Resize-Partition), which aligns sizes to
+/// 1 MiB: every size it is given is a whole number of MiB, in the preview
+/// and the commands alike, also when growing up to the last usable
+/// sector, after a move, and when a move is resumed.
+#[test]
+fn ntfs_is_resized_by_windows_to_whole_mib_only() {
+    let mut d = disk(PartitionScheme::Gpt);
+    d.partitions.truncate(1);
+    d.size = 2048 * MIB + 7 * 512;
+    let last = d.size - 33 * 512;
+    let p = run(d.clone(), &[]);
+    let info = p.previews[0]
+        .resize
+        .iter()
+        .find(|r| r.partition == "Harddisk7Partition1")
+        .unwrap()
+        .clone();
+    assert_eq!(info.max % MIB, 0);
+    assert!(info.max > last - NTFS_AT - MIB);
+    // Grow to the last usable sector: rounded down to a whole MiB.
+    let grow = run(d.clone(), &[resize(1, last - NTFS_AT, None)]);
+    assert_eq!(grow.error, None);
+    let want = (last - NTFS_AT) / MIB * MIB;
+    assert_eq!(
+        grow.steps[0].commands,
+        vec![format!("windows-storage resize 7 {NTFS_AT} {want}")]
+    );
+    assert!(grow.previews[0]
+        .regions
+        .iter()
+        .any(|r| r.offset == NTFS_AT && r.size == want));
+    // Shrink to an odd size: whole MiB too.
+    let shrink = run(d.clone(), &[resize(1, 300 * MIB + 4096, None)]);
+    assert_eq!(shrink.error, None);
+    assert_eq!(
+        shrink.steps[0].commands,
+        vec![format!("windows-storage resize 7 {NTFS_AT} {}", 300 * MIB)]
+    );
+    // Move right and grow to the end: the grow after the copy is whole MiB.
+    let mv = run(d.clone(), &[resize(1, last - 101 * MIB, Some(101 * MIB))]);
+    assert_eq!(mv.error, None);
+    let c = &mv.steps[0].commands;
+    let grow_to = (last - 101 * MIB) / MIB * MIB;
+    assert_eq!(
+        c.last().unwrap(),
+        &format!("windows-storage resize 7 {} {grow_to}", 101 * MIB)
+    );
+    for cmd in c.iter().filter(|c| c.starts_with("windows-storage resize")) {
+        let size: u64 = cmd.rsplit(' ').next().unwrap().parse().unwrap();
+        assert_eq!(size % MIB, 0, "{cmd}");
+    }
+    // An interrupted move that also grew: the grow after the resume too.
+    let r = resume_move(&d, NTFS_AT, 101 * MIB, 500 * MIB, last - 101 * MIB, FsKind::Ntfs).unwrap();
+    assert_eq!(
+        r.last().unwrap().display(),
+        format!("windows-storage resize 7 {} {grow_to}", 101 * MIB)
+    );
+    // Less than a MiB more: nothing to do.
+    assert!(run(d, &[resize(1, 500 * MIB + 4096, None)]).error.is_some());
 }

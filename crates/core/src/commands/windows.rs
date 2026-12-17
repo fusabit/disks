@@ -10,8 +10,10 @@
 //! - new table: our own table writer (`fusabit-write-table new`), empty
 //!   like on the Mac (`Initialize-Disk` adds a Microsoft Reserved
 //!   partition on GPT); every volume of the disk released first;
-//! - create: `New-Partition` at exactly the preview's start and size,
-//!   then `Format-Volume`; no drive letter during the run (the helper's
+//! - create: our own table writer (`fusabit-write-table add`, on GPT and
+//!   MBR) at exactly the preview's start and size, any whole number of
+//!   blocks (`New-Partition` refuses sizes it can't align to 1 MiB), then
+//!   `Format-Volume`; no drive letter during the run (the helper's
 //!   guard gives new partitions one at the end, and the old ones theirs
 //!   back: `disk_io::winguard`);
 //! - delete: the volume released, then `Remove-Partition`;
@@ -19,7 +21,8 @@
 //!   (`Set-Partition`), then `Format-Volume` (quick);
 //! - rename: `Set-Volume -NewFileSystemLabel`;
 //! - resize NTFS: `Resize-Partition` (online: Windows shrinks or grows
-//!   the file system with the partition);
+//!   the file system with the partition), always to a whole number of MiB
+//!   (`ntfs_size`), which Windows can align;
 //! - move NTFS: a read-only scan (`Repair-Volume -Scan`), shrink first if
 //!   smaller, then our own block copy (`fusabit-write-table move`, the
 //!   volume locked and dismounted for the whole copy), then grow if
@@ -271,9 +274,7 @@ fn size_of(d: &Disk, partition: &str) -> Result<u64, String> {
 /// arguments each takes after the verb. The first two arguments are
 /// always the disk number and the partition's start in bytes ("all" for
 /// `release` of every volume on the disk).
-pub const VERBS: [(&str, usize); 11] = [
-    // add <disk> <start> <size> <GPT type|MBR type>
-    ("add", 4),
+pub const VERBS: [(&str, usize); 10] = [
     // format <disk> <start> <NTFS|FAT32|exFAT|FAT> <label> <type>
     ("format", 5),
     // delete <disk> <start>
@@ -313,42 +314,25 @@ pub fn format_name(fs: NewFs) -> Option<&'static str> {
     })
 }
 
-/// The partition type for `fs`: the GPT type GUID, or the MBR type byte
-/// (as a number) Windows uses for it.
-/// A new table entry at `start` of `len` bytes for `fs`. GPT: Windows'
-/// `New-Partition` (`add`, exactly there, with our type). MBR: our own
-/// table writer (`fusabit-write-table add`), always a primary entry with
-/// exactly the file system's type: `New-Partition` knows only six MBR
-/// types and turns a fourth partition into an extended one with a
-/// logical one inside, which is not what the preview shows.
-fn add_entry(
-    d: &Disk,
-    n: &str,
-    mbr: bool,
-    start: u64,
-    len: u64,
-    fs: NewFs,
-    name: &str,
-) -> Result<ToolCommand, String> {
-    if mbr {
-        type_arg(fs, true)?;
-        return Ok(add_mbr_entry(&d.id, start, len, fs, name));
-    }
-    let ty = type_arg(fs, false)?;
-    Ok(storage(
-        &d.id,
-        true,
-        &["add", n, &start.to_string(), &len.to_string(), &ty],
-    ))
+/// A new table entry at `start` of `len` bytes for `fs`: always our own
+/// table writer (`fusabit-write-table add`), on GPT as on MBR, exactly
+/// where the preview puts it and with exactly the file system's type.
+/// Never `New-Partition`: it knows only six MBR types, turns a fourth MBR
+/// partition into an extended one, and refuses ("Not enough available
+/// capacity") any size it can't align to its own 1 MiB boundary, such as
+/// a partition up to the last usable sector.
+fn add_entry(d: &Disk, mbr: bool, start: u64, len: u64, fs: NewFs, name: &str) -> Result<ToolCommand, String> {
+    type_arg(fs, mbr)?;
+    Ok(add_table_entry(&d.id, mbr, start, len, fs, name))
 }
 
-fn add_mbr_entry(id: &str, start: u64, len: u64, fs: NewFs, name: &str) -> ToolCommand {
+fn add_table_entry(id: &str, mbr: bool, start: u64, len: u64, fs: NewFs, name: &str) -> ToolCommand {
     ToolCommand::table(
         id,
         &[
             "add",
             id,
-            "MBR",
+            if mbr { "MBR" } else { "GPT" },
             &start.to_string(),
             &len.to_string(),
             super::entry_kind(fs).arg(),
@@ -357,6 +341,8 @@ fn add_mbr_entry(id: &str, start: u64, len: u64, fs: NewFs, name: &str) -> ToolC
     )
 }
 
+/// The partition type for `fs`: the GPT type GUID, or the MBR type byte
+/// (as a number) Windows uses for it.
 pub fn type_arg(fs: NewFs, mbr: bool) -> Result<String, String> {
     if fs == NewFs::HfsPlus {
         return Ok(if mbr { "175".into() } else { GPT_HFS.into() });
@@ -456,7 +442,7 @@ pub fn for_operation(
                     .ok_or("no room for the partition after alignment")?;
             let s = start.to_string();
             let ty = type_arg(*fs, mbr)?;
-            let add = add_entry(d, n, mbr, start, len, *fs, &name)?;
+            let add = add_entry(d, mbr, start, len, *fs, &name)?;
             if *fs == NewFs::HfsPlus {
                 return Ok(vec![add, newfs_hfs(id, &device_arg(n, start, len), &name)]);
             }
@@ -513,7 +499,7 @@ pub fn for_operation(
                 return Ok(vec![
                     storage(id, true, &["release", n, &s]),
                     storage(id, true, &["delete", n, &s]),
-                    add_entry(d, n, mbr(before)?, start, len, *fs, &name)?,
+                    add_entry(d, mbr(before)?, start, len, *fs, &name)?,
                     make,
                 ]);
             }
@@ -670,6 +656,8 @@ pub fn for_operation(
                 }
                 return Ok(cmds);
             }
+            // NTFS: Windows' Resize-Partition, only ever to whole MiB.
+            let size = ntfs_size(size, current);
             let resize = |at: u64, to: u64| {
                 storage(id, true, &["resize", n, &at.to_string(), &to.to_string()])
             };
@@ -770,13 +758,9 @@ fn big_fat32(
 ) -> Vec<ToolCommand> {
     let id = d.id.as_str();
     let len = len / super::block_of(d) * super::block_of(d);
-    let (s, l) = (start.to_string(), len.to_string());
+    let s = start.to_string();
     let scheme = if mbr { "MBR" } else { "GPT" };
-    let linux = if mbr {
-        add_mbr_entry(id, start, len, NewFs::Ext4, name)
-    } else {
-        storage(id, true, &["add", n, &s, &l, GPT_LINUX])
-    };
+    let linux = add_table_entry(id, mbr, start, len, NewFs::Ext4, name);
     let mut cmds = first;
     cmds.extend([
         linux,
@@ -802,6 +786,20 @@ fn fat32(id: &str, mbr: bool, start: u64, len: u64, name: &str) -> ToolCommand {
                 name,
             ],
         )
+    }
+}
+
+/// The size an NTFS partition is resized to on Windows: a whole number of
+/// MiB. `Resize-Partition` (like `New-Partition`) aligns sizes to 1 MiB
+/// itself and refuses one it can't ("Not enough available capacity"), or
+/// would end somewhere else than the preview; so a new size is rounded
+/// down to a whole MiB, in the preview (`ops`) and here alike. A size
+/// that does not change stays as it is.
+pub fn ntfs_size(size: u64, current: u64) -> u64 {
+    if size == current {
+        size
+    } else {
+        size / crate::units::MIB * crate::units::MIB
     }
 }
 
@@ -981,11 +979,11 @@ pub fn resume_move(
     } else if size > len && super::is_resizable_fat(fs) {
         cmds.extend(fat_grow(d, &n, scheme, to, size));
         cmds.push(read_only_check(id, &n, fs, to, size));
-    } else if size > len {
+    } else if ntfs_size(size, len) > len {
         cmds.push(storage(
             id,
             true,
-            &["resize", &n, &to.to_string(), &size.to_string()],
+            &["resize", &n, &to.to_string(), &ntfs_size(size, len).to_string()],
         ));
     }
     Ok(cmds)
@@ -1019,7 +1017,7 @@ pub fn named_start(cmd: &ToolCommand) -> Option<u64> {
         return None;
     }
     match cmd.args.first().map(String::as_str) {
-        Some("add" | "eject") | None => None,
+        Some("eject") | None => None,
         Some(_) => cmd.args.get(2).and_then(|a| a.parse().ok()),
     }
 }
@@ -1088,7 +1086,6 @@ pub fn change(cmd: &ToolCommand, d_label: impl Fn(&str) -> String) -> Option<Str
         };
     }
     Some(match a.as_slice() {
-        ["add", _, s, len, _] => format!("added a partition of {} at {}", size(len), d_label(s)),
         ["format", _, s, fs, "", _] => {
             format!("formatted {} as {fs}, no name", at(s))
         }

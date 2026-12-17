@@ -45,7 +45,12 @@ with what was asked:
      delete + create at a new start and size
  13. eject: the VHD is detached, then attached again
  14. new MBR table plus NTFS, FAT32, FAT16 and ext4 in one Apply
- 15. new GPT table plus exFAT filling the disk
+ 15. for every file system Windows makes (NTFS, FAT32, FAT16, exFAT,
+     HFS+, ext4, ext3, ext2), on GPT and on MBR: a new table plus one
+     partition filling the disk up to the last usable sector (on GPT not
+     a whole number of MiB), exactly at the planned start and size, with
+     its type, file system and a clean check (FAT16, at most 2 GiB, ends
+     at the last usable sector)
  16. FAT32 over 32 GB on a 40 GB expandable VHD (our own formatter):
      create, chkdsk, a test file, format again
 
@@ -731,20 +736,33 @@ try {
     # ---------------------------------------------------------------- 15
     try {
     Ensure-Attached
-    $null = Apply "15. New GPT table + exFAT filling the disk" @(
-        @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = 'gpt' },
-        @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = 2 * $MiB * 1000; fs = 'exfat'; name = 'Whole' }
-    )
-    Expect ([string](Get-Disk -Number $n).PartitionStyle -eq 'GPT') "the disk is GPT"
-    Update-HostStorageCache
-    $ps = @(Parts)
-    $seen = Describe $ps
-    Expect ($ps.Count -eq 1) "one partition, no MSR, no EFI ($($ps.Count): $seen)"
-    $p = $ps | Select-Object -First 1
-    Expect ($p -and $p.Offset -eq $MiB -and $p.GptType -eq '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}') "at 1 MiB, basic data type ($seen)"
-    $fs = if ($p) { FsSoon $p } else { '' }
-    Expect ($fs -eq 'exFAT') "it is exFAT ($fs)"
-
+    Write-Host ""
+    Write-Host "15. New table + one partition filling the disk, every file system, GPT and MBR"
+    foreach ($case in (Get-FillCases)) {
+        Ensure-Attached
+        $d = Get-Disk -Number $n
+        $end = (Get-LastUsable $d $case.Scheme) - $case.Trim
+        $at = & $case.Start $end
+        $size = $end - $at
+        $what = "$($case.Scheme.ToUpper()) $($case.Fs)"
+        $ok = Apply "15. $what`: new table + $($case.Fs) from byte $at to $(if ($case.Trim) { "$($case.Trim) bytes before " })the last usable sector ($size bytes, $(if ($size % $MiB) { 'not ' })a whole MiB)" @(
+            @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = $case.Scheme },
+            @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = $size; fs = $case.Fs; name = $case.Name; start = $at }
+        )
+        if (-not $ok) { continue }
+        Update-HostStorageCache
+        $ps = @(Parts)
+        $seen = Describe $ps
+        Expect ([string](Get-Disk -Number $n).PartitionStyle -eq $case.Scheme.ToUpper()) "$what`: the disk is $($case.Scheme.ToUpper())"
+        $p = Part $at
+        Expect ($ps.Count -eq 1 -and $p -and $p.Size -eq $size) "$what`: one partition, exactly at $at with $size bytes ($seen)"
+        Expect ((Fill-TypeOf $p) -eq $case.Type) "$what`: partition type $($case.Type) ($(Fill-TypeOf $p))"
+        if ($case.Windows) {
+            $fs = if ($p) { FsSoon $p } else { '' }
+            Expect ($fs -eq $case.Windows) "$what`: Windows reads it as $($case.Windows) ($fs)"
+        }
+        Expect ((CheckOf (Part $at)) -eq 'ok') "$what`: checked clean"
+    }
     } catch { Stopped 'step 15' $_ }
 
     # ---------------------------------------------------------------- 16

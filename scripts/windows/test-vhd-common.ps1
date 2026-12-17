@@ -85,3 +85,66 @@ function Format-Quietly($Partition, [string]$Fs, [string]$Label) {
         try { [IO.Directory]::Delete($dir, $false) } catch { }
     }
 }
+
+# ---- "New table + one partition filling the disk" (test-apply.ps1 step 15,
+# test-removable.ps1 step 14).
+
+# The end of the last usable sector of disk $Disk (bytes) under a new
+# $Scheme table: GPT keeps 33 sectors at the end (backup entries and
+# header), MBR none. Usually not a whole number of MiB on GPT.
+function Get-LastUsable($Disk, [string]$Scheme) {
+    $b = [long]$Disk.LogicalSectorSize
+    if ($b -lt 512) { $b = 512 }
+    if ($Scheme -eq 'gpt') { return [long]$Disk.Size - 33 * $b }
+    return [long]$Disk.Size
+}
+
+# Every file system Windows makes, on GPT and MBR: what to ask for, the
+# partition type it must get, and what Windows calls the file system
+# (none for HFS+ and ext, which the helper's check reads instead). Each
+# partition starts at 1 MiB and ends at the last usable sector; FAT16 (at
+# most 2 GiB) starts on the first whole MiB from which it reaches it.
+# Trim: bytes left free at the end; one MBR case (NTFS) ends 7 sectors
+# before the end, so MBR gets a size that is no whole number of MiB too
+# (VHDs, and many sticks, are a whole number of MiB).
+function Get-FillCases {
+    $basic = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'
+    $linux = '{0fc63daf-8483-4772-8e79-3d69d8477de4}'
+    $hfs = '{48465300-0000-11aa-aa11-00306543ecac}'
+    $first = { param([long]$end) 1MB }
+    $fat16 = {
+        param([long]$end)
+        $s = [long][math]::Ceiling(($end - 2GB) / 1MB) * 1MB
+        if ($s -lt 1MB) { $s = 1MB }
+        $s
+    }
+    $fs = @(
+        @{ Fs = 'ntfs'; Name = 'Fill NTFS'; Gpt = $basic; Mbr = 'MBR 0x07'; Windows = 'NTFS'; Start = $first },
+        @{ Fs = 'fat32'; Name = 'FILL FAT32'; Gpt = $basic; Mbr = 'MBR 0x0C'; Windows = 'FAT32'; Start = $first },
+        @{ Fs = 'fat16'; Name = 'FILL FAT16'; Gpt = $basic; Mbr = 'MBR 0x0E'; Windows = 'FAT'; Start = $fat16 },
+        @{ Fs = 'exfat'; Name = 'Fill exFAT'; Gpt = $basic; Mbr = 'MBR 0x07'; Windows = 'exFAT'; Start = $first },
+        @{ Fs = 'hfsPlus'; Name = 'Fill HFS'; Gpt = $hfs; Mbr = 'MBR 0xAF'; Windows = ''; Start = $first },
+        @{ Fs = 'ext4'; Name = 'fillext4'; Gpt = $linux; Mbr = 'MBR 0x83'; Windows = ''; Start = $first },
+        @{ Fs = 'ext3'; Name = 'fillext3'; Gpt = $linux; Mbr = 'MBR 0x83'; Windows = ''; Start = $first },
+        @{ Fs = 'ext2'; Name = 'fillext2'; Gpt = $linux; Mbr = 'MBR 0x83'; Windows = ''; Start = $first }
+    )
+    foreach ($scheme in 'gpt', 'mbr') {
+        foreach ($f in $fs) {
+            [pscustomobject]@{
+                Scheme = $scheme; Fs = $f.Fs; Name = $f.Name; Windows = $f.Windows; Start = $f.Start; Trim = 0
+                Type = if ($scheme -eq 'gpt') { $f.Gpt } else { $f.Mbr }
+            }
+        }
+    }
+    [pscustomobject]@{
+        Scheme = 'mbr'; Fs = 'ntfs'; Name = 'Odd NTFS'; Windows = 'NTFS'; Start = $first; Trim = 7 * 512
+        Type = 'MBR 0x07'
+    }
+}
+
+# A partition's type as Get-FillCases names it.
+function Fill-TypeOf($p) {
+    if (-not $p) { return 'missing' }
+    if ($p.GptType) { return ([string]$p.GptType).ToLower() }
+    return ('MBR 0x{0:X2}' -f [int]$p.MbrType)
+}
