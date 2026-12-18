@@ -8,11 +8,11 @@
 <h1 align="center">Fusabit Disks</h1>
 
 <p align="center">
-  A visual, open-source partition editor. macOS first; Windows and Linux later.
+  A visual, open-source partition editor for macOS and Windows. Linux later.
 </p>
 
 <p align="center">
-  <b>Version 0.1.0 — public preview.</b> See the <a href="RELEASE_NOTES.md">release notes</a>.
+  <b>Version 0.2.0 — public preview, now for Windows.</b> See the <a href="RELEASE_NOTES.md">release notes</a>.
 </p>
 
 ---
@@ -27,15 +27,16 @@
 ## What it does
 
 Fusabit Disks shows every disk as a map of its partitions and lets you
-change the layout of **external disks**:
+change its layout:
 
 - **Create** partitions anywhere in free space, and **delete** them.
-- **Format** as APFS, HFS+, exFAT, FAT32, FAT16, NTFS, ext4, ext3 or ext2.
-- **Resize** APFS, HFS+, NTFS, ext2/3/4, FAT16 and FAT32, by dragging a
-  partition's edge on the map or typing a size.
-- **Move** HFS+, NTFS, ext2/3/4, FAT and exFAT partitions. Only the space
-  the file system uses is copied, every block is read back and checked, and
-  a move interrupted by a disconnected disk can be resumed.
+- **Format** as APFS, HFS+, exFAT, FAT32, FAT16, NTFS, ext4, ext3 or ext2
+  (which ones depends on the platform, see below).
+- **Resize** partitions by dragging a partition's edge on the map or typing
+  a size.
+- **Move** partitions. Only the space the file system uses is copied,
+  every block is read back and checked, and a move interrupted by a
+  disconnected disk can be resumed.
 - **Rename** partitions, **check** them for errors and **repair** them.
 - Write a new, empty **GPT or MBR** partition table.
 - **Mount, unmount and eject** disks and partitions.
@@ -46,26 +47,88 @@ summary, the estimated time and the exact commands, and asks once more.
 Each step is checked against the disk again before it runs and verified
 after it.
 
-The startup disk, internal disks and disks holding a mounted system volume
-are shown but locked: Fusabit Disks never changes them.
+What the system runs from is never changed:
 
-ext2/3/4 and NTFS work without macFUSE or any other system extension: the
-app carries its own builds of e2fsprogs, ntfs-3g's ntfsprogs and
-fatresize.
+- **macOS:** the startup disk, internal disks and disks holding a mounted
+  system volume are shown but locked.
+- **Windows:** the partition Windows runs from, the EFI System, Microsoft
+  Reserved and recovery partitions on its disk, the partition Windows was
+  started from, and any volume with a page, swap or hibernation file are
+  locked. Every other partition, on any disk, can be changed; a disk with
+  a locked partition never gets a new partition table.
+
+ext2/3/4, NTFS, FAT and HFS+ work without drivers or system extensions
+(no macFUSE): the app carries its own builds of e2fsprogs, ntfs-3g's
+ntfsprogs (macOS), Apple's HFS+ tools (Windows) and fatresize.
+
+## What each platform supports
+
+| | macOS | Windows |
+|---|---|---|
+| Create and format | APFS, HFS+, exFAT, FAT32, FAT16, NTFS, ext2/3/4 | HFS+, exFAT, FAT32, FAT16, NTFS, ext2/3/4 |
+| FAT32 over 32 GB (up to 2 TiB) | Yes | Yes (our own formatter; Windows' own tools stop at 32 GB) |
+| Resize | APFS, HFS+, NTFS, ext2/3/4, FAT16/32 | NTFS, ext2/3/4, FAT16/32 |
+| Move | HFS+, NTFS, ext2/3/4, FAT16/32; exFAT at its size | NTFS, ext2/3/4, FAT16/32; HFS+ and exFAT at their size |
+| Rename | All nine file systems | NTFS, exFAT, FAT, ext2/3/4 |
+| APFS | Create, format, resize, rename, check | Shown and deleted only |
+| Check / repair | Every file system macOS or the bundled tools can check | NTFS, exFAT, FAT, ext2/3/4, HFS+ |
+| Mount | APFS, HFS+, NTFS, exFAT, FAT | NTFS, exFAT, FAT |
+| Disks that can be changed | External disks and disk images | Every disk; system partitions locked |
+| Administrator rights | Password prompt at Apply (physical disks) | UAC prompt at each Apply, Check or Mount |
+
+exFAT can't be resized on either platform (no tool can); it can be moved
+at its size, or recreated empty.
 
 ## Requirements
+
+**macOS**
 
 - A Mac with **Apple Silicon** (M1 or newer).
 - **macOS 13 Ventura** or newer.
 - An administrator account: macOS asks for its password when you apply a
   change to a physical disk.
 
+**Windows**
+
+- **Windows 10 or Windows 11, x64** (64-bit Intel or AMD).
+- An administrator account, or an administrator's password: Windows asks
+  (UAC) when you apply a change. Installing needs no administrator rights.
+- Microsoft Edge WebView2, which Windows 11 and current Windows 10 already
+  have; if it is missing, the setup installs it (internet needed).
+
 Nothing else needs to be installed.
 
-## Install
+## Install on Windows
 
-1. Download `Fusabit Disks_0.1.0_aarch64.dmg` from the
+1. Download `Fusabit.Disks_0.2.0_x64-setup.exe` from the
    [releases page](https://github.com/fusabit/disks/releases).
+2. Run it. It installs for your user account only (in
+   `%LOCALAPPDATA%\Fusabit Disks`) and adds Fusabit Disks to the Start menu.
+3. Start Fusabit Disks from the Start menu.
+
+To uninstall, use **Settings → Apps → Installed apps → Fusabit Disks →
+Uninstall**.
+
+### Getting past SmartScreen
+
+This preview is not code-signed, so the first time you run the setup
+Windows SmartScreen says "Windows protected your PC" and offers only
+**Don't run**. Click **More info**, check that the app is
+"Fusabit.Disks_0.2.0_x64-setup.exe", then click **Run anyway**.
+
+You can compare the download with the SHA-256 checksum on the releases
+page first, in PowerShell:
+
+```powershell
+Get-FileHash .\Fusabit.Disks_0.2.0_x64-setup.exe -Algorithm SHA256
+```
+
+## Install on macOS
+
+The macOS 0.2.0 build will follow on the
+[releases page](https://github.com/fusabit/disks/releases).
+
+1. Download `Fusabit Disks_0.2.0_aarch64.dmg`.
 2. Open it and drag **Fusabit Disks** to **Applications**.
 3. Open Fusabit Disks from Applications.
 
@@ -84,12 +147,12 @@ macOS remembers this; later launches open normally. You can compare the
 download with the SHA-256 checksum on the releases page first:
 
 ```bash
-shasum -a 256 "Fusabit Disks_0.1.0_aarch64.dmg"
+shasum -a 256 "Fusabit Disks_0.2.0_aarch64.dmg"
 ```
 
 ## Build from source
 
-On an Apple Silicon Mac with:
+**macOS**, on an Apple Silicon Mac with:
 
 - [Rust](https://rustup.rs) 1.80 or newer,
 - [Node.js](https://nodejs.org) 20 or newer with npm,
@@ -109,11 +172,25 @@ tools, builds them for arm64, builds the app and writes the `.dmg` to
 system libraries only, macOS 13 or newer, and an app that finds every tool
 inside itself.
 
+**Windows**, on Windows 10 or 11 x64 with Rust (MSVC toolchain, with the
+Visual Studio Build Tools), Node.js 20 or newer and Git for Windows:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\windows\build-windows.ps1
+```
+
+It builds the file-system tools from pinned, checksummed sources
+(downloading the llvm-mingw compiler once), the helper and the app, writes
+the setup to `target\release\bundle\nsis\`, checks that everything
+imports only Windows' own DLLs and finds its tools, and prints the setup's
+SHA-256. It needs no administrator rights and installs nothing.
+
 For development, `npm run tauri dev` in `app/` runs the app from the
 source tree. Unit tests: `cargo test --workspace`. Tests that change disks
-run only on disk images that `scripts/make-test-disk.sh` creates (see the
-`scripts/test-*.sh` scripts); set `FUSABIT_IMAGES_ONLY=1` to make the app
-refuse every write to anything that is not a disk image.
+run only on disk images (`scripts/make-test-disk.sh` on macOS,
+`scripts/windows/make-test-vhd.ps1` on Windows); set
+`FUSABIT_IMAGES_ONLY=1` to make the app refuse every write to anything
+that is not a disk image.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for how the code is organised.
 
@@ -121,8 +198,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for how the code is organised.
 
 | Platform | Status |
 |---|---|
-| macOS 13+ on Apple Silicon | 0.1.0 preview |
-| Windows | In development: lists disks and partitions (read-only) |
+| macOS 13+ on Apple Silicon | 0.2.0 preview (build follows; 0.1.0 before) |
+| Windows 10/11 x64 | 0.2.0 preview |
 | Linux (.deb for Ubuntu and Debian) | Planned |
 
 ## Licence
@@ -131,11 +208,12 @@ Fusabit Disks is free software, released under the
 [GNU General Public License v3.0](LICENSE).
 
 The bundled file-system tools (e2fsprogs, ntfs-3g's ntfsprogs, fatresize
-with GNU parted) are separate programs under their own licences, with the
+with GNU parted, and on Windows Apple's HFS+ tools) are separate programs under their own licences, with the
 changes we made to them; the fonts and libraries compiled into the app
 are listed with their licences too. See
 [third-party/NOTICES.md](third-party/NOTICES.md). The same notices are inside
-the app, in `Fusabit Disks.app/Contents/Resources/`.
+the app: in `Fusabit Disks.app/Contents/Resources/` on macOS, in the
+install folder's `third-party\` on Windows.
 
 ## About
 

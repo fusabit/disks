@@ -1,74 +1,109 @@
-# Fusabit Disks 0.1.0 — public preview
+# Fusabit Disks 0.2.0 — public preview
 
-The first public release of Fusabit Disks, a visual partition editor for
-external disks on Apple Silicon Macs (macOS 13 Ventura or newer).
+The first release for **Windows 10 and 11 (x64)**, and everything that is
+new since 0.1.0 on both platforms. Version 0.2.0 means the same code on
+Windows and macOS. This release carries the Windows setup; **the macOS
+0.2.0 build will follow** on the same release page.
 
 > **Back up your data first.** This is a preview. Before you apply a
 > change to a disk, copy everything you care about on it somewhere else.
 
-## Features
+## New: Fusabit Disks for Windows
 
-- **Disk map.** Every disk as a bar of its partitions, coloured by file
-  system, with size, space in use and mount state. A details panel shows
-  the file system, size, free space, mount point and what it suits best.
-- **Create and delete partitions** anywhere in free space, on GPT and MBR
-  disks (up to four primary partitions on MBR).
-- **Format** as APFS, HFS+, exFAT, FAT32, FAT16, NTFS, ext4, ext3 or ext2.
-- **Resize** APFS, HFS+, NTFS, ext2/3/4, FAT16 and FAT32: drag a
-  partition's edge on the map, or type a size. Each file system's smallest
-  and largest size is shown and checked live.
-- **Move** HFS+, NTFS, ext2/3/4, FAT16/32 and exFAT partitions. Only the
-  blocks the file system uses are copied; every block is read back and
-  compared, then the whole copy is checked again.
-- **Resume an interrupted move.** If the disk is disconnected during a
-  move, its progress is kept on the Mac; connect the disk again and the
-  move finishes where it stopped.
-- **"Recreate empty"** for partitions without files: an instant new
-  partition in the chosen place instead of a move.
-- **Rename** partitions (all nine file systems), with each file system's
-  naming rules checked as you type.
-- **New partition table**: a completely empty GPT or MBR.
-- **Check for errors** and **queue a repair**; **mount**, **unmount** and
-  **eject**.
-- **Operation queue** with Undo and Discard. Changes that cancel each other
-  out are dropped. **Apply** shows every change in plain words, an
-  estimated time and the exact commands, and asks once.
-- **Safe by design.** The startup disk, internal disks and disks with a
-  mounted system volume are locked. Every step is planned again against
-  the disk as it is now before it runs and verified after it; the run stops
-  at the first problem and the report says exactly what was changed.
-  Partitions in use by an app are never unmounted by force. "Stop after
-  this step" is always available.
-- **No extra installs.** ext2/3/4, NTFS and FAT tools (e2fsprogs, ntfs-3g's
-  ntfsprogs, fatresize) are built into the app. No macFUSE, no kernel or
-  system extension, no Homebrew.
-- Dark and light themes (or follow the system), the same look everywhere.
+The same app as on the Mac: the same look, disk map, themes, operation
+queue, Apply dialog and safety checks.
+
+- **Install** with one setup `.exe`, per user, without administrator
+  rights. The WebView2 runtime is installed by the setup if it is missing.
+- **Partitions are locked, not whole disks.** The partition Windows runs
+  from, the EFI System, Microsoft Reserved and recovery partitions on its
+  disk, the partition Windows was started from and any volume with a page,
+  swap or hibernation file can't be changed, and nothing may overlap them.
+  Every other partition, on internal and external disks, can be changed.
+  A disk with a locked partition never gets a new partition table.
+- **Create and format** NTFS, exFAT, FAT32, FAT16, HFS+, ext4, ext3 and
+  ext2. FAT32 over 32 GB (up to 2 TiB) with our own formatter, since
+  Windows' own tools refuse it.
+- **Resize** NTFS, ext2/3/4, FAT16 and FAT32 (bundled fatresize).
+- **Move** NTFS, ext2/3/4, FAT16/32, and HFS+ and exFAT at their size,
+  copying only the blocks in use, verified and resumable after an
+  interruption. **Recreate empty** for partitions without files.
+- **Rename** NTFS, exFAT, FAT and ext2/3/4; **check for errors** and
+  **repair** NTFS, exFAT, FAT, ext2/3/4 and HFS+; check the partition
+  table; **mount, unmount and eject** (USB disks and VHDs).
+- **New partition table** (empty GPT or MBR). Every partition entry is
+  written by our own table writer, exactly where the preview shows it.
+- **One UAC prompt per Apply.** A small helper does the work and checks
+  everything again for itself. During Apply the changed disk's volumes
+  lose their drive letters and Explorer opens nothing half made; they get
+  their letters back at the end, also after a crash.
+- **USB sticks and SD cards** handled carefully: checks run on a volume
+  nothing else has open, no temporary drive letters during Apply, the
+  device's write cache flushed during moves.
+- Apps holding files open on a partition are named; nothing is ever
+  unmounted by force.
+- A menu bar inside the window, with Ctrl shortcuts; automatic refresh
+  when disks or volumes change.
+- Bundled tools: e2fsprogs, fatresize with GNU parted, and Apple's HFS+
+  tools (newfs_hfs, fsck_hfs), built from pinned, checksummed sources.
+
+## New on both platforms
+
+- **Partitions fill free space exactly.** A new, grown or moved partition
+  can end exactly where the next one starts, or at the disk's last usable
+  sector; no MiB is left free there any more.
+- **FAT16's largest size is exact**: 2,147,401,728 bytes (65,524 clusters
+  of 32 KiB). A larger "FAT16" was read as FAT32 by every system.
+- **Shrinking is safer.** The table writer refuses to make a partition
+  entry smaller than the file system in it, so a file system is always
+  shrunk first.
+- **Clearer Apply dialog.** Errors and notes are plain sentences; the
+  full tool output is under "Show details". Long texts wrap.
 
 ## Known limitations
 
-- **Unsigned.** The app is not signed or notarized by Apple. macOS blocks
-  it the first time; allow it in **System Settings → Privacy & Security →
-  Open Anyway** (see the README).
-- **No Touch ID for Apply yet.** Changes to a physical disk ask for an
-  administrator password through the standard macOS prompt (macOS may
-  offer Touch ID there on some Macs). Touch ID everywhere comes with a
-  signed helper in a later release.
-- **exFAT can't be resized.** No tool can resize exFAT; exFAT partitions
-  can be moved at their current size, or recreated empty.
-- **Small FAT32 partitions made by macOS can only be moved.** macOS formats
-  FAT32 below about 270 MB with 512-byte clusters, which fatresize can't
-  resize. Partitions Fusabit Disks creates can always be resized later.
-- **APFS containers can be resized, not moved.** MBR logical partitions
-  can't be moved either.
+### Windows
+
+- **Not code-signed.** SmartScreen warns on first start: click **More
+  info**, then **Run anyway** (see the README).
+- **x64 only.** No Windows on Arm build yet.
+- **APFS** partitions are shown and can be deleted, nothing else.
+- **HFS+** can be created, formatted, checked, repaired and moved, but
+  not resized or renamed.
+- **No partition table repair**; partition repair runs chkdsk (NTFS, FAT,
+  exFAT), e2fsck or fsck_hfs.
+- ext2/3/4 and HFS+ partitions get no drive letter: Windows can't open
+  them in Explorer.
+- Changing a disk turns Windows' automount off while Apply runs; it is
+  turned on again at the end (and by the next run after a crash).
+
+### macOS
+
+- **The 0.2.0 build is not in this release yet**; it will follow.
+- **Unsigned.** macOS blocks it the first time; allow it in **System
+  Settings → Privacy & Security → Open Anyway**.
+- **No Touch ID for Apply yet**: changes to a physical disk ask for an
+  administrator password (macOS may offer Touch ID there on some Macs).
 - **External disks only.** Internal disks are shown but locked.
-- **macOS can't mount ext2/3/4**: those partitions are created, resized and
-  checked, but not opened in Finder.
+- **APFS containers** can be resized, not moved. **macOS can't mount
+  ext2/3/4.**
+- **Apple Silicon only.** No Intel build.
+
+### Both
+
+- **exFAT can't be resized** (no tool can); it moves at its size or is
+  recreated empty.
+- **Small FAT32 partitions with 512-byte clusters** (made by macOS below
+  about 270 MB, or by other tools) can only be moved. Partitions Fusabit
+  Disks creates can always be resized later.
+- **MBR logical partitions** can't be moved.
 - **Tested mainly on USB sticks and disk images.** Large hard disks, SSDs
   in enclosures, hubs and docks have seen less testing. Connect the disk
-  directly to the Mac for resizes and moves.
-- **Apple Silicon only.** No Intel build; Windows and Linux versions are
-  planned.
+  directly to the computer for resizes and moves.
+- Linux is planned.
 
-## Checksum
+## Download
 
-`Fusabit Disks_0.1.0_aarch64.dmg` — SHA-256 on the release page.
+- Windows: `Fusabit.Disks_0.2.0_x64-setup.exe` — SHA-256 at the top of
+  the release page.
+- macOS: `Fusabit Disks_0.2.0_aarch64.dmg` — follows.
