@@ -150,11 +150,13 @@ if ($rv -match "build $head\)") {
     Write-Host "  FAIL  the reader was not built from $head ($rv)" -ForegroundColor Red
     $failed = $true
 }
-$null = & $Reader 2>&1
-if ($LASTEXITCODE -eq 1) {
+$readerErr = Join-Path ([IO.Path]::GetTempPath()) ("fusabit-reader-check-" + [guid]::NewGuid() + ".txt")
+$p = Start-Process -FilePath $Reader -NoNewWindow -Wait -PassThru -RedirectStandardError $readerErr
+Remove-Item -LiteralPath $readerErr -ErrorAction SilentlyContinue
+if ($p.ExitCode -eq 1) {
     Write-Host "  ok    fusabit-reader runs only as a service (exit 1 outside it)" -ForegroundColor Green
 } else {
-    Write-Host "  FAIL  fusabit-reader outside the service manager: exit $LASTEXITCODE" -ForegroundColor Red
+    Write-Host "  FAIL  fusabit-reader outside the service manager: exit $($p.ExitCode)" -ForegroundColor Red
     $failed = $true
 }
 
