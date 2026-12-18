@@ -28,8 +28,8 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER,
+    GetTokenInformation, TokenOwner, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_OWNER,
+    TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::Threading::{
@@ -84,7 +84,14 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 /// This user's SID as text (`S-1-5-21-…`).
-fn user_sid() -> Result<String, String> {
+/// The SID that owns what this process creates (the token's default
+/// owner): the user, or, when the app runs elevated, the Administrators
+/// group. The request folder grants it, and the helper requires the
+/// folder's owner, SYSTEM and Administrators only, with the request owned
+/// by the folder's owner; with the user's SID an elevated app's folder
+/// (owned by Administrators) let "someone else" in and the helper refused
+/// it (exit 64).
+fn owner_sid() -> Result<String, String> {
     // SAFETY: our own token, queried into our own buffer, closed here.
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
@@ -95,7 +102,7 @@ fn user_sid() -> Result<String, String> {
         let mut len = 0u32;
         let ok = GetTokenInformation(
             token,
-            TokenUser,
+            TokenOwner,
             buf.as_mut_ptr() as *mut c_void,
             (buf.len() * 8) as u32,
             &mut len,
@@ -104,9 +111,9 @@ fn user_sid() -> Result<String, String> {
         if !ok {
             return Err("could not read this user's identity".into());
         }
-        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let owner = &*(buf.as_ptr() as *const TOKEN_OWNER);
         let mut s: windows_sys::core::PWSTR = std::ptr::null_mut();
-        if ConvertSidToStringSidW(user.User.Sid, &mut s) == 0 {
+        if ConvertSidToStringSidW(owner.Owner, &mut s) == 0 {
             return Err("could not read this user's identity".into());
         }
         let mut n = 0;
@@ -163,11 +170,10 @@ impl WorkDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = base.join(format!("apply-{}-{nanos}", std::process::id()));
-        // Protected (not inherited): only this user, SYSTEM, Administrators.
-        let sddl = format!(
-            "D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
-            user_sid()?
-        );
+        // Protected (not inherited): only its owner (this user, or
+        // Administrators when elevated), SYSTEM, Administrators.
+        let owner = owner_sid()?;
+        let sddl = format!("O:{owner}D:P(A;OICI;FA;;;{owner})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
         let sddl_w = wide(std::ffi::OsStr::new(&sddl));
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: a valid wide string; the descriptor is allocated for us

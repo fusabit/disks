@@ -22,5 +22,13 @@ fn main() {
         let args: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(fusabit_disks_lib::scan_cli(&args));
     }
+    // `--ask-reader <disk number> [start]` (Windows): asks the reader
+    // service about that disk's partitions, prints its raw answers and
+    // whether the app uses them. Reads only.
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("--ask-reader") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(fusabit_disks_lib::ask_reader_cli(&args));
+    }
     fusabit_disks_lib::run()
 }

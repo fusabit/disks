@@ -27,4 +27,4 @@ mod windows;
 #[cfg(not(windows))]
 pub use macos::{run, self_check};
 #[cfg(windows)]
-pub use windows::{run, scan_cli, self_check, window_test};
+pub use windows::{ask_reader_cli, run, scan_cli, self_check, window_test};

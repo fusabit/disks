@@ -161,3 +161,39 @@ fn answers_are_plain_json_with_no_other_fields() {
     )
     .is_err());
 }
+
+#[test]
+fn the_app_asks_for_no_more_than_the_pipe_grants_users() {
+    let users = PIPE_SDDL
+        .split('(')
+        .find(|ace| ace.starts_with("A;") && ace.ends_with(";;;IU)"))
+        .and_then(|ace| ace.split(';').nth(2))
+        .and_then(|m| u32::from_str_radix(m.trim_start_matches("0x"), 16).ok())
+        .expect("an allow entry for interactive users");
+    assert_eq!(
+        CLIENT_ACCESS & !users,
+        0,
+        "{CLIENT_ACCESS:#x} vs {users:#x}"
+    );
+    // Read data, write data, read attributes, synchronize: no generic
+    // rights (GENERIC_READ | GENERIC_WRITE was refused by Windows).
+    assert_eq!(CLIENT_ACCESS, 0x1 | 0x2 | 0x80 | 0x0010_0000);
+}
+
+#[test]
+fn every_rejected_answer_says_why() {
+    let head = tests_support::ext_head("linux", 0x40, 1000, 10);
+    let p = tests_support::unknown(1 << 30);
+    let why = |a: &ReadAnswer| answer_verdict(&p, a).unwrap_err();
+    assert!(why(&ReadAnswer::found(identify(&head), 1 << 29)).contains("536870912 bytes"));
+    assert!(why(&ReadAnswer::refused("no partition starts there"))
+        .contains("refused: no partition starts there"));
+    assert!(why(&ReadAnswer::found(identify(&[0u8; 4096]), 1 << 30)).contains("no file system"));
+    let mut a = ReadAnswer::found(identify(&head), 1 << 30);
+    a.version = 2;
+    assert!(why(&a).contains("version 2"));
+    assert_eq!(
+        answer_verdict(&p, &ReadAnswer::found(identify(&head), 1 << 30)),
+        Ok(FsKind::Ext4)
+    );
+}

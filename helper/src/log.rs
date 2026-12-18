@@ -94,7 +94,7 @@ impl Log {
 }
 
 /// "2026-12-06 14:03:59Z", from the system clock (no time-zone data).
-fn now_utc() -> String {
+pub fn now_utc() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs()) as i64;

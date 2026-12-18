@@ -190,6 +190,19 @@ pub fn scan_cli(args: &[String]) -> i32 {
     }
 }
 
+/// `fusabit-disks.exe --ask-reader <disk number> [start]`: asks the
+/// reader service about that disk's partitions and prints its raw
+/// answers (`reader_client::ask_cli`). Reads only.
+pub fn ask_reader_cli(args: &[String]) -> i32 {
+    match fusabit_platform::windows::discover() {
+        Ok(inv) => crate::reader_client::ask_cli(&inv, args),
+        Err(e) => {
+            eprintln!("scan: {e}");
+            1
+        }
+    }
+}
+
 /// What the helper read as administrator (APFS and HFS+ names and space
 /// in use: only the device tells, and only an administrator can open
 /// it), per disk, put into every later scan while the partitions keep

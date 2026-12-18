@@ -30,6 +30,14 @@ pub const PIPE_NAME: &str = r"\\.\pipe\FusabitDisks.Reader";
 /// first. Protected (`P`): nothing inherited.
 pub const PIPE_SDDL: &str = "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;0x120083;;;IU)";
 
+/// The access the app asks for when it opens the pipe: read data, write
+/// data, read attributes, synchronize; no more than [`PIPE_SDDL`] grants
+/// users. `GENERIC_READ | GENERIC_WRITE` also asks for `FILE_APPEND_DATA`,
+/// `FILE_WRITE_EA`, `FILE_READ_EA` and `FILE_WRITE_ATTRIBUTES`, so Windows
+/// refused every connection (access denied) and every partition stayed
+/// "Unknown".
+pub const CLIENT_ACCESS: u32 = 0x0010_0083;
+
 /// The longest request line the service reads (newline included).
 pub const MAX_REQUEST_BYTES: usize = 64;
 
@@ -162,24 +170,48 @@ fn clean_label(s: &str) -> String {
         .collect()
 }
 
-/// Puts an answer into the scanned partition it was asked for, only when
-/// it is about that partition as scanned (same size), names a file system
-/// core knows (never "Unknown" or "Unallocated", nothing for a partition
-/// that is not [`crate::identify::needs_reading`]), and is not a refusal.
-/// Returns whether anything changed.
-pub fn apply_answer(p: &mut Partition, a: &ReadAnswer) -> bool {
-    if a.version != VERSION || a.error.is_some() || a.size != p.size {
-        return false;
+/// Whether an answer may fill in the scanned partition it was asked for:
+/// only when it is about that partition as scanned (same size), names a
+/// file system core knows (never "Unknown" or "Unallocated"; nothing for a
+/// partition that is not [`crate::identify::needs_reading`]), and is not a
+/// refusal. `Err`: why it is not used, in words for the app's reader log.
+pub fn answer_verdict(p: &Partition, a: &ReadAnswer) -> Result<FsKind, String> {
+    if a.version != VERSION {
+        return Err(format!(
+            "the answer is protocol version {}, not {VERSION}",
+            a.version
+        ));
+    }
+    if let Some(e) = &a.error {
+        return Err(format!("the service refused: {e}"));
+    }
+    if a.size != p.size {
+        return Err(format!(
+            "the service's partition table gives {} bytes, the scan {} bytes",
+            a.size, p.size
+        ));
     }
     if !crate::identify::needs_reading(p) {
-        return false;
+        return Err("the partition needs no reading (Windows reads it, or it is locked)".into());
     }
-    let Some(fs) = a.fs.as_deref().and_then(FsKind::from_key) else {
-        return false;
+    let fs = match a.fs.as_deref() {
+        None => return Err("the service recognised no file system there".into()),
+        Some(key) => {
+            FsKind::from_key(key).ok_or_else(|| format!("unknown file system \"{key}\""))?
+        }
     };
     if matches!(fs, FsKind::Unknown | FsKind::Unallocated) {
-        return false;
+        return Err(format!("the service answered \"{}\"", fs.key()));
     }
+    Ok(fs)
+}
+
+/// Puts an answer into the scanned partition it was asked for when
+/// [`answer_verdict`] allows it. Returns whether anything changed.
+pub fn apply_answer(p: &mut Partition, a: &ReadAnswer) -> bool {
+    let Ok(fs) = answer_verdict(p, a) else {
+        return false;
+    };
     crate::identify::apply(
         p,
         Found {

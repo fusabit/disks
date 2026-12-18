@@ -223,12 +223,12 @@ function Test-FreshStart([long]$At, [string]$Name) {
         if ($svc.Status -ne 'Running') { Start-Service -Name $ReaderService }
         $s = Invoke-AppScan
         $p = ScanPart $s $At
-        Expect ($p -and $p.fs.key -eq 'ext4' -and $p.displayName -eq $Name -and -not $s.readerNote) "service running: ext4 named $Name, no note ($(Describe-ScanPart $p))"
+        Expect ($p -and $p.fs.key -eq 'ext4' -and $p.displayName -eq $Name -and -not $s.readerNote) "service running: ext4 named $Name, no note ($(Describe-ScanPart $p); $($s.readerNote))"
 
         Stop-Service -Name $ReaderService -Force
         $s = Invoke-AppScan
         $p = ScanPart $s $At
-        Expect ($p -and $p.fs.key -eq 'ext4' -and -not $s.readerNote) "service stopped: the app starts it and reads ext4 ($(Describe-ScanPart $p))"
+        Expect ($p -and $p.fs.key -eq 'ext4' -and -not $s.readerNote) "service stopped: the app starts it and reads ext4 ($(Describe-ScanPart $p); $($s.readerNote))"
         Expect ((Get-Service -Name $ReaderService).Status -eq 'Running') "the service runs again (started on demand)"
 
         Set-Service -Name $ReaderService -StartupType Disabled

@@ -50,7 +50,8 @@ change. Code: `reader/src/main.rs`, `reader/src/service.rs`,
   denied, interactive users get only read/write data, read attributes,
   read control and synchronize. Not `GENERIC_WRITE`, which includes
   `FILE_CREATE_PIPE_INSTANCE`: no user can add an instance of the pipe
-  (unit test checks the mask).
+  (unit test checks the mask). The app asks for exactly
+  `core::reader::CLIENT_ACCESS` (0x100083), a subset of that (unit test).
 - [x] `PIPE_REJECT_REMOTE_CLIENTS`: no remote clients even if the DACL
   allowed them.
 - [x] `FILE_FLAG_FIRST_PIPE_INSTANCE` and one instance kept open for the
