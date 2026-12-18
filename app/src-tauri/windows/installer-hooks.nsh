@@ -25,12 +25,67 @@
 !define FUSABIT_READER "FusabitDisksReader"
 !define FUSABIT_READER_SD "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)"
 
-; Before files are copied: a running reader keeps its .exe open.
+;   - A per-user install (0.2.0 was per user, in %LOCALAPPDATA%) is
+;     removed first by its own uninstaller, so there are never two copies.
+
+!define FUSABIT_UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Fusabit Disks"
+!define FUSABIT_MANUKEY "Software\FUSA Management"
+!define FUSABIT_MANUPRODUCTKEY "Software\FUSA Management\Fusabit Disks"
+
+; Before files are copied: a per-user copy of the app is removed, and a
+; running reader is stopped (it keeps its .exe open).
 !macro NSIS_HOOK_PREINSTALL
   Push $0
+  Push $1
+  Push $2
+  Push $3
+  !insertmacro FUSABIT_REMOVE_PER_USER
   nsExec::ExecToLog '"$SYSDIR\net.exe" stop ${FUSABIT_READER}'
   Pop $0
+  Pop $3
+  Pop $2
+  Pop $1
   Pop $0
+!macroend
+
+; The per-user install of the user running this setup (its uninstall
+; entry in HKCU), if any: its own uninstaller runs silently and in place
+; (`_?=`, so this waits for it), keeping the user's app data (the same
+; folder the per-machine app uses). If the app from there is running, the
+; usual "close it?" question comes first. If anything is left, the setup
+; stops rather than install a second copy.
+!macro FUSABIT_REMOVE_PER_USER
+  ReadRegStr $0 HKCU "${FUSABIT_UNINSTKEY}" "InstallLocation"
+  ; Stored with quotes: "C:\Users\…\AppData\Local\Fusabit Disks".
+  StrCpy $1 $0 1
+  ${If} $1 == '"'
+    StrCpy $0 $0 -1 1
+  ${EndIf}
+  ${If} $0 != ""
+  ${AndIf} $0 != $INSTDIR
+  ${AndIf} ${FileExists} "$0\uninstall.exe"
+    DetailPrint "Removing the earlier per-user installation in $0"
+    !insertmacro CheckIfAppIsRunning "$0\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+    ClearErrors
+    ExecWait '"$0\uninstall.exe" /S _?=$0' $2
+    ${If} ${Errors}
+    ${OrIf} $2 <> 0
+      Abort "The earlier per-user installation of ${PRODUCTNAME} in $0 could not be removed (exit code $2). Uninstall it from Settings > Apps, then run this setup again."
+    ${EndIf}
+    ; In place, the uninstaller can't delete itself or its folder.
+    Delete "$0\uninstall.exe"
+    RMDir "$0"
+    ReadRegStr $3 HKCU "${FUSABIT_UNINSTKEY}" "UninstallString"
+    ${If} $3 != ""
+      Abort "The earlier per-user installation of ${PRODUCTNAME} is still registered. Uninstall it from Settings > Apps, then run this setup again."
+    ${EndIf}
+    ; Its install folder and language, kept by its uninstaller.
+    DeleteRegValue HKCU "${FUSABIT_MANUPRODUCTKEY}" ""
+    DeleteRegValue HKCU "${FUSABIT_MANUPRODUCTKEY}" "Installer Language"
+    DeleteRegKey /ifempty HKCU "${FUSABIT_MANUPRODUCTKEY}"
+    DeleteRegKey /ifempty HKCU "${FUSABIT_MANUKEY}"
+    DetailPrint "The per-user installation was removed"
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL

@@ -1,3 +1,62 @@
+# Fusabit Disks 0.2.1 — preview
+
+A Windows update to 0.2.0. Version 0.2.1 means the same code on Windows
+and macOS; this release carries the Windows setup, and **the macOS 0.2.1
+build will follow** on the same release page.
+
+> **Back up your data first.** This is a preview. Before you apply a
+> change to a disk, copy everything you care about on it somewhere else.
+
+## New on Windows
+
+- **Partitions Windows can't read are recognised at every start.** ext2,
+  ext3, ext4, HFS+ and APFS partitions used to show as "Unknown" after
+  every restart, because the app runs without administrator rights. A
+  small Windows service, **Fusabit Disks Partition Reader**, now tells the
+  app their file system, name and space in use, with no UAC prompt. It
+  only reads: it opens a disk read-only, reads the first 4 KB of the
+  partition it is asked about and writes nothing anywhere. Only users
+  signed in at the computer can ask it, never the network; it runs with
+  a restricted token and one privilege. Details: `reader/SECURITY.md`.
+- **"Identify partition types"** (Disk menu, and a link on an Unknown
+  partition): reads those partitions once with administrator rights (one
+  UAC prompt) when the service is stopped, disabled or missing. The app
+  says so once in a quiet note.
+- **Installed for all users, with one UAC prompt at install time.** The
+  setup installs to `Program Files` and registers the service; it asks
+  for administrator rights once, while installing. Applying a change
+  still asks every time, as before. Uninstalling removes the service.
+- **A per-user 0.2.0 is removed automatically.** 0.2.0 installed for one
+  user (in `%LOCALAPPDATA%`). The 0.2.1 setup finds that copy, runs its
+  own uninstaller (it asks first if the app is open) and then installs,
+  so you never end up with two copies. Your settings are kept.
+
+## Fixes since 0.2.0
+
+- Windows: when the app was started with **Run as administrator**,
+  Apply, Check for errors and Identify failed ("The helper ended without a
+  report (exit code 64)"): the helper refused the app's request folder as
+  not private. It is now made so that the helper accepts it.
+- Windows: the app logs every question to the reader service and why an
+  answer was not used to `%LOCALAPPDATA%\Fusabit Disks\Logs\reader.log`;
+  `fusabit-disks.exe --ask-reader <disk number>` asks the service from
+  the command line, for troubleshooting.
+
+## Known limitations
+
+As in 0.2.0, below. In addition: the 0.2.0 copy is found only when the
+setup runs under the same account that installed it (when Windows asks for
+another account's administrator password, uninstall 0.2.0 from
+**Settings → Apps** first).
+
+## Download
+
+- Windows: `Fusabit.Disks_0.2.1_x64-setup.exe` — SHA-256 at the top of
+  the release page.
+- macOS: `Fusabit Disks_0.2.1_aarch64.dmg` — follows.
+
+---
+
 # Fusabit Disks 0.2.0 — public preview
 
 The first release for **Windows 10 and 11 (x64)**, and everything that is

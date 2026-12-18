@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "fusabit-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "fusabit-disk-io"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fusabit-core",
  "serde",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "fusabit-disks"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fusabit-core",
  "fusabit-disk-io",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "fusabit-helper"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fusabit-core",
  "fusabit-disk-io",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "fusabit-platform"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fusabit-core",
  "plist",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "fusabit-reader"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fusabit-core",
  "fusabit-disk-io",

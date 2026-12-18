@@ -31,7 +31,7 @@ mod service;
 use fusabit_core::identify::identify;
 use fusabit_core::reader::{parse_request, ReadAnswer};
 
-/// "0.2.0 (build 2ae6822abcde)".
+/// "0.2.1 (build 2ae6822abcde)".
 pub const VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " (build ",
