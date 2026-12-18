@@ -153,11 +153,11 @@ fn successive_resizes_and_moves_become_one() {
 }
 
 #[test]
-fn a_merge_that_would_change_the_result_is_not_made() {
+fn a_chain_around_a_new_partition_in_its_freed_space_merges_before_it() {
     let inv = image();
     // Shrink FAT32, put a partition in the space it freed, then grow FAT32
-    // into what is left: dropping the first resize would put the new
-    // partition elsewhere, so the queue stays as it is.
+    // into what is left: one resize to the final size, before the new
+    // partition (which still fits after it).
     let ops = [
         resize("disk5s3", FAT_SIZE - 100 * MIB),
         Operation::CreatePartition {
@@ -171,9 +171,8 @@ fn a_merge_that_would_change_the_result_is_not_made() {
         resize("disk5s3", FAT_SIZE - 90 * MIB),
     ];
     let q = queue(&inv, &ops);
-    assert_eq!(q.ops, ops.to_vec());
-    assert_eq!(q.removed, 0);
-    assert_eq!(q.note, None);
+    assert_eq!(q.ops, vec![ops[2].clone(), ops[1].clone()]);
+    assert_eq!(q.removed, 1);
 }
 
 #[test]
@@ -379,11 +378,12 @@ fn resizes_with_other_changes_between_become_one() {
             resize("disk5s3", FAT_SIZE - 30 * MIB),
         ],
     );
+    // The merged step stays where the first of them was.
     assert_eq!(
         q.ops,
         vec![
-            format("disk5s2", NewFs::Fat32, "OTHER"),
             moved("disk5s3", FAT_SIZE - 30 * MIB, Some(to)),
+            format("disk5s2", NewFs::Fat32, "OTHER"),
         ]
     );
     // Each add counts what it removed: the last one, one earlier change.
@@ -622,13 +622,12 @@ fn drags_that_end_elsewhere_become_one_from_the_original_place() {
 }
 
 #[test]
-fn a_resize_chain_another_partition_depends_on_is_kept_in_order() {
+fn a_chain_around_a_new_partition_where_it_was_merges_before_it() {
     let (s, z) = (STICK_START, STICK_SIZE);
     for (what, inv) in sticks() {
         // The partition moves left, a new one goes where it was, then the
-        // partition moves a little right: merging the two moves would put
-        // the move after the new partition, which needs the space the
-        // first move freed. Everything stays, in order.
+        // partition moves a little right: one move to the final place,
+        // before the new partition, which still fits after it.
         let first = drag(&inv, &[], z, s - 1100 * MIB);
         let create = Operation::CreatePartition {
             disk: "PhysicalDrive3".into(),
@@ -644,8 +643,23 @@ fn a_resize_chain_another_partition_depends_on_is_kept_in_order() {
         let ops: Vec<Operation> = q.ops.iter().cloned().chain([last.clone()]).collect();
         assert!(plan(&inv, &ops, RELEASE).error.is_none(), "{what}");
         let q = add(&inv, &q.ops, last.clone(), RELEASE);
-        assert_eq!(q.ops, vec![first, create, last], "{what}");
-        assert_eq!(q.removed, 0, "{what}");
+        let merged = match (&first, &last) {
+            (
+                Operation::ResizePartition { offset, .. },
+                Operation::ResizePartition {
+                    size, new_start, ..
+                },
+            ) => Operation::ResizePartition {
+                disk: "PhysicalDrive3".into(),
+                partition: STICK_ID.into(),
+                offset: *offset,
+                size: *size,
+                new_start: *new_start,
+            },
+            _ => unreachable!(),
+        };
+        assert_eq!(q.ops, vec![merged, create], "{what}");
+        assert_eq!(q.removed, 1, "{what}");
     }
 }
 
@@ -695,5 +709,201 @@ fn format_rename_and_delete_chains_on_the_stick_still_simplify() {
             vec![del],
             "{what}"
         );
+    }
+}
+
+// ---- Resize/Move chains with another partition's change between them
+
+const P4: &str = "Harddisk3Partition1";
+const P2: &str = "Harddisk3Partition2";
+
+/// A Windows stick: ext4 (about 4.7 GB, not a whole MiB) at 1 MiB, ext2
+/// (238 MB) right after it, free space to the end; limits estimated as
+/// the app has them on a physical disk (or exact).
+fn ext4_ext2(estimated: bool) -> Inventory {
+    let mut d = usb_stick();
+    d.id = "PhysicalDrive3".into();
+    d.device_node = r"\\.\PhysicalDrive3".into();
+    d.scheme = PartitionScheme::Gpt;
+    let mut ext4 = crate::ops::tests::part(P4, MIB, 4480 * MIB + 1536, FsKind::Ext4, "big");
+    ext4.free_space = Some(2400 * MIB);
+    let mut ext2 =
+        crate::ops::tests::part(P2, MIB + 4480 * MIB + MIB, 227 * MIB, FsKind::Ext2, "small");
+    ext2.free_space = Some(150 * MIB);
+    for p in [&mut ext4, &mut ext2] {
+        p.resize_limits = if estimated {
+            crate::probe::estimated_limits(p)
+        } else {
+            Some(ResizeLimits {
+                min: (p.size - p.free_space.unwrap()) + 50 * MIB,
+                max: p.size,
+                ..Default::default()
+            })
+        };
+    }
+    d.partitions = vec![ext4, ext2];
+    d.protection = crate::assess(&d);
+    inv(vec![d])
+}
+
+fn rs(p: &str, offset: u64, size: u64, start: Option<u64>) -> Operation {
+    Operation::ResizePartition {
+        disk: "PhysicalDrive3".into(),
+        partition: p.into(),
+        offset: Some(offset),
+        size,
+        new_start: start,
+    }
+}
+
+/// Queue each operation as the app does (each must plan first).
+fn queue_all(inv: &Inventory, ops: &[Operation]) -> Simplified {
+    queue(inv, ops)
+}
+
+#[test]
+fn ext4_edits_around_an_ext2_move_into_its_freed_space_become_one_before_it() {
+    for estimated in [false, true] {
+        let inv = ext4_ext2(estimated);
+        let e4 = MIB;
+        let e2 = MIB + 4481 * MIB;
+        // The queue from the report, as the app sends it.
+        let ext2_move = rs(P2, e2, 1526 * MIB, Some(e4 + 3240 * MIB));
+        let ops = [
+            // 1. shrink ext4 from 4.7 GB to 3.2 GB;
+            rs(P4, e4, 3052 * MIB, None),
+            // 2. move ext2 1.3 GB left and grow it to 1.6 GB, into that space;
+            ext2_move.clone(),
+            // 3. grow ext4 from 3.2 GB to 3.4 GB;
+            rs(P4, e4, 3240 * MIB, None),
+            // 4. move ext4 252 MB right and shrink it to 3.1 GB;
+            rs(P4, e4, 2956 * MIB, Some(e4 + 240 * MIB)),
+            // 5. move ext4 252 MB left and grow it to 3.4 GB.
+            rs(P4, e4, 3240 * MIB, Some(e4)),
+        ];
+        let q = queue_all(&inv, &ops);
+        assert_eq!(
+            q.ops,
+            vec![rs(P4, e4, 3240 * MIB, None), ext2_move],
+            "estimated {estimated}"
+        );
+    }
+}
+
+#[test]
+fn edits_on_both_edges_around_a_neighbour_using_the_freed_space_become_one() {
+    for estimated in [false, true] {
+        let inv = ext4_ext2(estimated);
+        let e4 = MIB;
+        let end4 = e4 + 4480 * MIB + 1536;
+        let ext2_move = rs(P2, MIB + 4481 * MIB, 1000 * MIB, Some(e4 + 3400 * MIB));
+        let ops = [
+            // ext4: start edge in by 300 MiB (end kept: a move).
+            rs(P4, e4, end4 - (e4 + 300 * MIB), Some(e4 + 300 * MIB)),
+            // ext4: end edge in, to 3000 MiB.
+            rs(P4, e4, 3000 * MIB, None),
+            // ext2: moves left into the space ext4's end freed, and grows.
+            ext2_move.clone(),
+            // ext4: start edge back out to where it was (end kept).
+            rs(P4, e4, 3300 * MIB, Some(e4)),
+            // ext4: end edge out a little, still clear of ext2.
+            rs(P4, e4, 3350 * MIB, None),
+        ];
+        let q = queue_all(&inv, &ops);
+        assert_eq!(
+            q.ops,
+            vec![rs(P4, e4, 3350 * MIB, None), ext2_move],
+            "estimated {estimated}"
+        );
+    }
+}
+
+#[test]
+fn a_chain_whose_final_place_needs_a_later_change_merges_after_it() {
+    for estimated in [false, true] {
+        let inv = ext4_ext2(estimated);
+        let e4 = MIB;
+        let e2 = MIB + 4481 * MIB;
+        // ext2 shrinks, ext2... instead: ext4 is deleted-free test: ext2
+        // grows left only after ext4 shrank; then ext2 itself shrinks back
+        // and moves: its first and last steps can't both go first, since
+        // the ext4 shrink must happen before ext2's final place exists.
+        let ops = [
+            rs(P2, e2, 200 * MIB, None),
+            rs(P4, e4, 3052 * MIB, None),
+            rs(P2, e2, 200 * MIB, Some(e4 + 3100 * MIB)),
+            rs(P2, e2, 300 * MIB, Some(e4 + 3200 * MIB)),
+        ];
+        let q = queue_all(&inv, &ops);
+        // ext2's three steps become one, after the ext4 shrink it needs.
+        assert_eq!(
+            q.ops,
+            vec![
+                rs(P4, e4, 3052 * MIB, None),
+                rs(P2, e2, 300 * MIB, Some(e4 + 3200 * MIB))
+            ],
+            "estimated {estimated}"
+        );
+    }
+}
+
+#[test]
+fn dragged_back_where_it_was_stays_when_a_later_change_uses_the_freed_space() {
+    let inv = ext4_ext2(true);
+    let e4 = MIB;
+    let e2 = MIB + 4481 * MIB;
+    // ext4 shrinks, ext2 moves into the space, ext4 can't go back: the
+    // planner refuses the overlap, so the shrink stays with the move.
+    let ops = [
+        rs(P4, e4, 3052 * MIB, None),
+        rs(P2, e2, 227 * MIB, Some(e4 + 3100 * MIB)),
+    ];
+    let q = queue_all(&inv, &ops);
+    assert_eq!(q.ops, ops.to_vec());
+    let back = [ops.to_vec(), vec![rs(P4, e4, 4480 * MIB + 1536, None)]].concat();
+    assert!(plan(&inv, &back, RELEASE).error.is_some());
+}
+
+/// [`ext4_ext2`] with an exFAT (100 MiB) right after ext2.
+fn ext4_ext2_exfat(estimated: bool) -> Inventory {
+    let mut inv = ext4_ext2(estimated);
+    let d = &mut inv.disks[0];
+    let f = crate::ops::tests::part(
+        "Harddisk3Partition3",
+        4709 * MIB,
+        100 * MIB,
+        FsKind::Exfat,
+        "F",
+    );
+    d.partitions.push(f);
+    d.protection = crate::assess(d);
+    inv
+}
+
+#[test]
+fn a_chain_that_fits_neither_before_nor_after_the_changes_between_stays_separate() {
+    for estimated in [false, true] {
+        let inv = ext4_ext2_exfat(estimated);
+        let (e4, e2) = (MIB, 4482 * MIB);
+        let ops = [
+            // ext2 shrinks, freeing the space before the exFAT.
+            rs(P2, e2, 165 * MIB, None),
+            // ext4 shrinks, freeing the space before ext2.
+            rs(P4, e4, 3052 * MIB, None),
+            // The exFAT moves left into what ext2 freed.
+            rs(
+                "Harddisk3Partition3",
+                4709 * MIB,
+                100 * MIB,
+                Some(4650 * MIB),
+            ),
+            // ext2 moves left into what ext4 freed.
+            rs(P2, e2, 165 * MIB, Some(3100 * MIB)),
+        ];
+        // Merged first, ext2 would move before ext4 freed that space;
+        // merged last, the exFAT would move into ext2's full size.
+        let q = queue_all(&inv, &ops);
+        assert_eq!(q.ops, ops.to_vec(), "estimated {estimated}");
+        assert_eq!(q.removed, 0, "estimated {estimated}");
     }
 }

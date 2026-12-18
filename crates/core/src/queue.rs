@@ -11,7 +11,10 @@
 //!   now to where it ends up (none at all if it ends up where it was),
 //!   with exact and with estimated limits alike: where it ends up is where
 //!   the longer queue's preview puts it (sizes as planned, e.g. NTFS on
-//!   Windows in whole MiB), not the last request's raw numbers;
+//!   Windows in whole MiB), not the last request's raw numbers. The merged
+//!   step goes where the first of them was (else where the last was), and
+//!   changes of other partitions between them (one moving into space this
+//!   one freed) stay, in order, as long as the result is the same;
 //! - a partition created and then deleted before Apply leaves the queue.
 //!
 //! The rules apply to the whole queue, whatever order the changes were
@@ -132,6 +135,7 @@ fn candidates(
     inv: &Inventory,
     ops: &[Operation],
     current: &Plan,
+    policy: Policy,
 ) -> Vec<(Kind, String, Vec<Operation>)> {
     let mut out = Vec::new();
     let without = |drop: &[usize]| -> Vec<Operation> {
@@ -189,19 +193,27 @@ fn candidates(
             out.push((kind, disk.to_string(), without(&drop)));
         }
     }
-    // Successive resizes/moves of one partition: one, at the place of the
-    // last, from where it is now to where the queue's preview puts it.
-    for (j, op) in ops.iter().enumerate() {
-        let Operation::ResizePartition {
-            disk,
-            partition,
-            offset,
-            size,
-            ..
+    // Successive resizes/moves of one partition: one step from where it
+    // is before the first of them to where the queue's preview has it
+    // after the last, at the first one's place (the other changes between
+    // them then see its final place), else at the last one's. Every run of
+    // its steps is tried, the longest first, so changes of other
+    // partitions between them (one moving into space this one freed)
+    // never stop the rest from merging. Each candidate is checked by
+    // `simplify`: it must plan and give exactly the same result.
+    let mut chains: Vec<(String, String)> = Vec::new();
+    for op in ops {
+        if let Operation::ResizePartition {
+            disk, partition, ..
         } = op
-        else {
-            continue;
-        };
+        {
+            let key = (disk.clone(), partition.clone());
+            if !chains.contains(&key) {
+                chains.push(key);
+            }
+        }
+    }
+    for (disk, partition) in chains {
         let same: Vec<usize> = ops
             .iter()
             .enumerate()
@@ -212,63 +224,68 @@ fn candidates(
             })
             .map(|(i, _)| i)
             .collect();
-        // Only from the last one, once.
-        if same.len() < 2 || same.last() != Some(&j) {
+        if same.len() < 2 {
             continue;
         }
-        let Some(original) = inv
-            .disks
-            .iter()
-            .find(|d| &d.id == disk)
-            .and_then(|d| d.partitions.iter().find(|p| &p.id == partition))
-        else {
-            continue;
-        };
-        // Where it ends up: as the whole queue's preview has it (the sizes
-        // the plan really gives, e.g. rounded to whole MiB); without a
-        // preview, the last start any of them set (a resize without one
-        // keeps the start the earlier ones gave it) and the last size.
-        let previewed = current
-            .previews
-            .iter()
-            .filter(|_| current.error.is_none())
-            .find(|pv| &pv.disk == disk)
-            .and_then(|pv| {
-                pv.regions.iter().find(|r| {
-                    matches!(&r.content, RegionContent::Existing { partition: p } if p == partition)
-                })
-            })
-            .map(|r| (r.offset, r.size));
-        let (end_start, end_size) = previewed.unwrap_or_else(|| {
-            let start = same
+        // Where the partition is after the first `n` operations.
+        let place_at = |n: usize| -> Option<(u64, u64)> {
+            let p = if n == ops.len() {
+                current.clone()
+            } else {
+                plan(inv, &ops[..n], policy)
+            };
+            if p.error.is_some() {
+                return None;
+            }
+            p.previews
                 .iter()
-                .rev()
-                .find_map(|&i| match &ops[i] {
-                    Operation::ResizePartition { new_start, .. } => *new_start,
-                    _ => None,
+                .find(|pv| pv.disk == disk)?
+                .regions
+                .iter()
+                .find(|r| {
+                    matches!(&r.content, RegionContent::Existing { partition: q } if *q == partition)
                 })
-                .or(original.offset)
-                .unwrap_or_default();
-            (start, *size)
-        });
-        let start = Some(end_start).filter(|s| Some(*s) != original.offset);
-        let merged =
-            (start.is_some() || end_size != original.size).then(|| Operation::ResizePartition {
-                disk: disk.clone(),
-                partition: partition.clone(),
-                offset: *offset,
-                size: end_size,
-                new_start: start,
-            });
-        let mut next = Vec::new();
-        for (i, o) in ops.iter().enumerate() {
-            if i == j {
-                next.extend(merged.clone());
-            } else if !same.contains(&i) {
-                next.push(o.clone());
+                .map(|r| (r.offset, r.size))
+        };
+        // Before each of its steps and after each: planned once.
+        let before: Vec<Option<(u64, u64)>> = same.iter().map(|&i| place_at(i)).collect();
+        let after: Vec<Option<(u64, u64)>> = same.iter().map(|&i| place_at(i + 1)).collect();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for a in 0..same.len() {
+            for b in a + 1..same.len() {
+                runs.push((a, b));
             }
         }
-        out.push((Kind::Checked, disk.clone(), next));
+        runs.sort_by_key(|&(a, b)| (std::cmp::Reverse(b - a), a));
+        for (a, b) in runs {
+            let (first, last) = (same[a], same[b]);
+            let (Some(before), Some(after)) = (before[a], after[b]) else {
+                continue;
+            };
+            let offset = match &ops[first] {
+                Operation::ResizePartition { offset, .. } => *offset,
+                _ => None,
+            };
+            let merged = (after != before).then(|| Operation::ResizePartition {
+                disk: disk.clone(),
+                partition: partition.clone(),
+                offset,
+                size: after.1,
+                new_start: (after.0 != before.0).then_some(after.0),
+            });
+            let run = &same[a..=b];
+            for at in [first, last] {
+                let mut next = Vec::new();
+                for (i, o) in ops.iter().enumerate() {
+                    if i == at {
+                        next.extend(merged.clone());
+                    } else if !run.contains(&i) {
+                        next.push(o.clone());
+                    }
+                }
+                out.push((Kind::Checked, disk.clone(), next));
+            }
+        }
     }
     out
 }
@@ -281,7 +298,7 @@ pub fn simplify(inv: &Inventory, ops: &[Operation], policy: Policy) -> Vec<Opera
     // Each accepted rule removes at least one operation, so this ends.
     'again: loop {
         let current = plan(inv, &ops, policy);
-        for (kind, disk, next) in candidates(inv, &ops, &current) {
+        for (kind, disk, next) in candidates(inv, &ops, &current, policy) {
             let after_plan = plan(inv, &next, policy);
             let Some(after) = outcome(&after_plan, &disk, None) else {
                 continue;
