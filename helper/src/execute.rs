@@ -963,6 +963,7 @@ fn run_commands(
             }
         });
         crate::log::time(&format!("command: {}", cmd.display()), started);
+        crate::log::io_stats(&cmd.display());
         for (d, h) in holds {
             if *d == id {
                 h.resume();

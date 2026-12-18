@@ -51,6 +51,14 @@ pub fn time(what: &str, since: Instant) {
     note(&format!("time: {what}: {} ms", since.elapsed().as_millis()));
 }
 
+/// The device statistics of the bundled tool `command` just ran
+/// (Windows: writes, their sizes, flushes, time), if it printed them.
+pub fn io_stats(command: &str) {
+    if let Some(stats) = fusabit_disk_io::tool::take_io_stats() {
+        note(&format!("io: {command}: {stats}"));
+    }
+}
+
 /// One line in the log from anywhere in the run.
 pub fn note(text: &str) {
     if let Ok(mut guard) = TIMES.lock() {

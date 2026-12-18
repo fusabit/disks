@@ -149,6 +149,51 @@ function Get-FillCases {
     }
 }
 
+# ---- Timing: ext2 and ext4 grown by 900 MiB (test-apply.ps1 step 15b,
+# test-removable.ps1 step 14b). Uses the calling script's Apply, Part,
+# PartId, CheckOf, $DiskId and $MiB. For each: a new GPT table with one
+# 238 MiB partition at 1 MiB, then one Apply that grows it to 1138 MiB.
+# Prints how long each bundled tool of that Apply took (from the helper's
+# log, "time: command:") and the device layer's write statistics for it
+# ("io:": writes, their sizes, the tool's syncs, device flushes, seconds),
+# to compare builds on the same disk.
+function Test-ExtGrowTiming([string]$Label) {
+    $log = Join-Path $env:ProgramData 'Fusabit Disks\Logs\helper.log'
+    $small = 238 * $MiB
+    $big = $small + 900 * $MiB
+    foreach ($fs in 'ext2', 'ext4') {
+        $ok = Apply "$Label. Timing: new GPT table + $fs, $($small / $MiB) MiB" @(
+            @{ kind = 'newPartitionTable'; disk = $DiskId; scheme = 'gpt' },
+            @{ kind = 'createPartition'; disk = $DiskId; offset = 1 * $MiB; size = $small; fs = $fs; name = "grow$fs" }
+        )
+        if (-not $ok) { continue }
+        $p = Part $MiB
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $ok = Apply "$Label. Timing: grow $fs by 900 MiB to $($big / $MiB) MiB" @(
+            @{ kind = 'resizePartition'; disk = $DiskId; partition = (PartId $p); offset = $MiB; size = $big }
+        )
+        $clock.Stop()
+        $p = Part $MiB
+        Expect ($ok -and $p -and $p.Size -eq $big) "$fs`: grown to $($big / $MiB) MiB ($(if ($p) { $p.Size }))"
+        # This Apply's lines: everything after the helper's last start line.
+        $lines = @(Get-Content -LiteralPath $log -ErrorAction SilentlyContinue)
+        $from = 0
+        for ($i = $lines.Count - 1; $i -ge 0; $i--) { if ($lines[$i] -match '\] start: fusabit-helper') { $from = $i; break } }
+        $tool = '(e2fsck|resize2fs|mke2fs|tune2fs)'
+        Write-Host "        $fs grow, the whole Apply: $([math]::Round($clock.Elapsed.TotalSeconds, 1)) s" -ForegroundColor Cyan
+        foreach ($line in $lines[$from..($lines.Count - 1)]) {
+            if ($line -match "time: command: ($tool [^']*)'[^']*': (\d+) ms") {
+                Write-Host ("        {0,-16} {1,8:N1} s" -f $Matches[1].Trim(), ([double]$Matches[3] / 1000)) -ForegroundColor Cyan
+            } elseif ($line -match "io: ($tool) [^:]*'[^']*': (.*)$") {
+                Write-Host "          $($Matches[1]) io: $($Matches[3])" -ForegroundColor Cyan
+            }
+        }
+        $s = @($lines[$from..($lines.Count - 1)] | Where-Object { $_ -match 'io: resize2fs .* flushes=(\d+)' })
+        Expect ($s.Count -eq 1) "$fs`: the helper logged resize2fs's write statistics"
+        Expect ((CheckOf (Part $MiB)) -eq 'ok') "$fs`: e2fsck -n: clean"
+    }
+}
+
 # A partition's type as Get-FillCases names it.
 function Fill-TypeOf($p) {
     if (-not $p) { return 'missing' }

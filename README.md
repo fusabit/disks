@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <b>Version 0.2.1 — public preview for Windows and macOS.</b> See the <a href="RELEASE_NOTES.md">release notes</a>.
+  <b>Version 0.2.2 — public preview for Windows and macOS.</b> See the <a href="RELEASE_NOTES.md">release notes</a>.
 </p>
 
 ---
@@ -100,7 +100,7 @@ Nothing else needs to be installed.
 
 ## Install on Windows
 
-1. Download `Fusabit.Disks_0.2.1_x64-setup.exe` from the
+1. Download `Fusabit.Disks_0.2.2_x64-setup.exe` from the
    [releases page](https://github.com/fusabit/disks/releases).
 2. Run it and allow it to make changes (one UAC prompt). It installs for
    all users in `C:\Program Files\Fusabit Disks`, adds Fusabit Disks to
@@ -119,21 +119,21 @@ Uninstall**; this also removes the service.
 This preview is not code-signed, so the first time you run the setup
 Windows SmartScreen says "Windows protected your PC" and offers only
 **Don't run**. Click **More info**, check that the app is
-"Fusabit.Disks_0.2.1_x64-setup.exe", then click **Run anyway**.
+"Fusabit.Disks_0.2.2_x64-setup.exe", then click **Run anyway**.
 
 You can compare the download with the SHA-256 checksum on the releases
 page first, in PowerShell:
 
 ```powershell
-Get-FileHash .\Fusabit.Disks_0.2.1_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Fusabit.Disks_0.2.2_x64-setup.exe -Algorithm SHA256
 ```
 
 ## Install on macOS
 
-The macOS 0.2.1 build will follow on the
+The macOS 0.2.2 build will follow on the
 [releases page](https://github.com/fusabit/disks/releases).
 
-1. Download `Fusabit Disks_0.2.1_aarch64.dmg`.
+1. Download `Fusabit Disks_0.2.2_aarch64.dmg`.
 2. Open it and drag **Fusabit Disks** to **Applications**.
 3. Open Fusabit Disks from Applications.
 
@@ -152,7 +152,7 @@ macOS remembers this; later launches open normally. You can compare the
 download with the SHA-256 checksum on the releases page first:
 
 ```bash
-shasum -a 256 "Fusabit Disks_0.2.1_aarch64.dmg"
+shasum -a 256 "Fusabit Disks_0.2.2_aarch64.dmg"
 ```
 
 ## Build from source
@@ -203,8 +203,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for how the code is organised.
 
 | Platform | Status |
 |---|---|
-| macOS 13+ on Apple Silicon | 0.2.1 preview (build follows; 0.1.0 before) |
-| Windows 10/11 x64 | 0.2.1 preview |
+| macOS 13+ on Apple Silicon | 0.2.2 preview (build follows; 0.1.0 before) |
+| Windows 10/11 x64 | 0.2.2 preview |
 | Linux (.deb for Ubuntu and Debian) | Planned |
 
 ## Licence

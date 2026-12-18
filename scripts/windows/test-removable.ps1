@@ -63,6 +63,10 @@ where the free space begins.
      MiB), exactly at the planned start and size, with its type, file
      system and a clean check (FAT16: exactly its largest size,
      65,524 clusters of 32 KiB, and one sector more refused)
+ 14b. timing: a new GPT table with ext2 (then ext4) of 238 MiB, grown
+     by 900 MiB; prints how long e2fsck and resize2fs took and their
+     write statistics (writes, sizes, syncs, device flushes), also in the
+     helper log ("io:" lines), to compare builds on the same stick
  15. new GPT table + exFAT filling the stick (leaves it usable)
  16. eject: the stick is ejected like "Safely remove"; unplug it after
 
@@ -654,6 +658,14 @@ try {
     }
     Assert-Clean 'after filling the stick'
     } catch { Stopped 'step 14' $_ }
+
+    # ------------------------------------------------------------ 14b
+    try {
+    Write-Host ""
+    Write-Host "14b. Timing: ext2 and ext4 grown by 900 MiB (time and write statistics)"
+    Test-ExtGrowTiming '14b'
+    Assert-Clean 'after the timing step'
+    } catch { Stopped 'step 14b' $_ }
 
     # ------------------------------------------------------------ 15
     try {

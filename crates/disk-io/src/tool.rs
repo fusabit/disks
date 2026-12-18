@@ -363,6 +363,8 @@ fn run_windows_bundled(
     let no_config = path.with_file_name("fusabit-built-in-defaults.conf");
     command.env("MKE2FS_CONFIG", &no_config);
     command.env("E2FSCK_CONFIG", &no_config);
+    // The device layer's write statistics, for the log (`take_io_stats`).
+    command.env("FUSABIT_IO_STATS", "1");
     let out = command
         .args(&cmd.args)
         .stdin(Stdio::null())
@@ -372,11 +374,13 @@ fn run_windows_bundled(
         .output()
         .map_err(ToolError::Io)?;
     let code = out.status.code();
+    let (stderr, stats) = split_io_stats(&String::from_utf8_lossy(&out.stderr));
+    set_io_stats(stats);
     let output = ToolOutput {
         success: code.is_some_and(|c| cmd.ok_exit.contains(&c)),
         code,
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        stderr,
     };
     if !output.success && output.text().contains("Device or resource busy") {
         return Err(ToolError::Busy {
@@ -401,6 +405,43 @@ fn run_windows_bundled(
         });
     }
     Ok(output)
+}
+
+/// The last bundled tool's device statistics (Windows), until taken.
+static IO_STATS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn set_io_stats(stats: Option<String>) {
+    if let Ok(mut s) = IO_STATS.lock() {
+        *s = stats;
+    }
+}
+
+/// The device statistics the last bundled tool printed (Windows: its
+/// `fusabit-io:` line without that prefix: requests, sizes, time,
+/// flushes; see `third-party/windows/fusabit-dev.h`), once. `None` for
+/// any other command. The helper writes it to its log.
+pub fn take_io_stats() -> Option<String> {
+    IO_STATS.lock().ok().and_then(|mut s| s.take())
+}
+
+/// A tool's stderr without the device layer's `fusabit-io:` line, and
+/// that line's content.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn split_io_stats(stderr: &str) -> (String, Option<String>) {
+    let mut stats = None;
+    let mut rest = Vec::new();
+    for line in stderr.lines() {
+        match line.trim_end().strip_prefix("fusabit-io: ") {
+            Some(s) => stats = Some(s.to_string()),
+            None => rest.push(line),
+        }
+    }
+    let mut text = rest.join("\n");
+    if stderr.ends_with('\n') && !text.is_empty() {
+        text.push('\n');
+    }
+    (text, stats)
 }
 
 /// A tool's output with runs of the same line shown once, with how many
@@ -590,6 +631,7 @@ pub fn run_with_progress(
     policy: Policy,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<ToolOutput, ToolError> {
+    set_io_stats(None);
     check(cmd, disk, policy)?;
     // Windows: Windows' own Storage cmdlets and our table writer; nothing
     // of the Mac's (diskutil, the bundled tools) is run there.
@@ -661,6 +703,20 @@ mod tests {
             "fatresize 1.1.0\nError: denied (the same line 2 times more)\nError: no free clusters\nError: denied"
         );
         assert_eq!(super::collapse_repeats("one"), "one");
+    }
+
+    /// The device layer's statistics leave the tool's output (the report
+    /// never shows them) and are kept for the log.
+    #[test]
+    fn io_statistics_are_taken_out_of_the_output() {
+        let err =
+            "resize2fs 1.47.4 (6-Mar-2025)\r\nfusabit-io: writes=3 flushes=1 total_s=0.100\r\n";
+        let (rest, stats) = super::split_io_stats(err);
+        assert_eq!(rest, "resize2fs 1.47.4 (6-Mar-2025)\n");
+        assert_eq!(stats.as_deref(), Some("writes=3 flushes=1 total_s=0.100"));
+        let (rest, stats) = super::split_io_stats("fusabit-io: writes=0\n");
+        assert_eq!((rest.as_str(), stats.as_deref()), ("", Some("writes=0")));
+        assert_eq!(super::split_io_stats("plain"), ("plain".to_string(), None));
     }
 
     use super::*;

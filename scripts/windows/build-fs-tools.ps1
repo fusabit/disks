@@ -353,6 +353,27 @@ foreach ($range in @(@(0, 1MB), @(65MB, 80MB))) {
 }
 Remove-Item -Force $e2img
 
+# The device's cache is flushed once per run, not at every fsync: an ext2
+# grow by 192 MB (24 new block groups of 8 MiB, one fsync each) must sync
+# many times and flush the device at most once per open; the statistics
+# line must be there for the helper's log.
+$growImg = Join-Path $Work 'e2fs-grow.img'
+$fs = [IO.File]::Create($growImg); $fs.SetLength(260MB); $fs.Close()
+Invoke-E2 'mke2fs.exe' @('-F', '-q', '-t', 'ext2', "$growImg@1048576+67108864") | Out-Null
+$env:FUSABIT_IO_STATS = '1'
+$ErrorActionPreference = 'Continue'
+# Line by line as strings (Out-String would wrap the long statistics line).
+try { $lines = @(& (Join-Path $Bin 'resize2fs.exe') "$growImg@1048576+268435456" 2>&1 | ForEach-Object { "$_" }) }
+finally { $code = $LASTEXITCODE; $ErrorActionPreference = 'Stop'; Remove-Item Env:FUSABIT_IO_STATS }
+if ($code -ne 0) { throw "resize2fs (grow) failed ($code): $($lines -join "`n")" }
+$stats = @($lines | Where-Object { $_ -match '^fusabit-io: writes=\d+ .* syncs=(\d+) flushes=(\d+) ' })
+if ($stats.Count -ne 1) { throw "resize2fs printed no device statistics: $($lines -join "`n")" }
+$null = $stats[0] -match ' syncs=(\d+) flushes=(\d+) '
+if ([int]$Matches[1] -lt 20 -or [int]$Matches[2] -gt 2) { throw "resize2fs: $($Matches[1]) syncs, $($Matches[2]) device flushes (expected many syncs, at most 2 flushes)" }
+Write-Host "resize2fs ext2 64 MB -> 256 MB: $($stats[0])"
+Invoke-E2 'e2fsck.exe' @('-f', '-n', "$growImg@1048576+268435456") | Out-Null
+Remove-Item -Force $growImg
+
 # fatresize on a scratch file given like a partition: a FAT32 made by our
 # own formatter (crates\core\examples\fat32_image.rs) is shrunk, read,
 # grown back and read again; it keeps its hidden sectors, and every byte

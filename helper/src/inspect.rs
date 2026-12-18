@@ -182,7 +182,9 @@ fn scan_partition_windows(d: &Disk, p: &Partition, policy: Policy) -> check::Che
         Program::Bundled(t) => Some(t),
         _ => None,
     };
-    let (success, output) = match diskio::run(&cmd, d, policy) {
+    let ran = diskio::run(&cmd, d, policy);
+    crate::log::io_stats(&cmd.display());
+    let (success, output) = match ran {
         Ok(out) if bundled.is_some() => {
             // fsck_hfs -n, e2fsck -f -n: their exit codes say it.
             let text = out.text();

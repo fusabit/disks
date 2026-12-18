@@ -57,6 +57,9 @@ with what was asked:
      a whole number of MiB), exactly at the planned start and size, with
      its type, file system and a clean check (FAT16: exactly its largest size, 65,524
      clusters of 32 KiB, and one sector more refused)
+ 15b. timing: ext2, then ext4, of 238 MiB grown by 900 MiB; prints how
+     long e2fsck and resize2fs took and their write statistics (also in
+     the helper log, "io:" lines)
  16. FAT32 over 32 GB on a 40 GB expandable VHD (our own formatter):
      create, chkdsk, a test file, format again
 
@@ -879,6 +882,14 @@ try {
         Expect ((CheckOf (Part $at)) -eq 'ok') "$what`: checked clean"
     }
     } catch { Stopped 'step 15' $_ }
+
+    # ---------------------------------------------------------------- 15b
+    try {
+    Ensure-Attached
+    Write-Host ""
+    Write-Host "15b. Timing: ext2 and ext4 grown by 900 MiB (time and write statistics)"
+    Test-ExtGrowTiming '15b'
+    } catch { Stopped 'step 15b' $_ }
 
     # ---------------------------------------------------------------- 16
     try {

@@ -219,8 +219,9 @@ windows_refresh_open (PedDevice* dev)
 	return 1;
 }
 
-/* The layer writes its cache out and flushes the device's own cache
-   (FlushFileBuffers); a failure is reported, never ignored. */
+/* The layer writes its cache out (the device's own cache is flushed once,
+   when the device is closed or the tool exits); a failure is reported,
+   never ignored. */
 static int
 _flush (PedDevice* dev)
 {

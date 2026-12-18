@@ -1,4 +1,29 @@
-# Fusabit Disks 0.2.1 — preview
+# Fusabit Disks 0.2.2 — preview
+
+A Windows update to 0.2.1. Version 0.2.2 means the same code on Windows
+and macOS; this release carries the Windows setup, and **the macOS 0.2.2
+build will follow** on the same release page.
+
+> **Back up your data first.** This is a preview. Before you apply a
+> change to a disk, copy everything you care about on it somewhere else.
+
+## Faster on Windows
+
+- **Growing ext2, ext3 and ext4 is much faster on USB sticks.** Growing
+  an ext2 partition from 238 MB to 1.1 GB on a USB stick took about 11
+  minutes. resize2fs asks for its data to be committed after every new
+  block group it adds (about 100 for 1 GB), and the app made the stick
+  commit its own cache each time, 107 times for that grow. Now
+  every bundled tool (e2fsprogs, fatresize, the HFS+ tools) writes its
+  data at those points as before, in large aligned blocks, and the
+  stick's cache is committed once, when the tool finishes. A failure to
+  write or commit still fails the step, so nothing is reported done
+  before it is on the disk.
+- The helper's log (`%ProgramData%\Fusabit Disks\Logs\helper.log`) now
+  has an `io:` line after every bundled tool: how many writes, their
+  sizes, how long they took, and how often the disk's cache was
+  committed.
+ Fusabit Disks 0.2.1 — preview
 
 A Windows update to 0.2.0. Version 0.2.1 means the same code on Windows
 and macOS; this release carries the Windows setup, and **the macOS 0.2.1

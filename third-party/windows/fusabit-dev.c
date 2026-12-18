@@ -36,6 +36,8 @@
 /* Reads fetch at least this much (aligned), so small sequential reads
  * don't become one device request each. */
 #define READ_AHEAD ((uint64_t)64 << 10)
+/* Written spans start and end on this boundary (inside the range). */
+#define ALIGN 4096
 /* Exit code when data could not be written (fsck's "operational error"). */
 #define EXIT_IO 8
 
@@ -73,10 +75,33 @@ static struct fus_dev devs[FUS_MAX];
 static struct range *ranges[FUS_RANGES];
 static int exit_hook;
 
+/* Write sizes, by bucket: < 4 KiB, < 64 KiB, < 256 KiB, < 1 MiB, >= 1 MiB. */
+#define SIZE_BUCKETS 5
+static const char *const bucket_names[SIZE_BUCKETS] = { "<4K", "<64K", "<256K", "<1M", ">=1M" };
+
 static struct {
-    uint64_t reads, read_bytes, writes, write_bytes, flushes;
+    uint64_t reads, read_bytes, writes, write_bytes;
+    uint64_t sizes[SIZE_BUCKETS], largest;
+    uint64_t syncs;    /* fsync and BLKFLSBUF calls from the tool */
+    uint64_t flushes;  /* device cache flushes (FlushFileBuffers) */
+    LONGLONG read_t, write_t, flush_t;  /* time in each, in counter ticks */
     LARGE_INTEGER t0;
 } stats;
+
+static LONGLONG ticks(void)
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+
+static void count_write(uint64_t n)
+{
+    int b = n < 4096 ? 0 : n < (64u << 10) ? 1 : n < (256u << 10) ? 2 : n < (1u << 20) ? 3 : 4;
+    stats.sizes[b]++;
+    if (n > stats.largest)
+        stats.largest = n;
+}
 
 static struct fus_dev *dev_of(int fd)
 {
@@ -144,12 +169,15 @@ static int raw_io(struct range *r, void *buf, uint64_t n, uint64_t at, int writi
         ov.Offset = (DWORD)abs;
         ov.OffsetHigh = (DWORD)(abs >> 32);
         DWORD done = 0;
+        LONGLONG t = ticks();
         BOOL ok = writing ? WriteFile(r->h, buf, chunk, &done, &ov)
                           : ReadFile(r->h, buf, chunk, &done, &ov);
+        t = ticks() - t;
+        if (writing) stats.write_t += t; else stats.read_t += t;
         if (!ok)
             return set_errno_from_win();
         if (done != chunk) { errno = EIO; return -1; }
-        if (writing) { stats.writes++; stats.write_bytes += chunk; }
+        if (writing) { stats.writes++; stats.write_bytes += chunk; count_write(chunk); }
         else { stats.reads++; stats.read_bytes += chunk; }
         buf = (char *)buf + chunk;
         at += chunk;
@@ -178,26 +206,47 @@ static int write_back(struct range *r, struct cblock *b)
     uint32_t first = 0, last = count;
     while (first < count && !b->dirty[first]) first++;
     while (last > first && !b->dirty[last - 1]) last--;
+    /* Whole 4 KiB pages (flash writes pages; a smaller write makes the
+     * device read, merge and rewrite one), within the block. */
+    uint32_t page = s >= ALIGN ? 1 : (uint32_t)(ALIGN / s);
+    first = first / page * page;
+    last = (last + page - 1) / page * page;
+    if (last > count) last = count;
     uint64_t at = (b->index << BLOCK_SHIFT);
-    /* Gaps between dirty sectors that hold nothing yet: one read of the
-     * span into a scratch buffer, only those sectors taken from it. */
-    int gaps = 0;
+    /* Sectors in the span that hold nothing yet (gaps between dirty ones,
+     * the page edges) are read from the device first: each run of them
+     * once, or, with many runs, the span from the first to the last of
+     * them in one request (valid sectors in it are left as they are). */
+    int runs = 0;
+    uint32_t hi = first;
     for (uint32_t i = first; i < last; i++)
-        if (!b->valid[i]) { gaps = 1; break; }
-    if (gaps) {
-        uint64_t n = (uint64_t)(last - first) * s;
+        if (!b->valid[i]) {
+            if (i == first || b->valid[i - 1]) runs++;
+            hi = i + 1;
+        }
+    for (uint32_t i = first; i < last; i++) {
+        if (b->valid[i])
+            continue;
+        uint32_t j = i;
+        if (runs > 4)
+            j = hi;  /* one read for all of them */
+        else
+            while (j < last && !b->valid[j]) j++;
+        uint64_t n = (uint64_t)(j - i) * s;
         char *tmp = _aligned_malloc((size_t)n, 4096);
         if (!tmp) { errno = ENOMEM; return -1; }
-        if (raw_io(r, tmp, n, at + (uint64_t)first * s, 0) < 0) {
+        if (raw_io(r, tmp, n, at + (uint64_t)i * s, 0) < 0) {
             _aligned_free(tmp);
             return -1;
         }
-        for (uint32_t i = first; i < last; i++)
-            if (!b->valid[i]) {
-                memcpy(b->data + (size_t)i * s, tmp + (size_t)(i - first) * s, s);
-                b->valid[i] = 1;
+        /* Only sectors that hold nothing: never over valid or dirty ones. */
+        for (uint32_t k = i; k < j; k++)
+            if (!b->valid[k]) {
+                memcpy(b->data + (size_t)k * s, tmp + (size_t)(k - i) * s, s);
+                b->valid[k] = 1;
             }
         _aligned_free(tmp);
+        i = j;
     }
     if (raw_io(r, b->data + (size_t)first * s, (uint64_t)(last - first) * s,
                at + (uint64_t)first * s, 1) < 0)
@@ -214,7 +263,12 @@ static int cmp_blocks(const void *a, const void *b)
 }
 
 /* Every dirty block to the device, in disk order; then, with `hard`,
- * the device's own cache. */
+ * the device's own cache. Only closing the device and exit are hard:
+ * a tool's fsync writes the cache out (in disk order, so the device gets
+ * everything before the sync point first) but does not make the device
+ * commit its own cache each time. resize2fs syncs after every new block
+ * group (about 100 for 1 GB of ext2), and each FlushFileBuffers on a USB
+ * stick took seconds. */
 static int flush_range(struct range *r, int hard)
 {
     struct cblock *order[CACHE_BLOCKS];
@@ -228,10 +282,20 @@ static int flush_range(struct range *r, int hard)
             return -1;
     if (hard && r->writable) {
         stats.flushes++;
-        if (!FlushFileBuffers(r->h))
+        LONGLONG t = ticks();
+        BOOL ok = FlushFileBuffers(r->h);
+        stats.flush_t += ticks() - t;
+        if (!ok)
             return set_errno_from_win();
     }
     return 0;
+}
+
+/* fsync, BLKFLSBUF: the cache to the device, not the device's cache. */
+static int sync_range(struct range *r)
+{
+    stats.syncs++;
+    return flush_range(r, 0);
 }
 
 static struct cblock *get_block(struct range *r, uint64_t index)
@@ -364,15 +428,26 @@ static void at_exit(void)
         }
     }
     if (getenv("FUSABIT_IO_STATS")) {
-        LARGE_INTEGER t1, f;
-        QueryPerformanceCounter(&t1);
+        LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
+        double hz = (double)f.QuadPart;
+        char sizes[160];
+        int n = 0;
+        for (int i = 0; i < SIZE_BUCKETS; i++)
+            n += snprintf(sizes + n, sizeof sizes - (size_t)n, "%s%s:%llu", i ? "," : "",
+                          bucket_names[i], (unsigned long long)stats.sizes[i]);
+        /* One line, key=value, read by disk-io (helper log) and the test
+         * scripts. */
         fprintf(stderr,
-                "fusabit-io: %llu reads (%llu bytes), %llu writes (%llu bytes), %llu flushes, %.3f s\n",
-                (unsigned long long)stats.reads, (unsigned long long)stats.read_bytes,
+                "fusabit-io: writes=%llu write_bytes=%llu write_s=%.3f sizes=%s largest=%llu "
+                "reads=%llu read_bytes=%llu read_s=%.3f syncs=%llu flushes=%llu flush_s=%.3f "
+                "total_s=%.3f%s\n",
                 (unsigned long long)stats.writes, (unsigned long long)stats.write_bytes,
-                (unsigned long long)stats.flushes,
-                (double)(t1.QuadPart - stats.t0.QuadPart) / (double)f.QuadPart);
+                (double)stats.write_t / hz, sizes, (unsigned long long)stats.largest,
+                (unsigned long long)stats.reads, (unsigned long long)stats.read_bytes,
+                (double)stats.read_t / hz, (unsigned long long)stats.syncs,
+                (unsigned long long)stats.flushes, (double)stats.flush_t / hz,
+                (double)(ticks() - stats.t0.QuadPart) / hz, failed ? " failed=1" : "");
     }
     fflush(stderr);
     if (failed)
@@ -629,7 +704,7 @@ int fus_ioctl(int fd, unsigned long request, ...)
     case BLKSSZGET:
     case BLKPBSZGET: *(int *)arg = (int)d->r->sector; return 0;
     case BLKROGET: *(int *)arg = 0; return 0;
-    case BLKFLSBUF: return flush_range(d->r, 1);
+    case BLKFLSBUF: return sync_range(d->r);
     default: errno = ENOTTY; return -1;
     }
 }
@@ -657,5 +732,5 @@ int fus_fsync(int fd)
     struct fus_dev *d = dev_of(fd);
     if (!d)
         return _commit(fd);
-    return flush_range(d->r, 1);
+    return sync_range(d->r);
 }

@@ -20,15 +20,26 @@
  * device request: a USB stick did about 90 KB/s. Now every range has a
  * write-back cache of 1 MiB blocks (64 MiB): writes only fill the cache,
  * reads are served from it, and dirty blocks reach the device as large,
- * sector-aligned writes (one per block, the gaps between dirty sectors
- * read once and written back unchanged) when a block is evicted, when the
+ * writes of whole 4 KiB pages (one per block, from the first to the last
+ * dirty page; sectors in it the cache doesn't hold are read first and
+ * written back unchanged) when a block is evicted, when the
  * tool calls fsync, and when the device is closed or the tool exits. The
- * device's own cache is flushed (FlushFileBuffers) at fsync, at close and
- * at exit. A write that fails at any of those points ends the tool with
- * exit code 8 and a message on stderr, never silently.
+ * device's own cache is flushed (FlushFileBuffers) once: when the device
+ * is closed, or at exit, before the tool's exit code is reported. A tool's
+ * fsync writes everything cached to the device, in disk order, but does
+ * not flush the device's cache: resize2fs syncs after every new block
+ * group, and a USB stick took seconds for each flush. A write or flush
+ * that fails at any of those points ends the tool with exit code 8 and a
+ * message on stderr, never silently, so nothing is reported done before
+ * it is on the disk.
  *
- * FUSABIT_IO_STATS=1 prints the number of device requests and bytes, and
- * the time spent, on stderr at exit (for measurements only).
+ * FUSABIT_IO_STATS=1 prints one line on stderr at exit:
+ *   fusabit-io: writes=N write_bytes=N write_s=S sizes=<4K:N,<64K:N,
+ *   <256K:N,<1M:N,>=1M:N largest=N reads=N read_bytes=N read_s=S
+ *   syncs=N flushes=N flush_s=S total_s=S [failed=1]
+ * (device requests, their sizes and time; syncs are the tool's fsync
+ * calls, flushes the device cache flushes). disk-io sets it for every
+ * bundled tool and writes the line to the helper's log.
  *
  * Copyright (C) 2026 FUSA Management. GPL-3.0-or-later.
  */
