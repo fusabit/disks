@@ -72,6 +72,7 @@ export function createMenuBar(opts: MenuBarOptions): {
       entries: [
         { id: "disk.new-table", label: "New Partition Table…" },
         { id: "disk.check", label: "Check Disk for Errors" },
+        { id: "disk.identify", label: "Identify Partition Types" },
         null,
         { id: "disk.eject", label: "Eject", keys: "Ctrl+E" },
         null,

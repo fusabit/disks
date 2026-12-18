@@ -58,6 +58,12 @@ pub enum Task {
     /// `disks` now (no data changes; Windows needs administrator rights
     /// for drive letters). Never forced: in use → [`Event::InUse`].
     Mount { partition: String, mount: bool },
+    /// Read-only: which file system each partition of the disks in
+    /// `disks` holds, read from the partitions themselves (Windows lets
+    /// only an administrator read a disk; "Identify partition types").
+    /// Answered with one [`Event::Details`] per disk (`disk` set). Never
+    /// writes.
+    Identify,
     /// Eject the one disk in `disks` now: every volume released, then
     /// detached (a disk image) or ejected (Windows needs administrator
     /// rights). Never forced: in use → [`Event::InUse`].

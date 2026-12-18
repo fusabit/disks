@@ -13,5 +13,14 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--window-test") {
         std::process::exit(fusabit_disks_lib::window_test());
     }
+    // `--scan [--identify] [--disk PhysicalDriveN]` (Windows): prints the
+    // disk list exactly as the app reads it at start (with the reader
+    // service), optionally after "Identify partition types"; for
+    // scripts/windows/test-apply.ps1. Reads only.
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("--scan") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(fusabit_disks_lib::scan_cli(&args));
+    }
     fusabit_disks_lib::run()
 }

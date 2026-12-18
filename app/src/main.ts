@@ -165,6 +165,7 @@ async function load(): Promise<void> {
   try {
     inventory = demo ? demoInventory : await api.list();
     scannedAt = new Date();
+    if (!demo && onWindows() && readerNote == null) readerNote = await api.readerNote().catch(() => null);
     const pending = demo ? [] : await api.interruptedMoves().catch(() => [] as PendingMove[]);
     interrupted = new Map(pending.map((m) => [m.disk, m]));
     rebindQueue();
@@ -518,6 +519,7 @@ function render(): void {
     ...(demo
       ? [h("div", { class: "notice demo" }, "Demo data: running in a plain browser, not in the app. These are not your disks.")]
       : []),
+    ...[renderReaderNote()].filter((n): n is HTMLElement => !!n),
     disk ? renderDisk(disk) : h("p", { class: "muted center" }, "No disks found."),
     ...inventory.unattachedContainers.map(renderUnattached),
   );
@@ -562,6 +564,7 @@ function syncControls(): void {
       refresh: !busy,
       "disk.new-table": !!d && !tableLockReason(d),
       "disk.check": canCheck,
+      "disk.identify": !busy && !identifyLockReason(),
       "disk.eject": !!d && canEject(d) && !ejectLockReason(d),
       "partition.new": canChange && row?.kind === "free" && !previewOf(d!).newPartitionBlocked,
       "partition.delete": canChangePart && live,
@@ -1057,6 +1060,10 @@ function onMenuItem(id: string): void {
   if (dialogOpen()) return;
   if (id === "refresh") {
     void load();
+    return;
+  }
+  if (id === "disk.identify") {
+    void identifyTypes();
     return;
   }
   const d = selectedDisk();
@@ -1664,6 +1671,72 @@ function idText(id: string): HTMLElement {
 
 // ---------------------------------------------------------------- details panel
 
+// ------------------------------------------------- identify partition types
+
+/** Windows: the reader service could not be asked (said once per run). */
+let readerNote: string | null = null;
+let readerNoteClosed = false;
+
+/** Windows: a partition only the device can tell, still Unknown. */
+function unknownFs(p: Partition): boolean {
+  return onWindows() && inApp && p.fs.key === "unknown" && p.detailsNeedAdmin && !p.locked;
+}
+
+/** Why "Identify partition types" can't run now; null when it can. */
+function identifyLockReason(): string | null {
+  if (demo || !onWindows()) return "Only on Windows.";
+  if (applying || reading) return "Busy.";
+  if (!inventory?.disks.some((d) => !d.protection.isProtected && d.partitions.some((p) => p.detailsNeedAdmin && !p.locked)))
+    return "Every partition is identified.";
+  return null;
+}
+
+/** "Unknown · Identify partition types" in the details panel. */
+function identifyLink(p: Partition): HTMLElement {
+  return h(
+    "span",
+    {},
+    `${p.fs.label} · `,
+    h("button", { type: "button", class: "link", disabled: !!identifyLockReason(), onclick: () => void identifyTypes() }, "Identify partition types"),
+  );
+}
+
+/** The quiet note: the reader service could not be asked, so partitions
+ *  Windows can't read show as Unknown; the way to read them anyway. */
+function renderReaderNote(): HTMLElement | null {
+  if (!readerNote || readerNoteClosed || demo) return null;
+  return h(
+    "div",
+    { class: "notice quiet-note", role: "note" },
+    h("p", {}, readerNote),
+    h(
+      "div",
+      { class: "notice-actions" },
+      h("button", { type: "button", class: "link", disabled: !!identifyLockReason(), onclick: () => void identifyTypes() }, "Identify partition types"),
+      h("button", { type: "button", class: "link", onclick: () => { readerNoteClosed = true; render(); } }, "Dismiss"),
+    ),
+  );
+}
+
+/** Runs the helper read-only (one UAC prompt) and scans again: every
+ *  partition Windows can't read shows its real file system until the app
+ *  is closed. Nothing is written. */
+async function identifyTypes(): Promise<void> {
+  if (identifyLockReason() || dialogOpen()) return;
+  reading = true;
+  syncControls();
+  statusEl.textContent = "Identifying partition types…";
+  try {
+    await api.identifyPartitions();
+    readerNoteClosed = true;
+  } catch (err) {
+    alertDialog("Identify partition types", String(err));
+  } finally {
+    reading = false;
+  }
+  await load();
+}
+
 function renderDetails(d: Disk, key: string | null): HTMLElement {
   const row = tableRowsOf(d).find((r) => r.key === key);
   if (!row) return h("div", { class: "details muted" }, "Select a partition in the map to see its details.");
@@ -1700,7 +1773,7 @@ function renderDetails(d: Disk, key: string | null): HTMLElement {
   if (row.resized) rows.push(["Resize", pendingTag(`Pending: ${row.size > p.size ? "grown" : "shrunk"} to ${formatBytes(row.size)} when you press Apply`)]);
   const info = row.kind === "existing" ? resizeInfoOf(d, p.id) : null;
   rows.push(
-    ["File system", row.formatted ? `${p.fs.label} → ${row.fs.label}` : p.fs.label],
+    ["File system", row.formatted ? `${p.fs.label} → ${row.fs.label}` : unknownFs(p) ? identifyLink(p) : p.fs.label],
     ["Size", `${formatBytes(p.size)} (${p.size.toLocaleString("en-US")} bytes)`],
     ...(info?.supports.resize && info.sizeReason && !lockReason(d)
       ? [["Resize range", info.sizeReason] as [string, string]]

@@ -47,6 +47,13 @@ export const api = {
   ejectDisk: (disk: string) =>
     invoke<{ inUse: { partition: string; name: string; apps: string[] }[] }>("eject_disk", { disk }),
   openLink: (which: "website" | "repository") => invoke<void>("open_link", { which }),
+  /** Windows: the note, once, that the reader service could not be asked
+   *  (partitions Windows can't read stay Unknown); null otherwise. */
+  readerNote: () => invoke<string | null>("reader_note"),
+  /** Windows: "Identify partition types": the helper (one UAC prompt)
+   *  reads every unread partition's file system, kept until the app is
+   *  closed. Returns how many partitions were read. */
+  identifyPartitions: () => invoke<number>("identify_partitions"),
   /** Windows: the About window (on macOS the native menu opens it). */
   openAbout: () => invoke<void>("open_about"),
   /** Windows: the About page has loaded (the app's window test waits for it). */

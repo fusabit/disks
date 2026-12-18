@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "build": {
-    "beforeDevCommand": "cargo build -p fusabit-helper && npm run dev",
-    "beforeBuildCommand": "cargo build --release -p fusabit-helper && npm run build"
+    "beforeDevCommand": "cargo build -p fusabit-helper -p fusabit-reader && npm run dev",
+    "beforeBuildCommand": "cargo build --release -p fusabit-helper -p fusabit-reader && npm run build"
   },
   "bundle": {
     "targets": ["nsis"],
@@ -12,6 +12,7 @@
     "licenseFile": "../../LICENSE",
     "resources": {
       "../../target/release/fusabit-helper.exe": "fusabit-helper.exe",
+      "../../target/release/fusabit-reader.exe": "fusabit-reader.exe",
       "../../LICENSE": "LICENSE.txt",
       "../../third-party/NOTICES.md": "third-party/NOTICES.md",
       "../../third-party/licenses/app-dependencies.txt": "third-party/licenses/app-dependencies.txt",
@@ -43,7 +44,8 @@
     "windows": {
       "webviewInstallMode": { "type": "embedBootstrapper" },
       "nsis": {
-        "installMode": "currentUser",
+        "installMode": "perMachine",
+        "installerHooks": "windows/installer-hooks.nsh",
         "installerIcon": "icons/icon.ico",
         "startMenuFolder": "Fusabit Disks"
       }

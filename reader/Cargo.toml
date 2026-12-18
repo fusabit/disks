@@ -1,0 +1,31 @@
+[package]
+name = "fusabit-reader"
+description = "Fusabit Disks reader service (Windows): which file system a partition holds, read-only."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "fusabit-reader"
+path = "src/main.rs"
+
+[dependencies]
+fusabit-core = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+fusabit-disk-io = { workspace = true }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
+  "Win32_System_Services",
+] }
+
+[build-dependencies]
+static_vcruntime = "3"

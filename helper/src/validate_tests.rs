@@ -593,3 +593,74 @@ fn mount_and_eject_change_one_unprotected_disk_and_no_locked_partition() {
         }
     );
 }
+
+#[test]
+fn identify_reads_named_unprotected_disks_only() {
+    let mut internal = usb("disk0");
+    internal.location = Location::Internal;
+    internal.protection = Protection::default();
+    let i = inv(vec![internal, usb("disk4"), image("disk7")]);
+    let ids =
+        |r: Result<Vec<&Disk>, String>| r.unwrap().iter().map(|d| d.id.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        ids(validate_identify(
+            &read_request(&["disk4", "disk7"], Task::Identify),
+            &i
+        )),
+        ["disk4", "disk7"]
+    );
+    let e = |r: Result<Vec<&Disk>, String>| r.expect_err("expected a refusal");
+    // Protected (whatever the scan carried: assessed again).
+    assert!(e(validate_identify(
+        &read_request(&["disk4", "disk0"], Task::Identify),
+        &i
+    ))
+    .contains("protected"));
+    assert!(e(validate_identify(&read_request(&[], Task::Identify), &i)).contains("1 to"));
+    assert!(e(validate_identify(
+        &read_request(&["disk4", "disk4"], Task::Identify),
+        &i
+    ))
+    .contains("twice"));
+    assert!(e(validate_identify(
+        &read_request(&["disk9"], Task::Identify),
+        &i
+    ))
+    .contains("no longer connected"));
+    assert!(e(validate_identify(
+        &read_request(&["/dev/disk4"], Task::Identify),
+        &i
+    ))
+    .contains("not a whole-disk"));
+    // Never with operations, never another task, never another version.
+    assert!(e(validate_identify(
+        &request(&["disk4"], vec![delete("disk4")]),
+        &i
+    ))
+    .contains("not an identification"));
+    let mut with_ops = read_request(&["disk4"], Task::Identify);
+    with_ops.operations = vec![delete("disk4")];
+    assert!(e(validate_identify(&with_ops, &i)).contains("no operations"));
+    let mut old = read_request(&["disk4"], Task::Identify);
+    old.version += 1;
+    assert!(e(validate_identify(&old, &i)).contains("protocol version"));
+    let many: Vec<String> = (0..65).map(|n| format!("disk{n}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert!(e(validate_identify(&read_request(&many, Task::Identify), &i)).contains("1 to"));
+    // And it is never mistaken for a change or another read.
+    assert!(!Task::Identify.changes_one_disk());
+    assert!(validate_read(&read_request(&["disk4"], Task::Identify), &i, true).is_err());
+}
+
+#[test]
+fn an_identify_request_parses_and_unknown_request_fields_are_refused() {
+    let r: Request = serde_json::from_str(
+        r#"{"version":1,"task":{"kind":"identify"},"disks":["PhysicalDrive2"],"operations":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(r.task, Task::Identify);
+    assert!(serde_json::from_str::<Request>(
+        r#"{"version":1,"task":{"kind":"identify"},"disks":["PhysicalDrive2"],"operations":[],"path":"C:\\"}"#
+    )
+    .is_err());
+}

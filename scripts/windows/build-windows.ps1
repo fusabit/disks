@@ -6,7 +6,7 @@ Builds the Windows setup (.exe, NSIS) and checks it.
 Builds the HFS+, ext and FAT tools if they are missing (build-fs-tools.ps1), runs
 `npm run tauri build` in app\ (which first builds the helper in
 release), then checks:
-  - the app, the helper and the file-system tools import only Windows' own DLLs
+  - the app, the helper, the reader service and the file-system tools import only Windows' own DLLs
     (no Visual C++ runtime or other DLL a clean Windows may not have);
   - the app, copied with its helper and tools into an empty folder
     outside the repository and started with an empty environment, finds
@@ -29,6 +29,7 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $Release = Join-Path $RepoRoot 'target\release'
 $App = Join-Path $Release 'fusabit-disks.exe'
 $Helper = Join-Path $Release 'fusabit-helper.exe'
+$Reader = Join-Path $Release 'fusabit-reader.exe'
 
 function Stop-WithError([string]$Message) {
     Write-Host "error: $Message" -ForegroundColor Red
@@ -101,7 +102,7 @@ function Get-PeImports([string]$Path) {
 
 $System32 = Join-Path $env:SystemRoot 'System32'
 $failed = $false
-foreach ($exe in @($App, $Helper) + $ToolExes) {
+foreach ($exe in @($App, $Helper, $Reader) + $ToolExes) {
     if (-not (Test-Path -LiteralPath $exe)) { Stop-WithError "$exe is missing." }
     $bad = @()
     foreach ($dll in (Get-PeImports $exe)) {
@@ -122,7 +123,7 @@ foreach ($exe in @($App, $Helper) + $ToolExes) {
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("fusabit-selfcheck-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
-    Copy-Item -LiteralPath $App, $Helper -Destination $tmp
+    Copy-Item -LiteralPath $App, $Helper, $Reader -Destination $tmp
     New-Item -ItemType Directory -Path (Join-Path $tmp 'fs-tools') | Out-Null
     Copy-Item -LiteralPath $ToolExes -Destination (Join-Path $tmp 'fs-tools')
     $psi = New-Object Diagnostics.ProcessStartInfo (Join-Path $tmp 'fusabit-disks.exe'), '--self-check'
@@ -132,12 +133,30 @@ try {
     $p = [Diagnostics.Process]::Start($psi)
     $p.WaitForExit()
     if ($p.ExitCode -eq 0) {
-        Write-Host "  ok    the app finds its helper and file-system tools next to itself (self-check)" -ForegroundColor Green
+        Write-Host "  ok    the app finds its helper, reader service and file-system tools next to itself (self-check)" -ForegroundColor Green
     } else {
         Write-Host "  FAIL  self-check exit $($p.ExitCode)" -ForegroundColor Red
         $failed = $true
     }
 } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+# The reader service's program: built from this commit, and refuses to
+# run outside the service control manager (it only says so).
+$rv = [string](& $Reader --version)
+$head = (& git -C $RepoRoot rev-parse --short=12 HEAD 2>$null | Out-String).Trim()
+if ($rv -match "build $head\)") {
+    Write-Host "  ok    $rv" -ForegroundColor Green
+} else {
+    Write-Host "  FAIL  the reader was not built from $head ($rv)" -ForegroundColor Red
+    $failed = $true
+}
+$null = & $Reader 2>&1
+if ($LASTEXITCODE -eq 1) {
+    Write-Host "  ok    fusabit-reader runs only as a service (exit 1 outside it)" -ForegroundColor Green
+} else {
+    Write-Host "  FAIL  fusabit-reader outside the service manager: exit $LASTEXITCODE" -ForegroundColor Red
+    $failed = $true
+}
 
 # Windows: About loads and closes; closing the main window ends everything.
 $psi = New-Object Diagnostics.ProcessStartInfo $App, '--window-test'

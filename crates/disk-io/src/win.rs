@@ -346,12 +346,22 @@ pub(crate) fn partition_number_in(layout: &[(u32, u64)], start: u64) -> Option<u
 /// read access only: nothing is written).
 fn drive_layout(n: u32) -> std::io::Result<Vec<(u32, u64)>> {
     let h = open_volume(&format!(r"\\.\PhysicalDrive{n}"), GENERIC_READ)?;
+    Ok(layout_entries(h.as_raw_handle() as HANDLE)?
+        .into_iter()
+        .map(|(m, s, _)| (m, s))
+        .collect())
+}
+
+/// `(PartitionNumber, StartingOffset, PartitionLength)` of every entry of
+/// the layout of the disk open as `h` (`IOCTL_DISK_GET_DRIVE_LAYOUT_EX`,
+/// which needs read access only; nothing is written).
+pub(crate) fn layout_entries(h: HANDLE) -> std::io::Result<Vec<(u32, u64, u64)>> {
     // Room for 256 entries (GPT has 128, MBR with logical ones fewer).
     let room =
         size_of::<DRIVE_LAYOUT_INFORMATION_EX>() + 256 * size_of::<PARTITION_INFORMATION_EX>();
     let mut buf = vec![0u64; room.div_ceil(8)];
     ioctl(
-        h.as_raw_handle() as HANDLE,
+        h,
         IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
         buf.as_mut_ptr() as *mut c_void,
         (buf.len() * 8) as u32,
@@ -364,7 +374,13 @@ fn drive_layout(n: u32) -> std::io::Result<Vec<(u32, u64)>> {
     let entries = unsafe { std::slice::from_raw_parts(l.PartitionEntry.as_ptr(), count) };
     Ok(entries
         .iter()
-        .map(|e| (e.PartitionNumber, e.StartingOffset as u64))
+        .map(|e| {
+            (
+                e.PartitionNumber,
+                e.StartingOffset as u64,
+                e.PartitionLength as u64,
+            )
+        })
         .collect())
 }
 

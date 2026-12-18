@@ -338,6 +338,35 @@ fn run(args: &[String], invoker: u32, log: &mut Log) -> u8 {
         return u8::from(failed);
     }
 
+    // "Identify partition types": read-only, every disk named; what the
+    // scan above read from each partition (as administrator), per disk.
+    if req.task == Task::Identify {
+        let disks = match validate::validate_identify(&req, &inv) {
+            Ok(d) => d,
+            Err(e) => return refuse(log, e),
+        };
+        emit(log, Event::Started { steps: 1 });
+        for d in disks {
+            emit(
+                log,
+                Event::Details {
+                    partitions: inspect::details(d),
+                    disk: Some(d.id.clone()),
+                    empty_mbr: false,
+                },
+            );
+        }
+        emit(
+            log,
+            Event::Finished {
+                completed: 1,
+                error: None,
+                needs_admin: false,
+            },
+        );
+        return 0;
+    }
+
     // Read-only tasks: one disk, nothing written.
     if req.task != Task::Apply {
         let root = ROOT.load(std::sync::atomic::Ordering::Relaxed);
@@ -387,7 +416,8 @@ fn run(args: &[String], invoker: u32, log: &mut Log) -> u8 {
             | Task::ResumeMove
             | Task::DiscardMove
             | Task::Mount { .. }
-            | Task::Eject => unreachable!(),
+            | Task::Eject
+            | Task::Identify => unreachable!(),
         };
         let failed = error.is_some();
         emit(

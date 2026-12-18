@@ -55,10 +55,139 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| format!("background task failed: {e}"))?
 }
 
+/// The disks as the app shows them: Windows' list, what the helper read
+/// earlier ("Identify partition types", Check, Apply), then the reader
+/// service for every partition still unread (ext, HFS+, APFS, … that
+/// Windows can't read): no UAC prompt.
 fn discover() -> Result<Inventory, String> {
+    discover_on(None)
+}
+
+/// [`discover`], asking the reader service only about disk `only` when
+/// given (`--scan --disk`: test scripts never read another disk).
+fn discover_on(only: Option<&str>) -> Result<Inventory, String> {
+    let mut inv = discover_layout()?;
+    if let Err(why) = crate::reader_client::enrich(&mut inv, only) {
+        note_once(why.note());
+    }
+    Ok(inv)
+}
+
+/// Windows' list and what the helper read earlier, without asking the
+/// reader service (the quick first scan, and "Identify partition types").
+fn discover_layout() -> Result<Inventory, String> {
     let mut inv = fusabit_platform::windows::discover().map_err(|e| e.to_string())?;
     add_known_details(&mut inv);
     Ok(inv)
+}
+
+/// The reader service could not be asked: said once per run of the app
+/// (`reader_note`), never again.
+static NOTE: Mutex<Option<String>> = Mutex::new(None);
+static NOTE_SAID: AtomicBool = AtomicBool::new(false);
+
+fn note_once(note: String) {
+    if !NOTE_SAID.load(Ordering::SeqCst) {
+        *NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
+    }
+}
+
+/// The quiet note about the reader service, once: `None` afterwards.
+#[tauri::command]
+fn reader_note() -> Option<String> {
+    let note = NOTE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if note.is_some() {
+        NOTE_SAID.store(true, Ordering::SeqCst);
+    }
+    note
+}
+
+/// "Identify partition types": the helper (one UAC prompt) reads, without
+/// writing anything, which file system every partition Windows can't read
+/// holds, on every disk that has one; the app keeps what it read until it
+/// is closed (`DETAILS`). Returns how many partitions it read. `only`:
+/// that disk alone (`--scan --disk`).
+fn identify(only: Option<&str>) -> Result<usize, String> {
+    let inv = discover_layout()?;
+    let disks: Vec<String> = inv
+        .disks
+        .iter()
+        .filter(|d| only.map_or(true, |id| id == d.id))
+        .filter(|d| !d.protection.is_protected)
+        .filter(|d| {
+            d.partitions
+                .iter()
+                .any(fusabit_core::identify::needs_reading)
+        })
+        .map(|d| d.id.clone())
+        .collect();
+    if disks.is_empty() {
+        return Ok(0);
+    }
+    let request = Request {
+        version: PROTOCOL_VERSION,
+        task: Task::Identify,
+        disks,
+        operations: vec![],
+        images_only: !policy().allow_physical_writes,
+    };
+    let events = run_simple(&request, "Cancelled. Nothing was read.")?;
+    let mut read = 0;
+    for ev in &events {
+        remember_details(ev);
+        if let Event::Details { partitions, .. } = ev {
+            read += partitions.len();
+        }
+    }
+    Ok(read)
+}
+
+#[tauri::command]
+async fn identify_partitions(state: State<'_, AppState>) -> Result<usize, String> {
+    let read = blocking(|| identify(None)).await?;
+    if let Ok(inv) = blocking(discover).await {
+        *state.inventory.lock().unwrap() = Some(inv);
+    }
+    Ok(read)
+}
+
+/// `fusabit-disks.exe --scan [--identify] [--disk PhysicalDriveN]`: the
+/// disk list exactly as the app reads it at start (the reader service
+/// included), as JSON on stdout with the note the app would show
+/// (`readerNote`); first "Identify partition types" with `--identify`.
+/// `--disk`: only that disk's partitions are read (by the service or the
+/// helper); the list itself opens no device. Reads only; exit 0, 1 when
+/// the scan or the identification failed, 64 for bad arguments.
+pub fn scan_cli(args: &[String]) -> i32 {
+    let (mut identify_first, mut only) = (false, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--identify" => identify_first = true,
+            "--disk" => only = it.next().cloned(),
+            _ => {
+                eprintln!("usage: fusabit-disks --scan [--identify] [--disk PhysicalDriveN]");
+                return 64;
+            }
+        }
+    }
+    if identify_first {
+        if let Err(e) = identify(only.as_deref()) {
+            eprintln!("identify: {e}");
+            return 1;
+        }
+    }
+    match discover_on(only.as_deref()) {
+        Ok(inv) => {
+            let out = serde_json::json!({ "readerNote": reader_note(), "inventory": inv });
+            println!("{out}");
+            0
+        }
+        Err(e) => {
+            eprintln!("scan: {e}");
+            1
+        }
+    }
 }
 
 /// What the helper read as administrator (APFS and HFS+ names and space
@@ -95,7 +224,7 @@ fn add_known_details(inv: &mut Inventory) {
 /// Read-only. One scan gives everything on Windows.
 #[tauri::command]
 async fn list_disks_quick() -> Result<Inventory, String> {
-    blocking(discover).await
+    blocking(discover_layout).await
 }
 
 /// Read-only.
@@ -745,6 +874,17 @@ pub fn self_check() -> i32 {
             ok = false;
         }
     }
+    // The reader service's program, which the installer registers.
+    let reader = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("fusabit-reader.exe")));
+    match reader {
+        Some(p) if p.is_file() => println!("reader: {}", p.display()),
+        _ => {
+            eprintln!("self-check failed: fusabit-reader.exe is missing");
+            ok = false;
+        }
+    }
     let dir = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(|d| d.join("fs-tools")));
@@ -813,6 +953,8 @@ fn builder() -> tauri::Builder<tauri::Wry> {
             discard_move,
             set_mounted,
             eject_disk,
+            reader_note,
+            identify_partitions,
         ])
 }
 

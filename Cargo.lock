@@ -886,6 +886,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fusabit-reader"
+version = "0.2.0"
+dependencies = [
+ "fusabit-core",
+ "fusabit-disk-io",
+ "serde_json",
+ "static_vcruntime",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"

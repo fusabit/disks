@@ -39,7 +39,13 @@ with what was asked:
  11. ext4 (bundled e2fsprogs) with a 20 MB test file (put and read with
      debugfs): create, rename, grow, shrink, move right (interrupted,
      resumed), move left while growing, repair; format exFAT as ext3;
-     after each step the file is unchanged and e2fsck is clean
+     after each step the file is unchanged and e2fsck is clean;
+     11r. a fresh start of the installed app (fusabit-disks.exe --scan
+     --disk <test VHD>) shows the new ext4 by its name through the
+     reader service (no UAC); with the service stopped the app starts it
+     again; with it disabled and stopped the partition is Unknown, the
+     note says so, and "Identify partition types" (--identify: the helper,
+     read-only) shows it as ext4 again; the service is put back as it was
  12. Recreate empty: the helper reads an empty exFAT as without files
      (and FAT32 and ext4 with their test files as with files), then
      delete + create at a new start and size
@@ -60,12 +66,15 @@ printed after step 7.
 At the end the VHD is detached and deleted (keep it with -Keep).
 Every step checks that the disk is attached from scratch\fusabit-test.vhdx.
 Needs target\test-tools\bin\debugfs.exe (build-fs-tools.ps1 -TestTools)
-and the bundled tools in target\fs-tools\bin.
+and the bundled tools in target\fs-tools\bin. Step 11r needs the app
+installed from this commit's setup (its reader service registered):
+%ProgramFiles%\Fusabit Disks\fusabit-disks.exe, or -App <path to an
+installed fusabit-disks.exe>.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File scripts\windows\test-apply.ps1
 #>
-param([switch]$Keep)
+param([switch]$Keep, [string]$App = (Join-Path $env:ProgramFiles 'Fusabit Disks\fusabit-disks.exe'))
 
 . (Join-Path $PSScriptRoot 'test-vhd-common.ps1')
 Assert-Elevated
@@ -163,6 +172,80 @@ function Finished($r) {
     return ($r.Code -eq 0 -and $fin -and -not $fin.error)
 }
 function CheckItems($r) { @($r.Events | Where-Object { $_.type -eq 'checked' } | ForEach-Object { $_.items }) }
+
+# ------------------------------------------------ the app at a fresh start
+$ReaderService = 'FusabitDisksReader'
+
+# The installed app's own scan as at a fresh start (`--scan`), only the
+# test VHD's partitions read (by the reader service, or the helper with
+# -Identify); returns the parsed JSON or $null.
+function Invoke-AppScan([switch]$Identify) {
+    Assert-TestDisk $n
+    $out = Join-Path $Work 'scan.json'
+    $err = Join-Path $Work 'scan.err'
+    Remove-Item -LiteralPath $out, $err -ErrorAction SilentlyContinue
+    $a = @('--scan', '--disk', $DiskId)
+    if ($Identify) { $a += '--identify' }
+    $env:FUSABIT_IMAGES_ONLY = '1'
+    $p = Start-Process -FilePath $App -ArgumentList $a -NoNewWindow -Wait -PassThru `
+        -RedirectStandardOutput $out -RedirectStandardError $err
+    if ($p.ExitCode -ne 0) {
+        Write-Host "        app --scan exit $($p.ExitCode): $((Get-Content -Raw -Encoding UTF8 -LiteralPath $err -ErrorAction SilentlyContinue))"
+        return $null
+    }
+    return (Get-Content -Raw -Encoding UTF8 -LiteralPath $out | ConvertFrom-Json)
+}
+function ScanPart($scan, [long]$Offset) {
+    if (-not $scan) { return $null }
+    $d = $scan.inventory.disks | Where-Object { $_.id -eq $DiskId }
+    return ($d.partitions | Where-Object { $_.offset -eq $Offset } | Select-Object -First 1)
+}
+function Describe-ScanPart($p) { if ($p) { "$($p.fs.key) '$($p.displayName)'" } else { 'missing' } }
+
+# Step 11r: the ext4 partition at $At named $Name, recognised at a fresh
+# start through the reader service, and through the button without it.
+function Test-FreshStart([long]$At, [string]$Name) {
+    Write-Host ""
+    Write-Host "11r. A fresh app start recognises the ext4 partition"
+    if (-not (Test-Path -LiteralPath $App)) {
+        Fail "the installed app is missing ($App): install this commit's setup first, or pass -App"
+        return
+    }
+    $svc = Get-Service -Name $ReaderService -ErrorAction SilentlyContinue
+    if (-not $svc) {
+        Fail "the reader service $ReaderService is not installed: install this commit's setup first"
+        return
+    }
+    $startType = $svc.StartType
+    $reader = Join-Path (Split-Path -Parent $App) 'fusabit-reader.exe'
+    Write-Host "        app: $App; reader: $([string](& $reader --version))"
+    try {
+        if ($svc.Status -ne 'Running') { Start-Service -Name $ReaderService }
+        $s = Invoke-AppScan
+        $p = ScanPart $s $At
+        Expect ($p -and $p.fs.key -eq 'ext4' -and $p.displayName -eq $Name -and -not $s.readerNote) "service running: ext4 named $Name, no note ($(Describe-ScanPart $p))"
+
+        Stop-Service -Name $ReaderService -Force
+        $s = Invoke-AppScan
+        $p = ScanPart $s $At
+        Expect ($p -and $p.fs.key -eq 'ext4' -and -not $s.readerNote) "service stopped: the app starts it and reads ext4 ($(Describe-ScanPart $p))"
+        Expect ((Get-Service -Name $ReaderService).Status -eq 'Running') "the service runs again (started on demand)"
+
+        Set-Service -Name $ReaderService -StartupType Disabled
+        Stop-Service -Name $ReaderService -Force
+        $s = Invoke-AppScan
+        $p = ScanPart $s $At
+        Expect ($p -and $p.fs.key -eq 'unknown' -and $s.readerNote -match 'disabled' -and $s.readerNote -match 'Identify Partition Types') "service disabled: Unknown, and the note says so ($(Describe-ScanPart $p); $($s.readerNote))"
+
+        $s = Invoke-AppScan -Identify
+        $p = ScanPart $s $At
+        Expect ($p -and $p.fs.key -eq 'ext4' -and $p.displayName -eq $Name) "Identify partition types (helper, read-only): ext4 named $Name ($(Describe-ScanPart $p))"
+    } finally {
+        Set-Service -Name $ReaderService -StartupType $startType
+        if ($startType -ne 'Disabled') { Start-Service -Name $ReaderService -ErrorAction SilentlyContinue }
+    }
+    Expect ((Get-Service -Name $ReaderService).StartType -eq $startType) "the service's start type is back ($startType)"
+}
 
 function Apply([string]$what, [object[]]$Operations) {
     Write-Host ""
@@ -643,6 +726,7 @@ try {
     Expect ((CheckOf $x) -eq 'ok') "e2fsck -n: clean"
     $det = DetailsOf $x
     Expect ($det -and $det.fs -eq 'ext4' -and $det.volumeName -eq 'linux') "the helper reads it as ext4 named linux ($($det.fs) '$($det.volumeName)')"
+    Test-FreshStart $ExtAt 'linux'
     $extHash = Put-ExtFile $x 'ext.bin' 20 13
     Expect (Same (Hash-ExtFile $x 'ext.bin') $extHash) "a 20 MB test file on it (debugfs)"
 

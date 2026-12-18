@@ -844,6 +844,17 @@ code.raw { font-size: 11.5px; }
   background: color-mix(in srgb, var(--accent) 10%, var(--surface));
 }
 .locked-chip { max-width: 60%; }
+/* Quiet: neutral colours, not a warning. */
+.notice.quiet-note {
+  margin: 0 0 18px;
+  padding: 8px 12px;
+  border-color: var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.notice.quiet-note p { margin: 0; }
+.notice.quiet-note .notice-actions { margin-top: 6px; display: flex; gap: 14px; }
 
 /* ------------------------------------------------------------ dialogs */
 

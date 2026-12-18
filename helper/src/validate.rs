@@ -188,6 +188,55 @@ pub fn validate_read<'a>(
     Ok(d)
 }
 
+/// Most disks one [`Task::Identify`] reads.
+pub const MAX_IDENTIFY_DISKS: usize = 64;
+
+/// Checks a [`Task::Identify`] request: read-only (no operations), one
+/// or more distinct whole-disk identifiers, each a connected disk of the
+/// helper's own scan that is not protected. Returns those disks.
+pub fn validate_identify<'a>(
+    req: &Request,
+    inv: &'a Inventory,
+) -> Result<Vec<&'a fusabit_core::Disk>, String> {
+    if req.version != PROTOCOL_VERSION {
+        return Err(format!(
+            "The helper speaks protocol version {PROTOCOL_VERSION}, the request is version {}.",
+            req.version
+        ));
+    }
+    if req.task != Task::Identify {
+        return Err("This request is not an identification.".into());
+    }
+    if !req.operations.is_empty() {
+        return Err("A read-only request has no operations.".into());
+    }
+    if req.disks.is_empty() || req.disks.len() > MAX_IDENTIFY_DISKS {
+        return Err(format!(
+            "An identification names 1 to {MAX_IDENTIFY_DISKS} disks."
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let mut disks = Vec::new();
+    for id in &req.disks {
+        if !is_whole_disk_id(id) {
+            return Err(format!("{id:?} is not a whole-disk identifier."));
+        }
+        if !seen.insert(id.as_str()) {
+            return Err(format!("{id} is named twice."));
+        }
+        let d = inv
+            .disks
+            .iter()
+            .find(|d| d.id == *id)
+            .ok_or_else(|| format!("{id} is no longer connected."))?;
+        if let Some(r) = assess(d).reasons.first() {
+            return Err(format!("{id} is protected: {}.", reason_text(d, r)));
+        }
+        disks.push(d);
+    }
+    Ok(disks)
+}
+
 /// Checks a request that changes one disk without operations
 /// ([`Task::ResumeMove`], [`Task::DiscardMove`], [`Task::Mount`],
 /// [`Task::Eject`]): one connected disk that is not protected and, with
