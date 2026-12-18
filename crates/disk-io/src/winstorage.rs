@@ -939,7 +939,9 @@ function Chkdsk([string]$mp, [bool]$fix) { "chkdsk fix=$fix" }
                 assert!(!body.contains("New-Partition"), "{verb}");
             }
         }
-        assert!(script("resize").unwrap().contains("if ($now -ne $size) { throw"));
+        assert!(script("resize")
+            .unwrap()
+            .contains("if ($now -ne $size) { throw"));
     }
 
     /// During an Apply, every check locks and dismounts the volume first,

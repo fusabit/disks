@@ -314,7 +314,15 @@ fn locked_partitions_refuse_every_windows_command() {
         ..ToolCommand::new(
             DISK,
             true,
-            &["add", DISK, "GPT", &start.to_string(), "2097152", "basic", "x"],
+            &[
+                "add",
+                DISK,
+                "GPT",
+                &start.to_string(),
+                "2097152",
+                "basic",
+                "x",
+            ],
         )
     };
     assert!(super::super::locked_conflict(&add(NTFS_AT), &d).is_some());
@@ -549,7 +557,10 @@ fn hfs_is_made_and_checked_by_the_bundled_tools_on_one_partition_only() {
         vec![
             format!("windows-storage release 7 {EXFAT_AT}"),
             format!("windows-storage delete 7 {EXFAT_AT}"),
-            format!("fusabit-write-table add {DISK} GPT {EXFAT_AT} {} hfsplus H", 300 * MIB),
+            format!(
+                "fusabit-write-table add {DISK} GPT {EXFAT_AT} {} hfsplus H",
+                300 * MIB
+            ),
             format!("newfs_hfs -J -v H '{}'", dev(EXFAT_AT, 300 * MIB)),
         ]
     );
@@ -1030,7 +1041,10 @@ fn ext_is_made_renamed_checked_and_repaired_by_e2fsprogs_on_one_partition_only()
         [
             format!("windows-storage release 7 {at}"),
             format!("windows-storage delete 7 {at}"),
-            format!("fusabit-write-table add {DISK} GPT {at} {} linux ''", 300 * MIB),
+            format!(
+                "fusabit-write-table add {DISK} GPT {at} {} linux ''",
+                300 * MIB
+            ),
         ]
     );
     assert!(c[3].starts_with("mke2fs -F -q -t ext3 "), "{c:?}");
@@ -1386,8 +1400,9 @@ fn a_partition_filling_the_disk_is_added_exactly_by_our_table_writer() {
             assert_eq!(p.error, None, "{name} {fs:?}");
             let r = &p.previews[0].regions;
             assert!(
-                r.iter()
-                    .any(|r| r.offset == MIB && r.size == len && !matches!(r.content, RegionContent::Free)),
+                r.iter().any(|r| r.offset == MIB
+                    && r.size == len
+                    && !matches!(r.content, RegionContent::Free)),
                 "{name} {fs:?}: {r:?}"
             );
             let c = &p.steps[1].commands;
@@ -1459,7 +1474,15 @@ fn ntfs_is_resized_by_windows_to_whole_mib_only() {
         assert_eq!(size % MIB, 0, "{cmd}");
     }
     // An interrupted move that also grew: the grow after the resume too.
-    let r = resume_move(&d, NTFS_AT, 101 * MIB, 500 * MIB, last - 101 * MIB, FsKind::Ntfs).unwrap();
+    let r = resume_move(
+        &d,
+        NTFS_AT,
+        101 * MIB,
+        500 * MIB,
+        last - 101 * MIB,
+        FsKind::Ntfs,
+    )
+    .unwrap();
     assert_eq!(
         r.last().unwrap().display(),
         format!("windows-storage resize 7 {} {grow_to}", 101 * MIB)
@@ -1489,10 +1512,16 @@ fn fat_resizes_report_the_file_system_and_the_entry_in_order() {
             && shrink[0].contains("from 315 MB to 294 MB (before its partition)"),
         "{shrink:?}"
     );
-    assert!(shrink[1].starts_with("changed the partition table entry"), "{shrink:?}");
+    assert!(
+        shrink[1].starts_with("changed the partition table entry"),
+        "{shrink:?}"
+    );
     let grow = changes(400 * MIB);
     assert_eq!(grow.len(), 2, "{grow:?}");
-    assert!(grow[0].starts_with("changed the partition table entry"), "{grow:?}");
+    assert!(
+        grow[0].starts_with("changed the partition table entry"),
+        "{grow:?}"
+    );
     assert!(
         grow[1].starts_with("grew the FAT file system of the partition at ")
             && grow[1].ends_with("to 419 MB"),

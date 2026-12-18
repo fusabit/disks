@@ -1470,7 +1470,10 @@ mod tests {
         shrink_allowed(&fat, fs).unwrap();
         shrink_allowed(&fat, fs + 512).unwrap();
         let e = shrink_allowed(&fat, fs - 512).unwrap_err();
-        assert!(e.contains("FAT32") && e.contains("must be shrunk first"), "{e}");
+        assert!(
+            e.contains("FAT32") && e.contains("must be shrunk first"),
+            "{e}"
+        );
         // Nothing we can read: allowed (a new or unknown partition).
         shrink_allowed(&vec![0u8; PROBE_LEN], 1).unwrap();
     }

@@ -1102,7 +1102,15 @@ mod tests {
         for kind in ["basic", "linux", "hfsplus"] {
             let add = ToolCommand {
                 disk: "PhysicalDrive7".into(),
-                ..table(&["add", "PhysicalDrive7", "GPT", &free.to_string(), &len, kind, "x"])
+                ..table(&[
+                    "add",
+                    "PhysicalDrive7",
+                    "GPT",
+                    &free.to_string(),
+                    &len,
+                    kind,
+                    "x",
+                ])
             };
             check(&add, &g, DEV).unwrap();
             assert!(crate::raw::parse(&add, &g).is_ok(), "{kind}");

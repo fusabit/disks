@@ -321,12 +321,26 @@ pub fn format_name(fs: NewFs) -> Option<&'static str> {
 /// partition into an extended one, and refuses ("Not enough available
 /// capacity") any size it can't align to its own 1 MiB boundary, such as
 /// a partition up to the last usable sector.
-fn add_entry(d: &Disk, mbr: bool, start: u64, len: u64, fs: NewFs, name: &str) -> Result<ToolCommand, String> {
+fn add_entry(
+    d: &Disk,
+    mbr: bool,
+    start: u64,
+    len: u64,
+    fs: NewFs,
+    name: &str,
+) -> Result<ToolCommand, String> {
     type_arg(fs, mbr)?;
     Ok(add_table_entry(&d.id, mbr, start, len, fs, name))
 }
 
-fn add_table_entry(id: &str, mbr: bool, start: u64, len: u64, fs: NewFs, name: &str) -> ToolCommand {
+fn add_table_entry(
+    id: &str,
+    mbr: bool,
+    start: u64,
+    len: u64,
+    fs: NewFs,
+    name: &str,
+) -> ToolCommand {
     ToolCommand::table(
         id,
         &[
@@ -983,7 +997,12 @@ pub fn resume_move(
         cmds.push(storage(
             id,
             true,
-            &["resize", &n, &to.to_string(), &ntfs_size(size, len).to_string()],
+            &[
+                "resize",
+                &n,
+                &to.to_string(),
+                &ntfs_size(size, len).to_string(),
+            ],
         ));
     }
     Ok(cmds)

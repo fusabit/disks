@@ -2527,7 +2527,6 @@ fn partitions_fill_free_space_exactly_on_gpt_and_mbr() {
     }
 }
 
-
 /// FAT16's largest size, exactly: with the smallest layout any formatter
 /// writes (1 reserved sector, 512 root entries, two FATs just covering
 /// every cluster) and 32 KiB clusters, `FAT16_MAX_SIZE` gives 65,524
