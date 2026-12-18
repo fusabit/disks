@@ -11,7 +11,7 @@ const DEV: Policy = Policy {
     allow_physical_writes: false,
 };
 
-fn part(id: &str, offset: u64, size: u64, fs: FsKind, name: &str) -> Partition {
+pub(crate) fn part(id: &str, offset: u64, size: u64, fs: FsKind, name: &str) -> Partition {
     Partition {
         id: id.into(),
         offset: Some(offset),

@@ -1876,13 +1876,15 @@ fn simulate(
             } else {
                 r.max
             };
-            let fs = d
-                .partitions
-                .iter()
-                .find(|p| p.id == *partition)
-                .map_or(FsKind::Unknown, |p| p.fs);
-            // NTFS on Windows: whole MiB only, as the commands will do it.
-            let size = &if d.is_windows() && fs == FsKind::Ntfs {
+            let scanned = d.partitions.iter().find(|p| p.id == *partition);
+            let fs = scanned.map_or(FsKind::Unknown, |p| p.fs);
+            // NTFS on Windows: whole MiB only, as the commands will do it;
+            // except the size it has on the disk now (dragged back after an
+            // earlier queued resize: the queue then merges both into none).
+            let size = &if d.is_windows()
+                && fs == FsKind::Ntfs
+                && scanned.map_or(true, |p| p.size != *size)
+            {
                 commands::windows::ntfs_size(*size, current)
             } else {
                 *size

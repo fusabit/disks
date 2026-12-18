@@ -33,6 +33,15 @@ build will follow** on the same release page.
 
 ## Fixes since 0.2.0
 
+- **Changes that cancel out leave the queue.** Dragging a partition's
+  edge and then back, or moving it and moving it back, now leaves nothing
+  in the queue, and several resizes and moves of one partition become one
+  change from where it is to where it ends up, whether its limits are
+  exact or estimated. Before, NTFS on Windows kept every step (a size
+  rounded to whole MiB made the steps look different from the merged
+  change), and the map could not snap back exactly to where a partition
+  started. Changes another queued change depends on are still kept, in
+  order; Undo brings back what was removed.
 - Windows: when the app was started with **Run as administrator**,
   Apply, Check for errors and Identify failed ("The helper ended without a
   report (exit code 64)"): the helper refused the app's request folder as

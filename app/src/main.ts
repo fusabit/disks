@@ -1386,8 +1386,12 @@ function startDivider(
   // Core's range for the start edge, the same the dialog uses.
   const lo = info.edgeMinStart;
   const hi = info.edgeMaxStart;
+  // Where the partition starts on the disk now (before the queue): a drag
+  // back there lands exactly on it, so the queue drops the change.
+  const original = part.offset != null && part.offset + part.size === end ? part.offset : null;
   const snap = (s: number) => {
     if (Math.abs(s - info.start) < step / 2) return info.start;
+    if (original != null && original >= lo && original <= hi && Math.abs(s - original) < step / 2) return original;
     if (s - lo < step / 2) return lo;
     return Math.min(hi, Math.max(lo, Math.round(s / step) * step));
   };
@@ -1501,8 +1505,12 @@ function divider(
   let rightEl: HTMLElement | null = free?.el ?? null;
   const step = snapStep(d.size);
   const clamp = (n: number) => Math.min(info.max, Math.max(info.min, n));
+  // The size that puts the end where it is on the disk now (before the
+  // queue): a drag back there lands exactly on it.
+  const originalEnd = part.offset != null ? part.offset + part.size - info.start : null;
   const snap = (n: number) => {
     if (info.max - n < step / 2) return info.max;
+    if (originalEnd != null && originalEnd >= info.min && originalEnd <= info.max && Math.abs(n - originalEnd) < step / 2) return originalEnd;
     if (n - info.min < step / 2) return info.min;
     return clamp(Math.round(n / step) * step);
   };

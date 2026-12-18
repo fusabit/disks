@@ -451,3 +451,249 @@ fn renames_replace_each_other_and_go_when_the_name_comes_back() {
     );
     assert_eq!(q.ops.len(), 2);
 }
+
+// ---- Resize/Move chains on a Windows USB stick (estimated or exact limits)
+
+use crate::model::PartitionScheme;
+use crate::FsKind;
+
+const STICK_START: u64 = 2048 * MIB;
+/// Not a whole MiB, as found on a stick (an NTFS resize on Windows rounds
+/// a new size down to whole MiB).
+const STICK_SIZE: u64 = 1024 * MIB + 3 * 512;
+const STICK_ID: &str = "Harddisk3Partition2";
+
+/// A Windows USB stick: exFAT at 1 MiB, free space, then `fs` (2 GiB in,
+/// 1 GiB plus 3 sectors), then free space to the end; its limits estimated
+/// as the app has them on a physical disk, or exact.
+fn win_stick(fs: FsKind, estimated: bool, scheme: PartitionScheme) -> Inventory {
+    let mut d = usb_stick();
+    d.id = "PhysicalDrive3".into();
+    d.device_node = r"\\.\PhysicalDrive3".into();
+    d.scheme = scheme;
+    let exfat =
+        crate::ops::tests::part("Harddisk3Partition1", MIB, 512 * MIB, FsKind::Exfat, "DATA");
+    let mut p = crate::ops::tests::part(STICK_ID, STICK_START, STICK_SIZE, fs, "linux");
+    p.free_space = Some(900 * MIB);
+    p.resize_limits = if estimated {
+        crate::probe::estimated_limits(&p)
+    } else {
+        Some(ResizeLimits {
+            min: 150 * MIB,
+            max: STICK_SIZE,
+            ..Default::default()
+        })
+    };
+    assert_eq!(p.resize_limits.is_some_and(|l| l.estimated), estimated);
+    d.partitions = vec![exfat, p];
+    d.protection = crate::assess(&d);
+    inv(vec![d])
+}
+
+fn stick_resize(size: u64, start: Option<u64>) -> Operation {
+    Operation::ResizePartition {
+        disk: "PhysicalDrive3".into(),
+        partition: STICK_ID.into(),
+        offset: Some(STICK_START),
+        size,
+        new_start: start,
+    }
+}
+
+/// What the app sends for a drag to `(size, start)` from where the queue
+/// left the partition (`resizeOp` in main.ts: `offset` is its scanned
+/// start, `newStart` only when it differs from where the preview has it).
+fn drag(inv: &Inventory, queue: &[Operation], size: u64, start: u64) -> Operation {
+    let now = plan(inv, queue, RELEASE).previews[0]
+        .resize
+        .iter()
+        .find(|r| r.partition == STICK_ID)
+        .expect("resize info")
+        .start;
+    stick_resize(size, (start != now).then_some(start))
+}
+
+/// Queue the drags one by one, as the app does.
+fn drags(inv: &Inventory, steps: &[(u64, u64)]) -> Simplified {
+    let mut q = Simplified {
+        ops: vec![],
+        removed: 0,
+        note: None,
+    };
+    for &(size, start) in steps {
+        let op = drag(inv, &q.ops, size, start);
+        let full: Vec<Operation> = q.ops.iter().cloned().chain([op.clone()]).collect();
+        let p = plan(inv, &full, RELEASE);
+        assert!(p.error.is_none(), "{op:?} must plan: {:?}", p.error);
+        q = add(inv, &q.ops, op, RELEASE);
+    }
+    q
+}
+
+/// Every stick: ext4 and NTFS, exact and estimated limits, GPT and MBR.
+fn sticks() -> Vec<(String, Inventory)> {
+    let mut out = Vec::new();
+    for fs in [FsKind::Ext4, FsKind::Ntfs] {
+        for estimated in [false, true] {
+            for scheme in [PartitionScheme::Gpt, PartitionScheme::Mbr] {
+                out.push((
+                    format!("{fs:?}, estimated {estimated}, {scheme:?}"),
+                    win_stick(fs, estimated, scheme.clone()),
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn drags_out_and_back_leave_nothing_with_exact_or_estimated_limits() {
+    let (s, z) = (STICK_START, STICK_SIZE);
+    for (what, inv) in sticks() {
+        let cases: [(&str, Vec<(u64, u64)>); 6] = [
+            ("end edge in and back", vec![(z - 300 * MIB, s), (z, s)]),
+            ("end edge out and back", vec![(z + 300 * MIB, s), (z, s)]),
+            (
+                "start edge in and back",
+                vec![(z - 200 * MIB, s + 200 * MIB), (z, s)],
+            ),
+            (
+                "start edge out and back",
+                vec![(z + 300 * MIB, s - 300 * MIB), (z, s)],
+            ),
+            ("move and move back", vec![(z, s + 500 * MIB), (z, s)]),
+            (
+                "five drags back to the start",
+                vec![
+                    (z - 100 * MIB, s),
+                    (z - 100 * MIB, s + 300 * MIB),
+                    (z + 200 * MIB, s - 200 * MIB),
+                    (z, s + 100 * MIB),
+                    (z, s),
+                ],
+            ),
+        ];
+        for (case, steps) in cases {
+            let q = drags(&inv, &steps);
+            assert!(q.ops.is_empty(), "{what}, {case}: {:?}", q.ops);
+            // The last drag removed the one merged change before it.
+            assert_eq!(q.removed, 1, "{what}, {case}");
+            assert!(q.note.is_some(), "{what}, {case}");
+        }
+    }
+}
+
+#[test]
+fn drags_that_end_elsewhere_become_one_from_the_original_place() {
+    let (s, z) = (STICK_START, STICK_SIZE);
+    for (what, inv) in sticks() {
+        let ntfs = inv.disks[0].partitions[1].fs == FsKind::Ntfs;
+        // NTFS on Windows: a new size in whole MiB, as planned.
+        let sized = |n: u64| if ntfs { n / MIB * MIB } else { n };
+        // Shrink, then grow past the original: one resize to the final size.
+        let q = drags(&inv, &[(z - 300 * MIB, s), (z + 400 * MIB, s)]);
+        assert_eq!(
+            q.ops,
+            vec![stick_resize(sized(z + 400 * MIB), None)],
+            "{what}"
+        );
+        // Grow, then shrink below the original.
+        let q = drags(&inv, &[(z + 400 * MIB, s), (z - 200 * MIB, s)]);
+        assert_eq!(
+            q.ops,
+            vec![stick_resize(sized(z - 200 * MIB), None)],
+            "{what}"
+        );
+        // Move, shrink at the new place, move again: one move.
+        let q = drags(
+            &inv,
+            &[
+                (z, s + 500 * MIB),
+                (z - 100 * MIB, s + 500 * MIB),
+                (z - 100 * MIB, s + 100 * MIB),
+            ],
+        );
+        assert_eq!(
+            q.ops,
+            vec![stick_resize(sized(z - 100 * MIB), Some(s + 100 * MIB))],
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn a_resize_chain_another_partition_depends_on_is_kept_in_order() {
+    let (s, z) = (STICK_START, STICK_SIZE);
+    for (what, inv) in sticks() {
+        // The partition moves left, a new one goes where it was, then the
+        // partition moves a little right: merging the two moves would put
+        // the move after the new partition, which needs the space the
+        // first move freed. Everything stays, in order.
+        let first = drag(&inv, &[], z, s - 1100 * MIB);
+        let create = Operation::CreatePartition {
+            disk: "PhysicalDrive3".into(),
+            offset: s,
+            size: 100 * MIB,
+            fs: NewFs::Exfat,
+            name: "NEW".into(),
+            start: Some(s),
+        };
+        let q = queue(&inv, &[first.clone(), create.clone()]);
+        assert_eq!(q.ops, vec![first.clone(), create.clone()], "{what}");
+        let last = drag(&inv, &q.ops, z, s - 1050 * MIB);
+        let ops: Vec<Operation> = q.ops.iter().cloned().chain([last.clone()]).collect();
+        assert!(plan(&inv, &ops, RELEASE).error.is_none(), "{what}");
+        let q = add(&inv, &q.ops, last.clone(), RELEASE);
+        assert_eq!(q.ops, vec![first, create, last], "{what}");
+        assert_eq!(q.removed, 0, "{what}");
+    }
+}
+
+#[test]
+fn format_rename_and_delete_chains_on_the_stick_still_simplify() {
+    for (what, inv) in sticks() {
+        let fs = if inv.disks[0].partitions[1].fs == FsKind::Ntfs {
+            NewFs::Ntfs
+        } else {
+            NewFs::Ext4
+        };
+        let fmt = |name: &str| Operation::FormatPartition {
+            disk: "PhysicalDrive3".into(),
+            partition: STICK_ID.into(),
+            offset: Some(STICK_START),
+            fs,
+            name: name.into(),
+        };
+        let ren = |name: &str| Operation::RenamePartition {
+            disk: "PhysicalDrive3".into(),
+            partition: STICK_ID.into(),
+            offset: Some(STICK_START),
+            name: name.into(),
+        };
+        let del = Operation::DeletePartition {
+            disk: "PhysicalDrive3".into(),
+            partition: STICK_ID.into(),
+            offset: Some(STICK_START),
+        };
+        assert_eq!(
+            queue(&inv, &[fmt("a"), fmt("b")]).ops,
+            vec![fmt("b")],
+            "{what}"
+        );
+        assert_eq!(
+            queue(&inv, &[ren("a"), ren("b")]).ops,
+            vec![ren("b")],
+            "{what}"
+        );
+        assert!(
+            queue(&inv, &[ren("a"), ren("linux")]).ops.is_empty(),
+            "{what}"
+        );
+        let moved = stick_resize(STICK_SIZE, Some(STICK_START + 300 * MIB));
+        assert_eq!(
+            queue(&inv, &[moved, ren("a"), del.clone()]).ops,
+            vec![del],
+            "{what}"
+        );
+    }
+}

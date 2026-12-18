@@ -8,7 +8,10 @@
 //! - a second rename of a partition replaces the first (none at all if it
 //!   ends up with the name it has);
 //! - successive resizes/moves of a partition become one, from where it is
-//!   now to where it ends up (none at all if it ends up where it was);
+//!   now to where it ends up (none at all if it ends up where it was),
+//!   with exact and with estimated limits alike: where it ends up is where
+//!   the longer queue's preview puts it (sizes as planned, e.g. NTFS on
+//!   Windows in whole MiB), not the last request's raw numbers;
 //! - a partition created and then deleted before Apply leaves the queue.
 //!
 //! The rules apply to the whole queue, whatever order the changes were
@@ -125,7 +128,11 @@ enum Kind {
 }
 
 /// Every way one rule could shorten `ops`, wherever its operations are.
-fn candidates(inv: &Inventory, ops: &[Operation]) -> Vec<(Kind, String, Vec<Operation>)> {
+fn candidates(
+    inv: &Inventory,
+    ops: &[Operation],
+    current: &Plan,
+) -> Vec<(Kind, String, Vec<Operation>)> {
     let mut out = Vec::new();
     let without = |drop: &[usize]| -> Vec<Operation> {
         ops.iter()
@@ -183,7 +190,7 @@ fn candidates(inv: &Inventory, ops: &[Operation]) -> Vec<(Kind, String, Vec<Oper
         }
     }
     // Successive resizes/moves of one partition: one, at the place of the
-    // last, from where it is now to where it ends up.
+    // last, from where it is now to where the queue's preview puts it.
     for (j, op) in ops.iter().enumerate() {
         let Operation::ResizePartition {
             disk,
@@ -217,22 +224,40 @@ fn candidates(inv: &Inventory, ops: &[Operation]) -> Vec<(Kind, String, Vec<Oper
         else {
             continue;
         };
-        // Where it ends up: the last start any of them set (a resize
-        // without one keeps the start the earlier ones gave it).
-        let start = same
+        // Where it ends up: as the whole queue's preview has it (the sizes
+        // the plan really gives, e.g. rounded to whole MiB); without a
+        // preview, the last start any of them set (a resize without one
+        // keeps the start the earlier ones gave it) and the last size.
+        let previewed = current
+            .previews
             .iter()
-            .rev()
-            .find_map(|&i| match &ops[i] {
-                Operation::ResizePartition { new_start, .. } => *new_start,
-                _ => None,
+            .filter(|_| current.error.is_none())
+            .find(|pv| &pv.disk == disk)
+            .and_then(|pv| {
+                pv.regions.iter().find(|r| {
+                    matches!(&r.content, RegionContent::Existing { partition: p } if p == partition)
+                })
             })
-            .filter(|s| Some(*s) != original.offset);
+            .map(|r| (r.offset, r.size));
+        let (end_start, end_size) = previewed.unwrap_or_else(|| {
+            let start = same
+                .iter()
+                .rev()
+                .find_map(|&i| match &ops[i] {
+                    Operation::ResizePartition { new_start, .. } => *new_start,
+                    _ => None,
+                })
+                .or(original.offset)
+                .unwrap_or_default();
+            (start, *size)
+        });
+        let start = Some(end_start).filter(|s| Some(*s) != original.offset);
         let merged =
-            (start.is_some() || *size != original.size).then(|| Operation::ResizePartition {
+            (start.is_some() || end_size != original.size).then(|| Operation::ResizePartition {
                 disk: disk.clone(),
                 partition: partition.clone(),
                 offset: *offset,
-                size: *size,
+                size: end_size,
                 new_start: start,
             });
         let mut next = Vec::new();
@@ -256,7 +281,7 @@ pub fn simplify(inv: &Inventory, ops: &[Operation], policy: Policy) -> Vec<Opera
     // Each accepted rule removes at least one operation, so this ends.
     'again: loop {
         let current = plan(inv, &ops, policy);
-        for (kind, disk, next) in candidates(inv, &ops) {
+        for (kind, disk, next) in candidates(inv, &ops, &current) {
             let after_plan = plan(inv, &next, policy);
             let Some(after) = outcome(&after_plan, &disk, None) else {
                 continue;
