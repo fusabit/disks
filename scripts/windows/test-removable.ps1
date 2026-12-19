@@ -77,8 +77,11 @@ test-apply.ps1.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File scripts\windows\test-removable.ps1 -DiskNumber 3
+.EXAMPLE
+powershell -ExecutionPolicy Bypass -File scripts\windows\test-removable.ps1 -DiskNumber 3 -TimingOnly
+Only steps 14b, 15 and 16 (still erases the stick, after the same questions).
 #>
-param([Parameter(Mandatory = $true)][int]$DiskNumber)
+param([Parameter(Mandatory = $true)][int]$DiskNumber, [switch]$TimingOnly)
 
 . (Join-Path $PSScriptRoot 'test-vhd-common.ps1')
 Assert-Elevated
@@ -374,6 +377,7 @@ $GptHfs = '{48465300-0000-11aa-aa11-00306543ecac}'
 $Ntfs = 101 * $MiB; $Fat32 = 501 * $MiB; $Fat16 = 901 * $MiB; $Exfat = 1001 * $MiB; $Ext = 1201 * $MiB; $Hfs = 1501 * $MiB
 
 try {
+    if (-not $TimingOnly) {
     # ------------------------------------------------------------ 1
     try {
     $ok = Apply "1. New GPT table" @(@{ kind = 'newPartitionTable'; disk = $DiskId; scheme = 'gpt' })
@@ -658,6 +662,7 @@ try {
     }
     Assert-Clean 'after filling the stick'
     } catch { Stopped 'step 14' $_ }
+    }  # not TimingOnly
 
     # ------------------------------------------------------------ 14b
     try {
