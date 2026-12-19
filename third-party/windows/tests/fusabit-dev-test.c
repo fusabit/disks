@@ -24,13 +24,19 @@ int main(int argc, char **argv)
         snprintf(spec, sizeof spec, "%s@%s", argv[1], argv[2]);
         int fd = open(spec, O_RDWR);
         if (fd < 0 || pwrite(fd, "unclosed", 8, 512) != 8) FAIL("unclosed write");
+        /* A whole page, so nothing is read and only the write-out at exit
+         * can fail (build-fs-tools.ps1 locks it to see that it does). A
+         * held write is not an error at the sync. */
+        static char page[4096];
+        if (pwrite(fd, page, sizeof page, 1 << 20) != sizeof page || fsync(fd)) FAIL("page write");
         return 0;
     }
     if (argc != 2)
         FAIL("usage: fusabit-dev-test <scratch file>");
     const char *file = argv[1];
-    /* 8 MiB before, a 150 MiB + 3 sectors range, 1 MiB after. */
-    const uint64_t before = 8u << 20, len = (150u << 20) + 3 * 512, after = 1u << 20;
+    /* 8 MiB and 5 sectors before (blocks lie across the disk's 4 MiB
+     * pieces), a 150 MiB + 3 sectors range, 1 MiB after. */
+    const uint64_t before = (8u << 20) + 5 * 512, len = (150u << 20) + 3 * 512, after = 1u << 20;
     const uint64_t total = before + len + after;
     unsigned char *shadow = malloc(total);
     FILE *f = fopen(file, "wb");

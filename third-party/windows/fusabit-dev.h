@@ -18,25 +18,28 @@
  * Speed. Disks are opened unbuffered (Windows' cache would hide writes
  * from the next tool), so each small write used to be one synchronous
  * device request: a USB stick did about 90 KB/s. Now every range has a
- * write-back cache of 1 MiB blocks (64 MiB): writes only fill the cache,
- * reads are served from it, and dirty blocks reach the device as large,
- * writes of whole 4 KiB pages (one per block, from the first to the last
- * dirty page; sectors in it the cache doesn't hold are read first and
- * written back unchanged) when a block is evicted, when the
- * tool calls fsync, and when the device is closed or the tool exits. The
- * device's own cache is flushed (FlushFileBuffers) once: when the device
- * is closed, or at exit, before the tool's exit code is reported. A tool's
- * fsync writes everything cached to the device, in disk order, but does
- * not flush the device's cache: resize2fs syncs after every new block
- * group, and a USB stick took seconds for each flush. A write or flush
- * that fails at any of those points ends the tool with exit code 8 and a
- * message on stderr, never silently, so nothing is reported done before
- * it is on the disk.
+ * cache of 1 MiB blocks: every write is held there (reads see it) until
+ * the tool closes the device or exits. Then it is written in disk order,
+ * one write per 4 MiB piece of the disk, from the first to the last dirty
+ * 4 KiB page in it (what the cache doesn't hold in between is read first
+ * and written back unchanged), the partition's first piece (superblock,
+ * boot sector) last; then the device's own cache is flushed once
+ * (FlushFileBuffers), all before the tool's exit code is reported. On a
+ * USB stick every separate write costs a second or more, however small:
+ * resize2fs wrote twice per new block group, a sync in between.
+ *
+ * The cache holds at most 256 MiB. A tool that writes more has it written
+ * out whenever it is full and, from then on, at every fsync ("spills" in
+ * the statistics). A tool's fsync therefore promises nothing until the
+ * tool ends: a tool that is cut off may have written nothing, or part of
+ * it. A write or flush that fails, at any point, ends the tool with exit
+ * code 8 and a message on stderr, never silently, so nothing is reported
+ * done before it is on the disk.
  *
  * FUSABIT_IO_STATS=1 prints one line on stderr at exit:
  *   fusabit-io: writes=N write_bytes=N write_s=S sizes=<4K:N,<64K:N,
  *   <256K:N,<1M:N,>=1M:N largest=N reads=N read_bytes=N read_s=S
- *   syncs=N flushes=N flush_s=S total_s=S [failed=1]
+ *   syncs=N flushes=N flush_s=S total_s=S spills=N [failed=1]
  * (device requests, their sizes and time; syncs are the tool's fsync
  * calls, flushes the device cache flushes). disk-io sets it for every
  * bundled tool and writes the line to the helper's log.

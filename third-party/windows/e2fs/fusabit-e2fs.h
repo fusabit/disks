@@ -6,7 +6,7 @@
  *
  * Device access is the shared layer in ../fusabit-dev.h: a tool is given
  * \\.\PhysicalDriveN@<start>+<length> and can read and write only those
- * bytes, through a write-back cache of 1 MiB blocks. e2fsprogs uses its
+ * bytes, its writes held until it closes the device. e2fsprogs uses its
  * POSIX I/O manager (unix_io.c, selected by our patch instead of
  * windows_io.c), whose open/pread/pwrite/fsync/ioctl calls land here.
  * This file adds the few POSIX pieces Windows lacks.

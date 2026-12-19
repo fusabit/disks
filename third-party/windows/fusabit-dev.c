@@ -29,10 +29,19 @@
 #define FUS_MAX 16
 #define FUS_RANGES 8
 
-/* Cache geometry: 1 MiB blocks, 64 of them per range. */
+/* Cache geometry: 1 MiB blocks, at most CACHE_BLOCKS of them per range
+ * (the cap on held writes; memory is taken as blocks are used). While
+ * more than CLEAN_KEEP blocks hold nothing unwritten, the oldest of those
+ * is reused, so a tool that only reads stays small. */
 #define BLOCK_SHIFT 20
 #define BLOCK ((uint64_t)1 << BLOCK_SHIFT)
-#define CACHE_BLOCKS 64
+#ifndef CACHE_BLOCKS /* the layer's test also builds it with a small cap */
+#define CACHE_BLOCKS 256
+#endif
+#define CLEAN_KEEP (CACHE_BLOCKS / 4)
+#define CLEAN_MIN (CACHE_BLOCKS / 16)
+/* Written in pieces of at most this much, aligned on the disk itself. */
+#define CHUNK ((uint64_t)4 << 20)
 /* Reads fetch at least this much (aligned), so small sequential reads
  * don't become one device request each. */
 #define READ_AHEAD ((uint64_t)64 << 10)
@@ -61,6 +70,9 @@ struct range {
     int writable;
     int refs;
     uint64_t clock;
+    int spilled;      /* the cap was reached: syncs write the cache out */
+    int failed;       /* a write or flush failed: the tool must fail */
+    char *chunk;      /* CHUNK bytes, 4096-aligned, for write-out */
     struct cblock blocks[CACHE_BLOCKS];
 };
 
@@ -84,6 +96,7 @@ static struct {
     uint64_t sizes[SIZE_BUCKETS], largest;
     uint64_t syncs;    /* fsync and BLKFLSBUF calls from the tool */
     uint64_t flushes;  /* device cache flushes (FlushFileBuffers) */
+    uint64_t spills;   /* times the cache was full and written out early */
     LONGLONG read_t, write_t, flush_t;  /* time in each, in counter ticks */
     LARGE_INTEGER t0;
 } stats;
@@ -195,141 +208,195 @@ static uint64_t block_len(struct range *r, uint64_t index)
     return left < BLOCK ? left : BLOCK;
 }
 
-/* Writes a block's dirty sectors with one request: the span from the
- * first to the last dirty sector, gaps that are not valid read first. */
-static int write_back(struct range *r, struct cblock *b)
+static struct cblock *find_block(struct range *r, uint64_t index)
 {
-    if (!b->ndirty)
-        return 0;
+    for (int i = 0; i < CACHE_BLOCKS; i++)
+        if (r->blocks[i].used && r->blocks[i].index == index)
+            return &r->blocks[i];
+    return NULL;
+}
+
+/* Writes what is dirty in [lo, hi) of the range (one CHUNK of the disk)
+ * with one request: from the first to the last dirty 4 KiB page. What the
+ * cache doesn't hold in between is read from the device first and written
+ * back unchanged. */
+static int write_chunk(struct range *r, uint64_t lo, uint64_t hi)
+{
     uint32_t s = r->sector;
-    uint32_t count = (uint32_t)(block_len(r, b->index) / s);
-    uint32_t first = 0, last = count;
-    while (first < count && !b->dirty[first]) first++;
-    while (last > first && !b->dirty[last - 1]) last--;
-    /* Whole 4 KiB pages (flash writes pages; a smaller write makes the
-     * device read, merge and rewrite one), within the block. */
-    uint32_t page = s >= ALIGN ? 1 : (uint32_t)(ALIGN / s);
-    first = first / page * page;
-    last = (last + page - 1) / page * page;
-    if (last > count) last = count;
-    uint64_t at = (b->index << BLOCK_SHIFT);
-    /* Sectors in the span that hold nothing yet (gaps between dirty ones,
-     * the page edges) are read from the device first: each run of them
-     * once, or, with many runs, the span from the first to the last of
-     * them in one request (valid sectors in it are left as they are). */
-    int runs = 0;
-    uint32_t hi = first;
-    for (uint32_t i = first; i < last; i++)
-        if (!b->valid[i]) {
-            if (i == first || b->valid[i - 1]) runs++;
-            hi = i + 1;
-        }
-    for (uint32_t i = first; i < last; i++) {
-        if (b->valid[i])
+    struct cblock *held[CHUNK / BLOCK + 2];
+    uint64_t b0 = lo >> BLOCK_SHIFT, b1 = (hi - 1) >> BLOCK_SHIFT;
+    uint64_t first = hi, last = lo;
+    for (uint64_t x = b0; x <= b1; x++) {
+        struct cblock *b = held[x - b0] = find_block(r, x);
+        if (!b || !b->ndirty)
             continue;
-        uint32_t j = i;
-        if (runs > 4)
-            j = hi;  /* one read for all of them */
-        else
-            while (j < last && !b->valid[j]) j++;
-        uint64_t n = (uint64_t)(j - i) * s;
-        char *tmp = _aligned_malloc((size_t)n, 4096);
-        if (!tmp) { errno = ENOMEM; return -1; }
-        if (raw_io(r, tmp, n, at + (uint64_t)i * s, 0) < 0) {
-            _aligned_free(tmp);
-            return -1;
-        }
-        /* Only sectors that hold nothing: never over valid or dirty ones. */
-        for (uint32_t k = i; k < j; k++)
-            if (!b->valid[k]) {
-                memcpy(b->data + (size_t)k * s, tmp + (size_t)(k - i) * s, s);
-                b->valid[k] = 1;
+        uint64_t start = x << BLOCK_SHIFT, end = start + block_len(r, x);
+        for (uint64_t p = start < lo ? lo : start; p < end && p < hi; p += s)
+            if (b->dirty[(p - start) / s]) {
+                if (p < first) first = p;
+                last = p + s;
             }
-        _aligned_free(tmp);
-        i = j;
     }
-    if (raw_io(r, b->data + (size_t)first * s, (uint64_t)(last - first) * s,
-               at + (uint64_t)first * s, 1) < 0)
+    if (first >= last)
+        return 0;
+    /* Whole 4 KiB pages of the disk, inside the chunk. */
+    uint64_t down = (r->base + first) % ALIGN, up = (r->base + last) % ALIGN;
+    first = first - lo > down ? first - down : lo;
+    if (up) last = hi - last > ALIGN - up ? last + ALIGN - up : hi;
+
+    if (!r->chunk && !(r->chunk = _aligned_malloc((size_t)CHUNK, 4096))) {
+        errno = ENOMEM;
         return -1;
-    memset(b->dirty + first, 0, last - first);
-    b->ndirty = 0;
+    }
+#define HOLDS(p) (held[((p) >> BLOCK_SHIFT) - b0] && \
+                  held[((p) >> BLOCK_SHIFT) - b0]->valid[((p) & (BLOCK - 1)) / s])
+    /* The gaps: one read each, or one for all of them when there are many. */
+    int runs = 0, in_gap = 0;
+    uint64_t g0 = 0, g1 = 0;
+    for (uint64_t p = first; p < last; p += s) {
+        int gap = !HOLDS(p);
+        if (gap && !in_gap && !runs++) g0 = p;
+        if (gap) g1 = p + s;
+        in_gap = gap;
+    }
+    if (runs > 4) {
+        if (raw_io(r, r->chunk + (g0 - first), g1 - g0, g0, 0) < 0)
+            return -1;
+    } else if (runs) {
+        for (uint64_t p = g0; p < g1; p += s) {
+            if (HOLDS(p))
+                continue;
+            uint64_t e = p;
+            while (e < g1 && !HOLDS(e)) e += s;
+            if (raw_io(r, r->chunk + (p - first), e - p, p, 0) < 0)
+                return -1;
+            p = e - s;
+        }
+    }
+    /* What the cache holds always wins over what was read. */
+    for (uint64_t p = first; p < last; p += s)
+        if (HOLDS(p))
+            memcpy(r->chunk + (p - first),
+                   held[(p >> BLOCK_SHIFT) - b0]->data + (p & (BLOCK - 1)), s);
+#undef HOLDS
+    if (raw_io(r, r->chunk, last - first, first, 1) < 0)
+        return -1;
+    for (uint64_t p = first; p < last; p += s) {
+        struct cblock *b = held[(p >> BLOCK_SHIFT) - b0];
+        uint64_t i = (p & (BLOCK - 1)) / s;
+        if (b && b->dirty[i]) { b->dirty[i] = 0; b->ndirty--; }
+    }
     return 0;
 }
 
-static int cmp_blocks(const void *a, const void *b)
+static int cmp_u64(const void *a, const void *b)
 {
-    const struct cblock *x = *(struct cblock *const *)a, *y = *(struct cblock *const *)b;
-    return x->index < y->index ? -1 : x->index > y->index;
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
 }
 
-/* Every dirty block to the device, in disk order; then, with `hard`,
- * the device's own cache. Only closing the device and exit are hard:
- * a tool's fsync writes the cache out (in disk order, so the device gets
- * everything before the sync point first) but does not make the device
- * commit its own cache each time. resize2fs syncs after every new block
- * group (about 100 for 1 GB of ext2), and each FlushFileBuffers on a USB
- * stick took seconds. */
+/* Every dirty block to the device, in disk order, one write per CHUNK;
+ * then, with `hard`, the device's own cache. The partition's first chunk
+ * (superblock, boot sector, volume header) goes last, so a write-out that
+ * is cut off leaves the old one in place. A failure is never forgotten:
+ * closing the device fails the tool even if a later attempt works. */
 static int flush_range(struct range *r, int hard)
 {
-    struct cblock *order[CACHE_BLOCKS];
+    static uint64_t order[2 * CACHE_BLOCKS];
     int n = 0;
-    for (int i = 0; i < CACHE_BLOCKS; i++)
-        if (r->blocks[i].used && r->blocks[i].ndirty)
-            order[n++] = &r->blocks[i];
-    qsort(order, n, sizeof order[0], cmp_blocks);
-    for (int i = 0; i < n; i++)
-        if (write_back(r, order[i]) < 0)
-            return -1;
+    for (int i = 0; i < CACHE_BLOCKS; i++) {
+        struct cblock *b = &r->blocks[i];
+        if (!b->used || !b->ndirty)
+            continue;
+        /* A block can lie across two chunks of the disk. */
+        uint64_t start = r->base + (b->index << BLOCK_SHIFT);
+        order[n++] = start / CHUNK;
+        order[n++] = (start + block_len(r, b->index) - 1) / CHUNK;
+    }
+    qsort(order, n, sizeof order[0], cmp_u64);
+    uint64_t head = r->base / CHUNK;
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < n; i++) {
+            if ((i && order[i] == order[i - 1]) || (order[i] == head) != pass)
+                continue;
+            uint64_t from = order[i] * CHUNK, to = from + CHUNK;
+            uint64_t lo = from > r->base ? from - r->base : 0;
+            uint64_t hi = to - r->base < r->length ? to - r->base : r->length;
+            if (write_chunk(r, lo, hi) < 0) {
+                r->failed = 1;
+                return -1;
+            }
+        }
     if (hard && r->writable) {
         stats.flushes++;
         LONGLONG t = ticks();
         BOOL ok = FlushFileBuffers(r->h);
         stats.flush_t += ticks() - t;
-        if (!ok)
+        if (!ok) {
+            r->failed = 1;
             return set_errno_from_win();
+        }
+        if (r->failed) { errno = EIO; return -1; }
     }
     return 0;
 }
 
-/* fsync, BLKFLSBUF: the cache to the device, not the device's cache. */
+/* fsync, BLKFLSBUF: held until the device is closed. Once the cap was
+ * reached, the cache is written out at every sync. */
 static int sync_range(struct range *r)
 {
     stats.syncs++;
+    return r->spilled ? flush_range(r, 0) : 0;
+}
+
+static int spill(struct range *r)
+{
+    r->spilled = 1;
+    stats.spills++;
     return flush_range(r, 0);
 }
 
 static struct cblock *get_block(struct range *r, uint64_t index)
 {
-    struct cblock *free_b = NULL, *old = NULL;
-    for (int i = 0; i < CACHE_BLOCKS; i++) {
-        struct cblock *b = &r->blocks[i];
-        if (b->used && b->index == index) {
-            b->stamp = ++r->clock;
-            return b;
-        }
-        if (!b->used) {
-            if (!free_b) free_b = b;
-        } else if (!old || b->stamp < old->stamp) {
-            old = b;
-        }
+    struct cblock *b = find_block(r, index);
+    if (b) {
+        b->stamp = ++r->clock;
+        return b;
     }
-    struct cblock *b = free_b;
-    if (!b) {
-        /* Evict the least recently used block, and with it every other
-         * dirty block, in disk order: the device sees long runs. */
-        if (old->ndirty && flush_range(r, 0) < 0)
+    for (int tries = 0; tries < 2; tries++) {
+        struct cblock *free_b = NULL, *clean = NULL;
+        int nclean = 0;
+        for (int i = 0; i < CACHE_BLOCKS; i++) {
+            struct cblock *c = &r->blocks[i];
+            if (!c->used) {
+                if (!free_b) free_b = c;
+            } else if (!c->ndirty) {
+                nclean++;
+                if (!clean || c->stamp < clean->stamp) clean = c;
+            }
+        }
+        b = NULL;
+        if (clean && (nclean > CLEAN_KEEP || (!free_b && nclean > CLEAN_MIN)))
+            b = clean;
+        else if (free_b) {
+            uint32_t per = (uint32_t)(BLOCK / r->sector);
+            if (!free_b->data) free_b->data = _aligned_malloc((size_t)BLOCK, 4096);
+            if (!free_b->valid) free_b->valid = calloc(per, 1);
+            if (!free_b->dirty) free_b->dirty = calloc(per, 1);
+            if (free_b->data && free_b->valid && free_b->dirty)
+                b = free_b;
+            else if (tries)
+                b = clean;  /* no memory: the cache stays as small as it is */
+        } else if (tries)
+            b = clean;
+        if (b)
+            break;
+        /* Full of held writes (or no memory for more): write them out. */
+        if (!tries && spill(r) < 0)
             return NULL;
-        b = old;
     }
-    if (!b->data) {
-        uint32_t per = (uint32_t)(BLOCK / r->sector);
-        b->data = _aligned_malloc((size_t)BLOCK, 4096);
-        b->valid = calloc(per, 1);
-        b->dirty = calloc(per, 1);
-        if (!b->data || !b->valid || !b->dirty) { errno = ENOMEM; return NULL; }
-    } else {
-        memset(b->valid, 0, (size_t)(BLOCK / r->sector));
-    }
+    if (!b) { errno = ENOMEM; return NULL; }
+    memset(b->valid, 0, (size_t)(BLOCK / r->sector));
     b->index = index;
     b->ndirty = 0;
     b->used = 1;
@@ -441,13 +508,14 @@ static void at_exit(void)
         fprintf(stderr,
                 "fusabit-io: writes=%llu write_bytes=%llu write_s=%.3f sizes=%s largest=%llu "
                 "reads=%llu read_bytes=%llu read_s=%.3f syncs=%llu flushes=%llu flush_s=%.3f "
-                "total_s=%.3f%s\n",
+                "total_s=%.3f spills=%llu%s\n",
                 (unsigned long long)stats.writes, (unsigned long long)stats.write_bytes,
                 (double)stats.write_t / hz, sizes, (unsigned long long)stats.largest,
                 (unsigned long long)stats.reads, (unsigned long long)stats.read_bytes,
                 (double)stats.read_t / hz, (unsigned long long)stats.syncs,
                 (unsigned long long)stats.flushes, (double)stats.flush_t / hz,
-                (double)(ticks() - stats.t0.QuadPart) / hz, failed ? " failed=1" : "");
+                (double)(ticks() - stats.t0.QuadPart) / hz,
+                (unsigned long long)stats.spills, failed ? " failed=1" : "");
     }
     fflush(stderr);
     if (failed)
@@ -553,6 +621,7 @@ static int close_range(struct range *r)
     CloseHandle(r->h);
     for (int i = 0; i < FUS_RANGES; i++)
         if (ranges[i] == r) ranges[i] = NULL;
+    _aligned_free(r->chunk);
     for (int i = 0; i < CACHE_BLOCKS; i++) {
         _aligned_free(r->blocks[i].data);
         free(r->blocks[i].valid);

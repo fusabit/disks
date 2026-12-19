@@ -12,8 +12,8 @@
 # Source: Apple's diskdev_cmds 540.1 as Debian's hfsprogs ships it
 # (ported to Linux, "540.1.linux3"), with our Windows layers:
 # third-party\windows\fusabit-dev.c (shared by every tool: device access
-# limited to one partition's bytes, with a write-back cache of 1 MiB
-# blocks) and third-party\windows\hfs\ (what POSIX calls Windows lacks).
+# limited to one partition's bytes, with every write held in 1 MiB
+# blocks until the end) and third-party\windows\hfs\ (what POSIX calls Windows lacks).
 # e2fsprogs 1.47.4 from kernel.org with
 # third-party\patches\e2fsprogs-1.47.4-windows.patch and
 # third-party\windows\e2fs\ (its POSIX I/O on the same device layer),
@@ -268,12 +268,27 @@ try {
 # random reads and writes through its cache must match a copy in memory,
 # nothing outside the range may change, an unclosed write survives exit.
 $testExe = Join-Path $obj 'fusabit-dev-test.exe'
-Invoke-Cc @('-O2', '-std=gnu99', '-D_FILE_OFFSET_BITS=64', '-D__USE_MINGW_ANSI_STDIO=1',
+$testImg = Join-Path $Work 'fusabit-dev-test.img'
+# With its real cap (all writes held), and with a small one (written out
+# early, then at every sync).
+foreach ($cap in 256, 24) {
+Invoke-Cc @("-DCACHE_BLOCKS=$cap", '-O2', '-std=gnu99', '-D_FILE_OFFSET_BITS=64', '-D__USE_MINGW_ANSI_STDIO=1',
     '-include', (Join-Path $Shared 'fusabit-dev.h'),
     (Join-Path $Shared 'tests\fusabit-dev-test.c'), (Join-Path $Shared 'fusabit-dev.c'), '-o', $testExe)
-$testImg = Join-Path $Work 'fusabit-dev-test.img'
 & $testExe $testImg
-if ($LASTEXITCODE -ne 0) { throw 'the device layer test failed' }
+if ($LASTEXITCODE -ne 0) { throw "the device layer test failed (cap $cap MiB)" }
+}
+# A held write that can't be written must fail the tool: the sector is
+# locked by this process while the tool runs and ends.
+$lock = [IO.File]::Open($testImg, 'Open', 'ReadWrite', 'ReadWrite')
+try {
+    $lock.Lock(2MB, 4096)
+    $ErrorActionPreference = 'Continue'
+    $null = & $testExe $testImg "1048576+8388608" 2>&1
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+} finally { $lock.Dispose() }
+if ($code -ne 8) { throw "a write that failed at exit gave exit code $code, not 8" }
 Remove-Item -Force $testImg
 
 # Only Windows' own DLLs.
@@ -370,6 +385,8 @@ $stats = @($lines | Where-Object { $_ -match '^fusabit-io: writes=\d+ .* syncs=(
 if ($stats.Count -ne 1) { throw "resize2fs printed no device statistics: $($lines -join "`n")" }
 $null = $stats[0] -match ' syncs=(\d+) flushes=(\d+) '
 if ([int]$Matches[1] -lt 20 -or [int]$Matches[2] -gt 2) { throw "resize2fs: $($Matches[1]) syncs, $($Matches[2]) device flushes (expected many syncs, at most 2 flushes)" }
+# One write per 4 MiB piece it touched: about one per new group.
+if ($stats[0] -notmatch ' writes=(\d+) ' -or [int]$Matches[1] -gt 45 -or $stats[0] -notmatch ' spills=0') { throw "resize2fs did not hold and merge its writes: $($stats[0])" }
 Write-Host "resize2fs ext2 64 MB -> 256 MB: $($stats[0])"
 Invoke-E2 'e2fsck.exe' @('-f', '-n', "$growImg@1048576+268435456") | Out-Null
 Remove-Item -Force $growImg
